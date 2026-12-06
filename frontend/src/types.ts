@@ -340,6 +340,7 @@ export interface StreamingServiceInfo {
   color: string;
   badge_bg: string;
   description: string;
+  watch_url?: string;
 }
 
 export interface SportsTeam {

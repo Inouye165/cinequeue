@@ -7,7 +7,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from app.services.sports_service import SportsService, get_active_schedule_dates
+from app.services.sports_service import (
+    SERVICE_BY_ID,
+    STREAMING_SERVICES,
+    SportsService,
+    _parse_espn_events,
+    get_active_schedule_dates,
+    map_broadcasts_to_services,
+    resolve_service_watch_url,
+)
 
 
 def _login_session_user(client_with_auth, uid: str = "sports_user_1", email: str = "inouye165@gmail.com") -> str:
@@ -146,3 +154,88 @@ async def test_sports_schedule_empty_upstream_vs_failure_cooldown_and_team_filte
             g["home_team"]["id"] == "nba_lal" or g["away_team"]["id"] == "nba_lal"
             for g in lal_only
         )
+
+
+def test_streaming_services_have_https_watch_urls_and_resolve_by_context():
+    for svc in STREAMING_SERVICES:
+        assert svc["watch_url"].startswith("https://")
+
+    assert resolve_service_watch_url("paramount_plus", "NFL", ["CBS"]) == "https://www.paramountplus.com/live-tv/"
+    assert resolve_service_watch_url("fox_one", "NFL", ["FOX"]) == "https://www.foxsports.com/live"
+    assert resolve_service_watch_url("fox_one", "NBA", ["FS1"]) == "https://www.foxsports.com/live/fs1"
+    assert resolve_service_watch_url("fox_one", "NBA", ["FS2"]) == "https://www.foxsports.com/live/fs2"
+    assert resolve_service_watch_url("prime_video", "NFL", ["Prime Video"]) == "https://www.amazon.com/tnf"
+    assert resolve_service_watch_url("prime_video", "NBA", ["Prime Video"]) == "https://www.amazon.com/gp/video/sports"
+
+    # Trusted ESPN link overrides default watch URL, untrusted URL is rejected
+    assert (
+        resolve_service_watch_url(
+            "espn_plus",
+            "NBA",
+            ["ESPN"],
+            espn_watch_url="https://www.espn.com/watch/player/_/id/abc123",
+        )
+        == "https://www.espn.com/watch/player/_/id/abc123"
+    )
+    assert (
+        resolve_service_watch_url(
+            "espn_plus",
+            "NBA",
+            ["ESPN"],
+            espn_watch_url="https://evil.example/phish",
+        )
+        == "https://www.espn.com/watch/"
+    )
+
+    _, cbs_services = map_broadcasts_to_services("NFL", ["CBS"])
+    cbs_by_id = {s["id"]: s for s in cbs_services}
+    assert cbs_by_id["paramount_plus"]["watch_url"] == "https://www.paramountplus.com/live-tv/"
+
+    # Verify per-game watch_url does not mutate global SERVICE_BY_ID
+    _, tnf_services = map_broadcasts_to_services("NFL", ["Prime Video"])
+    assert tnf_services[0]["watch_url"] == "https://www.amazon.com/tnf"
+    assert SERVICE_BY_ID["prime_video"]["watch_url"] == "https://www.amazon.com/gp/video/sports"
+
+
+def test_parse_espn_events_attaches_watch_url_without_mutating_catalog():
+    payload = {
+        "events": [
+            {
+                "id": "401873105",
+                "date": "2026-12-06T18:00:00Z",
+                "links": [
+                    {
+                        "rel": ["watch", "desktop", "event"],
+                        "href": "https://www.espn.com/watch/player/_/id/401873105",
+                    }
+                ],
+                "competitions": [
+                    {
+                        "date": "2026-12-06T18:00:00Z",
+                        "broadcasts": [{"names": ["CBS"]}],
+                        "status": {"type": {"state": "in", "shortDetail": "Q2 05:12"}},
+                        "venue": {"fullName": "Highmark Stadium"},
+                        "competitors": [
+                            {
+                                "homeAway": "home",
+                                "score": "14",
+                                "team": {"abbreviation": "BUF", "displayName": "Buffalo Bills"},
+                            },
+                            {
+                                "homeAway": "away",
+                                "score": "10",
+                                "team": {"abbreviation": "NE", "displayName": "New England Patriots"},
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    parsed = _parse_espn_events("NFL", payload)
+    assert len(parsed) == 1
+    svc_map = {s["id"]: s for s in parsed[0]["streaming_services"]}
+    assert svc_map["paramount_plus"]["watch_url"] == "https://www.paramountplus.com/live-tv/"
+    assert svc_map["youtube_tv"]["watch_url"] == "https://tv.youtube.com/"
+    assert SERVICE_BY_ID["paramount_plus"]["watch_url"] == "https://www.paramountplus.com/live-tv/"

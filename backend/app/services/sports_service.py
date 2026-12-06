@@ -8,6 +8,7 @@ import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -24,6 +25,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#003366",
         "badge_bg": "#1e3a8a",
         "description": "NFL on FOX live games, FS1, FS2 & FOX Sports",
+        "watch_url": "https://www.foxsports.com/live",
     },
     {
         "id": "peacock",
@@ -32,6 +34,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#000000",
         "badge_bg": "#1e293b",
         "description": "NBC Sunday Night Football, NBA on NBC/Peacock",
+        "watch_url": "https://www.peacocktv.com/watch/sports",
     },
     {
         "id": "paramount_plus",
@@ -40,6 +43,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#0064ff",
         "badge_bg": "#1d4ed8",
         "description": "NFL on CBS live local & national games",
+        "watch_url": "https://www.paramountplus.com/live-tv/",
     },
     {
         "id": "prime_video",
@@ -48,6 +52,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#00a8e1",
         "badge_bg": "#0369a1",
         "description": "Thursday Night Football & NBA on Prime",
+        "watch_url": "https://www.amazon.com/gp/video/sports",
     },
     {
         "id": "espn_plus",
@@ -56,6 +61,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#cc0000",
         "badge_bg": "#b91c1c",
         "description": "Monday Night Football, NBA on ESPN & ABC simulcasts",
+        "watch_url": "https://www.espn.com/watch/",
     },
     {
         "id": "max",
@@ -64,6 +70,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#002be7",
         "badge_bg": "#3730a3",
         "description": "NBA on TNT live games via B/R Sports",
+        "watch_url": "https://play.max.com/sports",
     },
     {
         "id": "youtube_tv",
@@ -72,6 +79,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#ff0000",
         "badge_bg": "#991b1b",
         "description": "FOX, CBS, NBC, ABC, ESPN, TNT, NBA TV, NFL Network",
+        "watch_url": "https://tv.youtube.com/",
     },
     {
         "id": "netflix",
@@ -80,6 +88,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#e50914",
         "badge_bg": "#991b1b",
         "description": "NFL Christmas Day & special live events",
+        "watch_url": "https://www.netflix.com/browse",
     },
     {
         "id": "nfl_plus",
@@ -88,6 +97,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#013369",
         "badge_bg": "#1e3a8a",
         "description": "Live local/primetime mobile games & out-of-market NFL",
+        "watch_url": "https://www.nfl.com/plus/games",
     },
     {
         "id": "nba_league_pass",
@@ -96,6 +106,7 @@ STREAMING_SERVICES: list[dict[str, str]] = [
         "color": "#1d428a",
         "badge_bg": "#1e40af",
         "description": "Out-of-market live NBA games",
+        "watch_url": "https://www.nba.com/games",
     },
 ]
 
@@ -240,7 +251,60 @@ def resolve_team(league: str, abbr: str, fallback_name: str = "") -> dict[str, s
     }
 
 
-def map_broadcasts_to_services(league: str, broadcasts: list[str]) -> tuple[list[str], list[dict[str, str]]]:
+def _is_trusted_espn_watch_url(url: str | None) -> bool:
+    """Validate that a dynamic watch URL is HTTPS and hosted on espn.com."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return host == "espn.com" or host.endswith(".espn.com")
+
+
+def resolve_service_watch_url(
+    service_id: str,
+    league: str,
+    broadcasts: list[str],
+    espn_watch_url: str | None = None,
+) -> str:
+    """Resolve the direct live-stream or sports hub URL for a streaming service and game."""
+    broadcasts_upper = [b.strip().upper() for b in broadcasts if b and b.strip()]
+    if service_id == "paramount_plus":
+        return "https://www.paramountplus.com/live-tv/"
+    if service_id == "fox_one":
+        if "FS1" in broadcasts_upper:
+            return "https://www.foxsports.com/live/fs1"
+        if "FS2" in broadcasts_upper:
+            return "https://www.foxsports.com/live/fs2"
+        return "https://www.foxsports.com/live"
+    if service_id == "prime_video":
+        return "https://www.amazon.com/tnf" if league == "NFL" else "https://www.amazon.com/gp/video/sports"
+    if service_id == "espn_plus":
+        return espn_watch_url.strip() if _is_trusted_espn_watch_url(espn_watch_url) else "https://www.espn.com/watch/"
+    if service_id == "peacock":
+        return "https://www.peacocktv.com/watch/sports"
+    if service_id == "max":
+        return "https://play.max.com/sports"
+    if service_id == "youtube_tv":
+        return "https://tv.youtube.com/"
+    if service_id == "netflix":
+        return "https://www.netflix.com/search?q=NFL" if league == "NFL" else "https://www.netflix.com/browse"
+    if service_id == "nfl_plus":
+        return "https://www.nfl.com/plus/games"
+    if service_id == "nba_league_pass":
+        return "https://www.nba.com/games"
+    return SERVICE_BY_ID.get(service_id, {}).get("watch_url", "")
+
+
+def map_broadcasts_to_services(
+    league: str,
+    broadcasts: list[str],
+    espn_watch_url: str | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
     """Map raw network names (e.g. ['NBC', 'Peacock']) to canonical streaming service IDs."""
     service_ids: list[str] = []
     normalized_networks: list[str] = []
@@ -290,7 +354,14 @@ def map_broadcasts_to_services(league: str, broadcasts: list[str]) -> tuple[list
     elif league == "NFL" and not service_ids:
         service_ids.extend(["nfl_plus", "youtube_tv"])
 
-    services = [SERVICE_BY_ID[sid] for sid in service_ids if sid in SERVICE_BY_ID]
+    services = [
+        {
+            **SERVICE_BY_ID[sid],
+            "watch_url": resolve_service_watch_url(sid, league, normalized_networks, espn_watch_url),
+        }
+        for sid in service_ids
+        if sid in SERVICE_BY_ID
+    ]
     return normalized_networks or ([f"{league} Broadcast"] if league else []), services
 
 
@@ -457,7 +528,18 @@ def _parse_espn_events(league: str, data: dict[str, Any]) -> list[dict[str, Any]
             if short_name and short_name not in raw_broadcasts:
                 raw_broadcasts.append(short_name)
 
-        norm_nets, services = map_broadcasts_to_services(league, raw_broadcasts)
+        espn_watch_url: str | None = None
+        for link_obj in (comp.get("links") or []) + (ev.get("links") or []):
+            if not isinstance(link_obj, dict):
+                continue
+            href = link_obj.get("href")
+            rels = [str(r).lower() for r in (link_obj.get("rel") or [])]
+            is_watch_rel = "watch" in rels or (isinstance(href, str) and "/watch" in href.lower())
+            if is_watch_rel and _is_trusted_espn_watch_url(href):
+                espn_watch_url = href
+                break
+
+        norm_nets, services = map_broadcasts_to_services(league, raw_broadcasts, espn_watch_url=espn_watch_url)
 
         status_obj = comp.get("status") or ev.get("status") or {}
         status_type = status_obj.get("type") or {}

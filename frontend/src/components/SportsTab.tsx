@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
-import { DEFAULT_TEAMS, toLocalDateKey } from "../services/sportsService";
+import {
+  DEFAULT_TEAMS,
+  getServiceWatchUrl,
+  sortWatchableServices,
+  toLocalDateKey,
+} from "../services/sportsService";
 
 interface SportsTabProps {
   catalog: SportsCatalog;
@@ -107,6 +112,10 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = ({
   const [homeLogoErr, setHomeLogoErr] = useState(false);
 
   const matchingServices = game.streaming_services.filter((s) => userServices.has(s.id));
+  const orderedMatchingServices = sortWatchableServices(matchingServices);
+  const primaryWatchService = orderedMatchingServices[0] ?? null;
+  const primaryWatchUrl = primaryWatchService ? getServiceWatchUrl(primaryWatchService, game) : "";
+  const canLaunchPrimary = Boolean(primaryWatchService && primaryWatchUrl && !game.is_completed);
   const isAvailableOnUserServices = matchingServices.length > 0;
   const awayTracked = trackedTeams.has(game.away_team.id);
   const homeTracked = trackedTeams.has(game.home_team.id);
@@ -373,11 +382,49 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = ({
           )}
         </div>
 
+        {canLaunchPrimary && primaryWatchService && (
+          <div className="sports-watch-cta-row">
+            <a
+              href={primaryWatchUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`sports-play-btn ${game.is_live ? "is-live" : ""}`}
+              onClick={(e) => e.stopPropagation()}
+              aria-label={`Play ${game.away_team.name} at ${game.home_team.name} on ${primaryWatchService.name}`}
+            >
+              <span className="sports-play-icon" aria-hidden="true">▶</span>
+              <span className="sports-play-label">
+                {game.is_live
+                  ? `Play Live on ${primaryWatchService.short_name}`
+                  : `Play on ${primaryWatchService.short_name}`}
+              </span>
+              <span className="sports-play-ext" aria-hidden="true">↗</span>
+            </a>
+          </div>
+        )}
+
         {/* Streaming Services Pills */}
         <div className="sports-streaming-footer">
           <div className="sports-services-list">
             {game.streaming_services.map((svc) => {
               const owned = userServices.has(svc.id);
+              const svcUrl = owned ? getServiceWatchUrl(svc, game) : "";
+              if (owned && svcUrl) {
+                return (
+                  <a
+                    key={svc.id}
+                    href={svcUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sports-service-badge interactive owned launchable"
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label={`Open ${svc.name} to watch`}
+                    title={`Open ${svc.name} to watch`}
+                  >
+                    ▶ {svc.short_name}
+                  </a>
+                );
+              }
               if (onToggleService) {
                 return (
                   <button

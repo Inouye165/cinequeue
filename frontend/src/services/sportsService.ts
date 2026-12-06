@@ -9,20 +9,25 @@ export const FOX_ONE_SERVICE: StreamingServiceInfo = {
   color: "#003366",
   badge_bg: "#1e3a8a",
   description: "NFL on FOX live games, FS1, FS2 & FOX Sports",
+  watch_url: "https://www.foxsports.com/live",
 };
 
 export const DEFAULT_STREAMING_SERVICES: StreamingServiceInfo[] = [
   FOX_ONE_SERVICE,
-  { id: "peacock", name: "Peacock", short_name: "Peacock", color: "#000000", badge_bg: "#1e293b", description: "NBC Sunday Night Football, NBA on NBC/Peacock" },
-  { id: "paramount_plus", name: "Paramount+", short_name: "Paramount+", color: "#0064ff", badge_bg: "#1d4ed8", description: "NFL on CBS live local & national games" },
-  { id: "prime_video", name: "Prime Video", short_name: "Prime Video", color: "#00a8e1", badge_bg: "#0369a1", description: "Thursday Night Football & NBA on Prime" },
-  { id: "espn_plus", name: "ESPN+ / ESPN App", short_name: "ESPN+", color: "#cc0000", badge_bg: "#b91c1c", description: "Monday Night Football, NBA on ESPN & ABC simulcasts" },
-  { id: "max", name: "Max (B/R Sports)", short_name: "Max", color: "#002be7", badge_bg: "#3730a3", description: "NBA on TNT live games via B/R Sports" },
-  { id: "youtube_tv", name: "YouTube TV / Live TV", short_name: "YouTube TV", color: "#ff0000", badge_bg: "#991b1b", description: "FOX, CBS, NBC, ABC, ESPN, TNT, NBA TV, NFL Network" },
-  { id: "netflix", name: "Netflix", short_name: "Netflix", color: "#e50914", badge_bg: "#991b1b", description: "NFL Christmas Day & special live events" },
-  { id: "nfl_plus", name: "NFL+ / Sunday Ticket", short_name: "NFL+", color: "#013369", badge_bg: "#1e3a8a", description: "Live local/primetime mobile games & out-of-market NFL" },
-  { id: "nba_league_pass", name: "NBA League Pass", short_name: "League Pass", color: "#1d428a", badge_bg: "#1e40af", description: "Out-of-market live NBA games" },
+  { id: "peacock", name: "Peacock", short_name: "Peacock", color: "#000000", badge_bg: "#1e293b", description: "NBC Sunday Night Football, NBA on NBC/Peacock", watch_url: "https://www.peacocktv.com/watch/sports" },
+  { id: "paramount_plus", name: "Paramount+", short_name: "Paramount+", color: "#0064ff", badge_bg: "#1d4ed8", description: "NFL on CBS live local & national games", watch_url: "https://www.paramountplus.com/live-tv/" },
+  { id: "prime_video", name: "Prime Video", short_name: "Prime Video", color: "#00a8e1", badge_bg: "#0369a1", description: "Thursday Night Football & NBA on Prime", watch_url: "https://www.amazon.com/gp/video/sports" },
+  { id: "espn_plus", name: "ESPN+ / ESPN App", short_name: "ESPN+", color: "#cc0000", badge_bg: "#b91c1c", description: "Monday Night Football, NBA on ESPN & ABC simulcasts", watch_url: "https://www.espn.com/watch/" },
+  { id: "max", name: "Max (B/R Sports)", short_name: "Max", color: "#002be7", badge_bg: "#3730a3", description: "NBA on TNT live games via B/R Sports", watch_url: "https://play.max.com/sports" },
+  { id: "youtube_tv", name: "YouTube TV / Live TV", short_name: "YouTube TV", color: "#ff0000", badge_bg: "#991b1b", description: "FOX, CBS, NBC, ABC, ESPN, TNT, NBA TV, NFL Network", watch_url: "https://tv.youtube.com/" },
+  { id: "netflix", name: "Netflix", short_name: "Netflix", color: "#e50914", badge_bg: "#991b1b", description: "NFL Christmas Day & special live events", watch_url: "https://www.netflix.com/browse" },
+  { id: "nfl_plus", name: "NFL+ / Sunday Ticket", short_name: "NFL+", color: "#013369", badge_bg: "#1e3a8a", description: "Live local/primetime mobile games & out-of-market NFL", watch_url: "https://www.nfl.com/plus/games" },
+  { id: "nba_league_pass", name: "NBA League Pass", short_name: "League Pass", color: "#1d428a", badge_bg: "#1e40af", description: "Out-of-market live NBA games", watch_url: "https://www.nba.com/games" },
 ];
+
+const DEFAULT_SERVICE_BY_ID: Record<string, StreamingServiceInfo> = Object.fromEntries(
+  DEFAULT_STREAMING_SERVICES.map((s) => [s.id, s])
+);
 
 export const DEFAULT_TEAMS: SportsTeam[] = [
   // NFL
@@ -137,28 +142,111 @@ export function getActiveScheduleDateKeys(now: Date = new Date()): string[] {
   return [toLocalDateKey(base)];
 }
 
+export function isSafeHttpUrl(url?: string | null): boolean {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function getServiceWatchUrl(
+  service: Pick<StreamingServiceInfo, "id" | "watch_url">,
+  game?: Pick<SportsGame, "league" | "broadcasts">
+): string {
+  if (isSafeHttpUrl(service.watch_url)) {
+    return service.watch_url!.trim();
+  }
+  const broadcastsUpper = (game?.broadcasts || []).map((b) => b.trim().toUpperCase());
+  const league = game?.league;
+  if (service.id === "paramount_plus") {
+    return "https://www.paramountplus.com/live-tv/";
+  }
+  if (service.id === "fox_one") {
+    if (broadcastsUpper.includes("FS1")) return "https://www.foxsports.com/live/fs1";
+    if (broadcastsUpper.includes("FS2")) return "https://www.foxsports.com/live/fs2";
+    return "https://www.foxsports.com/live";
+  }
+  if (service.id === "prime_video") {
+    return league === "NFL"
+      ? "https://www.amazon.com/tnf"
+      : "https://www.amazon.com/gp/video/sports";
+  }
+  if (service.id === "espn_plus") {
+    return "https://www.espn.com/watch/";
+  }
+  if (service.id === "peacock") {
+    return "https://www.peacocktv.com/watch/sports";
+  }
+  if (service.id === "max") {
+    return "https://play.max.com/sports";
+  }
+  if (service.id === "youtube_tv") {
+    return "https://tv.youtube.com/";
+  }
+  if (service.id === "netflix") {
+    return league === "NFL"
+      ? "https://www.netflix.com/search?q=NFL"
+      : "https://www.netflix.com/browse";
+  }
+  if (service.id === "nfl_plus") {
+    return "https://www.nfl.com/plus/games";
+  }
+  if (service.id === "nba_league_pass") {
+    return "https://www.nba.com/games";
+  }
+  return DEFAULT_SERVICE_BY_ID[service.id]?.watch_url || "";
+}
+
+export function sortWatchableServices(services: StreamingServiceInfo[]): StreamingServiceInfo[] {
+  const direct: StreamingServiceInfo[] = [];
+  const aggregators: StreamingServiceInfo[] = [];
+  for (const svc of services) {
+    if (svc.id === "youtube_tv") {
+      aggregators.push(svc);
+    } else {
+      direct.push(svc);
+    }
+  }
+  return [...direct, ...aggregators];
+}
+
 export function enrichGameStreamingServices(game: SportsGame): SportsGame {
   const broadcastsUpper = (game.broadcasts || []).map((b) => b.toUpperCase());
   const isFoxBroadcast = broadcastsUpper.some(
     (b) => b === "FOX" || b.includes("FOX") || b === "FS1" || b === "FS2"
   );
-  if (isFoxBroadcast && !game.streaming_service_ids.includes("fox_one")) {
-    return {
-      ...game,
-      streaming_service_ids: ["fox_one", ...game.streaming_service_ids],
-      streaming_services: [FOX_ONE_SERVICE, ...game.streaming_services],
-    };
+  let nextIds = game.streaming_service_ids;
+  let nextServices = game.streaming_services;
+  if (isFoxBroadcast && !nextIds.includes("fox_one")) {
+    nextIds = ["fox_one", ...nextIds];
+    nextServices = [FOX_ONE_SERVICE, ...nextServices];
   }
-  return game;
+  const enrichedServices = nextServices.map((svc) => ({
+    ...svc,
+    watch_url: getServiceWatchUrl(svc, game),
+  }));
+  return {
+    ...game,
+    streaming_service_ids: nextIds,
+    streaming_services: enrichedServices,
+  };
 }
 
 export function mergeCatalogWithDefaults(cat: SportsCatalog): SportsCatalog {
-  const existingIds = new Set((cat.streaming_services || []).map((s) => s.id));
+  const backfilled = (cat.streaming_services || []).map((svc) => ({
+    ...svc,
+    watch_url: isSafeHttpUrl(svc.watch_url)
+      ? svc.watch_url
+      : DEFAULT_SERVICE_BY_ID[svc.id]?.watch_url || svc.watch_url,
+  }));
+  const existingIds = new Set(backfilled.map((s) => s.id));
   const missingServices = DEFAULT_STREAMING_SERVICES.filter((s) => !existingIds.has(s.id));
-  if (missingServices.length === 0) return cat;
   return {
     ...cat,
-    streaming_services: [...missingServices, ...(cat.streaming_services || [])],
+    streaming_services: [...missingServices, ...backfilled],
   };
 }
 

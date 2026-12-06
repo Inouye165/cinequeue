@@ -242,4 +242,146 @@ describe("SportsTab Component", () => {
 
     expect(screen.getByText(/Watch on FOX One/i)).toBeInTheDocument();
   });
+
+  it("renders a Play CTA for watchable games (e.g. Buffalo on Paramount+) and launches on owned pills without removing the service", () => {
+    const billsParamountGame: SportsGame = {
+      id: "nfl_buf_ne",
+      league: "NFL",
+      title: "New England Patriots at Buffalo Bills",
+      short_title: "NE @ BUF",
+      start_time: "2026-12-06T18:00:00Z",
+      status: "live",
+      status_detail: "Q2 04:15",
+      is_live: true,
+      is_completed: false,
+      venue: "Highmark Stadium",
+      home_team: {
+        id: "nfl_buf",
+        league: "NFL",
+        abbr: "BUF",
+        name: "Buffalo Bills",
+        short_name: "Bills",
+        logo: "",
+        score: 14,
+        record: "9-3",
+      },
+      away_team: {
+        id: "nfl_ne",
+        league: "NFL",
+        abbr: "NE",
+        name: "New England Patriots",
+        short_name: "Patriots",
+        logo: "",
+        score: 7,
+        record: "4-8",
+      },
+      broadcasts: ["CBS"],
+      streaming_service_ids: ["paramount_plus", "youtube_tv"],
+      streaming_services: [
+        {
+          id: "youtube_tv",
+          name: "YouTube TV / Live TV",
+          short_name: "YouTube TV",
+          color: "#ff0000",
+          badge_bg: "#991b1b",
+          description: "FOX, CBS, NBC, ABC, ESPN, TNT, NBA TV, NFL Network",
+        },
+        {
+          id: "paramount_plus",
+          name: "Paramount+",
+          short_name: "Paramount+",
+          color: "#0064ff",
+          badge_bg: "#1d4ed8",
+          description: "NFL on CBS live local & national games",
+        },
+      ],
+    };
+
+    // Enriching cached game backfills watch_url
+    const enriched = enrichGameStreamingServices(billsParamountGame);
+    expect(enriched.streaming_services.find((s) => s.id === "paramount_plus")?.watch_url).toBe(
+      "https://www.paramountplus.com/live-tv/"
+    );
+
+    const handleSave = vi.fn().mockResolvedValue(undefined);
+    const prefs: SportsPreferences = {
+      streaming_services: ["youtube_tv", "paramount_plus"],
+      tracked_teams: ["nfl_buf"],
+      show_in_queue: true,
+      setup_completed: true,
+    };
+
+    render(
+      <SportsTab
+        catalog={DEFAULT_CATALOG}
+        games={[enriched]}
+        preferences={prefs}
+        loading={false}
+        onSavePreferences={handleSave}
+        onRefreshSchedule={vi.fn()}
+      />
+    );
+
+    // Prioritizes direct service (Paramount+) over YouTube TV for the primary Play CTA
+    const playLink = screen.getByRole("link", {
+      name: /Play New England Patriots at Buffalo Bills on Paramount\+/i,
+    });
+    expect(playLink).toHaveTextContent("Play Live on Paramount+");
+    expect(playLink).toHaveAttribute("href", "https://www.paramountplus.com/live-tv/");
+    expect(playLink).toHaveAttribute("target", "_blank");
+    expect(playLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // Owned service badge on the card is a launch link and clicking it does not remove the service
+    const ownedPillLink = screen.getByRole("link", { name: /Open Paramount\+ to watch/i });
+    expect(ownedPillLink).toHaveAttribute("href", "https://www.paramountplus.com/live-tv/");
+    fireEvent.click(ownedPillLink);
+    expect(handleSave).not.toHaveBeenCalled();
+  });
+
+  it("hides the primary Play CTA on completed games and allows adding unowned services from card pills", () => {
+    const completedAndUpcoming: SportsGame[] = [
+      {
+        ...MOCK_GAMES[0],
+        id: "nfl_completed",
+        status: "completed",
+        status_detail: "Final",
+        is_live: false,
+        is_completed: true,
+      },
+      {
+        ...MOCK_GAMES[1],
+        id: "nba_upcoming_unowned",
+      },
+    ];
+
+    const handleSave = vi.fn().mockResolvedValue(undefined);
+    const prefs: SportsPreferences = {
+      streaming_services: ["peacock"],
+      tracked_teams: [],
+      show_in_queue: true,
+      setup_completed: true,
+    };
+
+    render(
+      <SportsTab
+        catalog={DEFAULT_CATALOG}
+        games={completedAndUpcoming}
+        preferences={prefs}
+        loading={false}
+        onSavePreferences={handleSave}
+        onRefreshSchedule={vi.fn()}
+      />
+    );
+
+    // Completed game should not show primary Play CTA
+    expect(screen.queryByText(/Play on Peacock/i)).not.toBeInTheDocument();
+
+    // Unowned service pill still calls onSavePreferences to add the service
+    const addEspnBtn = screen.getByRole("button", { name: /Add ESPN\+ \/ ESPN App to my streaming services/i });
+    fireEvent.click(addEspnBtn);
+    expect(handleSave).toHaveBeenCalledWith({
+      streaming_services: ["peacock", "espn_plus"],
+      setup_completed: true,
+    });
+  });
 });
