@@ -71,6 +71,9 @@ def enrich_media_item(item: dict[str, Any], media_type: str) -> dict[str, Any]:
         "title": item.get("title") or item.get("name"),
         "overview": item.get("overview", ""),
         "poster_url": poster_url(item.get("poster_path")),
+        # Raw TMDB path is persisted by the AI agent, quiz and batch-rating flows; without it
+        # those titles are stored with no poster.
+        "poster_path": item.get("poster_path"),
         "backdrop_url": poster_url(item.get("backdrop_path"), "w780"),
         "release_date": release,
         "days_away": days,

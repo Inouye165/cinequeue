@@ -144,16 +144,15 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
     try {
       for (const item of draftItems) {
         if (!item.tmdb_id || item.tmdb_id <= 0) continue;
+        if (!item.rating || item.rating <= 0) continue;
         const mediaType = item.media_type === "tv" ? "tv" : "movie";
-        await movieService.saveMovie(
+        await movieService.rateMovie(
           {
             tmdbId: item.tmdb_id,
             mediaType,
             title: item.title,
-            posterPath: normalizePosterPath(item.poster_path),
+            posterPath: normalizePosterPath(item.poster_path || item.poster_url),
             releaseDate: item.release_date ?? undefined,
-            status: "watched",
-            watchStatus: "watched",
             rating: item.rating,
           },
           ownerId
