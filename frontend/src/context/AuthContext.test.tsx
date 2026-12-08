@@ -106,6 +106,28 @@ describe("AuthContext and AuthProvider", () => {
     expect(api.createSession).not.toHaveBeenCalled();
   });
 
+  it("keeps the established session mounted when Firebase refreshes the ID token", async () => {
+    const states: ReturnType<typeof useAuth>[] = [];
+    render(<AuthProvider><TestConsumer onState={(s) => { states.push(s); }} /></AuthProvider>);
+    await waitFor(() => expect(authStateChangedCallback).not.toBeNull());
+    const firebaseUser = {
+      uid: "refresh-user", email: "refresh@example.com", getIdToken: vi.fn().mockResolvedValue("token-1"),
+    };
+    await act(async () => { await authStateChangedCallback!(firebaseUser); });
+    await waitFor(() => expect(states[states.length - 1]?.sessionReady).toBe(true));
+    expect(api.createSession).toHaveBeenCalledTimes(1);
+
+    const establishedIndex = states.length;
+    firebaseUser.getIdToken.mockResolvedValue("token-2");
+    await act(async () => { await authStateChangedCallback!(firebaseUser); });
+
+    await waitFor(() => expect(states[states.length - 1]?.idToken).toBe("token-2"));
+    const afterRefresh = states.slice(establishedIndex);
+    // No intermediate render may drop the user or the session (which unmounts the dashboard).
+    expect(afterRefresh.every((s) => s.sessionReady && s.user?.uid === "refresh-user")).toBe(true);
+    expect(api.createSession).toHaveBeenCalledTimes(1);
+  });
+
   it("retains the local owner when the cloud session cannot be created", async () => {
     vi.mocked(api.createSession).mockRejectedValueOnce(new Error("Cloud unavailable"));
     let latestState: ReturnType<typeof useAuth> | undefined;

@@ -63,6 +63,23 @@ it("renders a device-only workspace while cloud startup is unresolved", async ()
   expect(await db.syncQueue.count()).toBe(0);
 });
 
+it("does not carry discovery errors across tabs and explains filtered-out lists", async () => {
+  await movieService.saveMovie({ tmdbId: 201, mediaType: "movie", title: "Queue Film" }, "guest_local");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Queue Film" });
+
+  fireEvent.click(screen.getByRole("tab", { name: "TV" }));
+  await screen.findByText("No titles on this list match the current filter.");
+  fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+  await screen.findByRole("heading", { name: "Queue Film" });
+
+  fireEvent.click(screen.getByRole("tab", { name: "Trending" }));
+  await screen.findByText(/Discovery requires an online cloud session/);
+  fireEvent.click(screen.getByRole("tab", { name: "My Queue" }));
+  await screen.findByRole("heading", { name: "Queue Film" });
+  expect(screen.queryByText(/Discovery requires an online cloud session/)).toBeNull();
+});
+
 it("keeps saved movies available when authentication fails and permits offline removal", async () => {
   localStorage.setItem("cinequeue_local_owner", "account-A");
   await movieService.saveMovie({ tmdbId: 101, title: "Saved Film" }, "account-A");

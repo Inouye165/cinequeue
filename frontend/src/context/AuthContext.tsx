@@ -162,6 +162,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const authSequenceRef = useRef(0);
   const adminMePromiseRef = useRef<Promise<any> | null>(null);
   const logoutPromiseRef = useRef<Promise<void> | null>(null);
+  // UID whose backend session is fully established. Firebase's onIdTokenChanged also fires
+  // on hourly token refreshes; for this UID those only need the new token, not a full re-auth.
+  const establishedUidRef = useRef<string | null>(null);
 
   const fetchAdminMe = async (token: string): Promise<{ username: string; is_admin?: boolean }> => {
     if (adminMePromiseRef.current) {
@@ -217,8 +220,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               setLoading(false);
               return;
             }
+            if (firebaseUser && establishedUidRef.current === firebaseUser.uid) {
+              // Token refresh for the already-established session: swap in the new token without
+              // tearing down the user, sync worker, or mounted UI.
+              try {
+                const refreshedToken = await firebaseUser.getIdToken();
+                if (!active || generation !== generationRef.current || establishedUidRef.current !== firebaseUser.uid) return;
+                setAuthToken(refreshedToken);
+                setIdToken(refreshedToken);
+                recordEvent("id_token_refreshed", "success");
+              } catch (err: any) {
+                authLog.warn("Token refresh failed; keeping existing session", { error: err?.message });
+              }
+              return;
+            }
             const sequence = ++authSequenceRef.current;
             const isCurrent = () => active && generation === generationRef.current && sequence === authSequenceRef.current;
+            establishedUidRef.current = null;
             syncService.setAuthenticatedOwner(null);
             adminMePromiseRef.current = null;
             setSessionReady(false);
@@ -322,6 +340,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
                     authLog.info("performAuthSequence: setting sessionReady=true, loading=false");
                     syncService.setAuthenticatedOwner(uInfo.uid);
+                    establishedUidRef.current = uInfo.uid;
                     setSessionReady(true);
                     setUser(uInfo);
                     setLoading(false);
@@ -425,6 +444,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     if (!isCurrent()) return;
                     
                     const errMsg = err.message || "Session or role resolution failed";
+                    establishedUidRef.current = null;
                     authLog.error("performAuthSequence FAILED", { error: errMsg });
                     recordEvent("auth_context_state_update_started", "start");
                     setError(errMsg);
@@ -542,6 +562,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const handleUnauthorized = () => {
       authSequenceRef.current++;
+      establishedUidRef.current = null;
       adminMePromiseRef.current = null;
       setAuthToken(null);
       syncService.setAuthenticatedOwner(null);
@@ -612,6 +633,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     const seq = ++authSequenceRef.current;
+    establishedUidRef.current = null;
     adminMePromiseRef.current = null;
     setAuthToken(null);
     syncService.setAuthenticatedOwner(null);
@@ -701,12 +723,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!isCurrent()) return;
         await api.createSession(token, csrfData.csrf_token);
         if (!isCurrent()) return;
+        establishedUidRef.current = currentUser.uid;
         setSessionReady(true);
         const adminRes = await fetchAdminMe(token);
         if (!isCurrent()) return;
         setIsAdmin(Boolean(adminRes?.username && adminRes?.is_admin !== false));
       } catch (err: any) {
         if (!isCurrent()) return;
+        establishedUidRef.current = null;
         setSessionReady(false);
         setIsAdmin(false);
         const isForbidden = err.message?.includes("403") || err.status === 403;

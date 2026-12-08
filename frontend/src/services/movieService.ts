@@ -266,6 +266,30 @@ export const movieService = {
     return movie;
   },
 
+  /**
+   * Save a positive rating without pulling the title out of the list it is tracked on.
+   * Titles in My Queue, To Watch, Monitoring or My Library keep their status; untracked
+   * titles become "watched". Mirrors the dashboard's inline rating behaviour.
+   */
+  async rateMovie(
+    movieData: Partial<LocalMovie> & { title: string; tmdbId: number; rating: number },
+    ownerId: string
+  ): Promise<LocalMovie> {
+    const id = `${movieData.mediaType || "movie"}_${movieData.tmdbId}`;
+    const existing = await db.movies.get([ownerId, id]);
+    const live = existing && !existing.deletedAt ? existing : undefined;
+    const trackedStatuses = ["queue", "to_watch", "following", "library"];
+    const isTracked = Boolean(live && (live.isOwned || trackedStatuses.includes(live.status)));
+    return this.saveMovie(
+      {
+        ...movieData,
+        status: isTracked ? live!.status : "watched",
+        watchStatus: "watched",
+      },
+      ownerId
+    );
+  },
+
   async deleteMovie(id: string, tmdbId: number, mediaType: string, ownerId: string): Promise<void> {
     const existing = await db.movies.get([ownerId, id]);
     await this.saveMovie(

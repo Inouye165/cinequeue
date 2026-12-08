@@ -228,6 +228,8 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     });
     return () => {
       active = false;
+      // Leaving the tab mid-load must not strand the skeleton on the next tab.
+      setLoading(false);
     };
   }, [tab, user, loadRatedMovies]);
 
@@ -292,6 +294,13 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     setSearchFilters(initialSearchFilters);
     setQuery("");
   };
+
+  // Error banners are contextual (e.g. "Discovery requires an online cloud session");
+  // do not carry them onto the next tab. Declared before the fetch effect so a new tab's
+  // own error is not cleared.
+  useEffect(() => {
+    setError(null);
+  }, [tab]);
 
   // Handle remote data fetching when tab is a remote tab (with local-first IndexedDB caching for discovery feeds)
   useEffect(() => {
@@ -402,6 +411,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       if (searchTimer !== undefined) {
         window.clearTimeout(searchTimer);
       }
+      // The aborted request's finally block skips setLoading(false); reset it here so a
+      // local tab opened mid-fetch shows its items instead of a permanent skeleton.
+      setLoading(false);
     };
   }, [tab, user, query, searchFilters]);
 
@@ -826,6 +838,14 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const [queueFilter, setQueueFilter] = useState<"all" | "available" | "upcoming" | "tv" | "movies" | "sports">("all");
   const [isSportsSetupModalOpen, setIsSportsSetupModalOpen] = useState(false);
 
+  const isLocalTab = ["watchlist", "to-watch", "following", "library"].includes(tab);
+  const sportsChipAvailable =
+    tab === "watchlist" && sportsPrefs.show_in_queue && sportsPrefs.tracked_teams.length > 0;
+  // Filter chips only render on local tabs (and "Sports" only on My Queue). Never apply a
+  // filter the user cannot see, or search/discovery results silently disappear.
+  const activeQueueFilter =
+    !isLocalTab || (queueFilter === "sports" && !sportsChipAvailable) ? "all" : queueFilter;
+
   const userServicesSet = useMemo(
     () => new Set(sportsPrefs.streaming_services),
     [sportsPrefs.streaming_services]
@@ -853,7 +873,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
 
   const queueSportsGames = useMemo(() => {
     if (!sportsPrefs.show_in_queue || !sportsPrefs.tracked_teams.length) return [];
-    if (queueFilter === "tv" || queueFilter === "movies") return [];
+    if (activeQueueFilter === "tv" || activeQueueFilter === "movies") return [];
     return sportsGames
       .filter((g) => {
         if (g.is_completed) return false;
@@ -864,11 +884,11 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           g.streaming_service_ids.some((id) => userServicesSet.has(id)) ||
           g.streaming_services.some((s) => userServicesSet.has(s.id));
         if (!isWatchable) return false;
-        if (queueFilter === "available") return g.is_live;
+        if (activeQueueFilter === "available") return g.is_live;
         return true;
       })
       .slice(0, 6);
-  }, [sportsPrefs.show_in_queue, sportsPrefs.tracked_teams, sportsGames, queueFilter, trackedTeamsSet, userServicesSet]);
+  }, [sportsPrefs.show_in_queue, sportsPrefs.tracked_teams, sportsGames, activeQueueFilter, trackedTeamsSet, userServicesSet]);
 
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [agentModalTab, setAgentModalTab] = useState<"chat" | "settings" | "logs">("chat");
@@ -878,25 +898,24 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     setAgentModalOpen(true);
   };
 
-  const isLocalTab = ["watchlist", "to-watch", "following", "library"].includes(tab);
   const rawItems = isLocalTab ? localItems : remoteItems;
 
   const items = useMemo(() => {
-    if (queueFilter === "sports") return [];
-    if (queueFilter === "all") return rawItems;
+    if (activeQueueFilter === "sports") return [];
+    if (activeQueueFilter === "all") return rawItems;
     return rawItems.filter((item) => {
       const status = buildQueueAvailabilityStatus(item);
-      if (queueFilter === "available") {
+      if (activeQueueFilter === "available") {
         return status.state === "available" || status.state === "partially_available" || status.state === "complete";
       }
-      if (queueFilter === "upcoming") {
+      if (activeQueueFilter === "upcoming") {
         return status.state === "upcoming" || status.state === "releasing_today" || status.state === "confirmed_tbd";
       }
-      if (queueFilter === "tv") return item.media_type === "tv";
-      if (queueFilter === "movies") return item.media_type === "movie";
+      if (activeQueueFilter === "tv") return item.media_type === "tv";
+      if (activeQueueFilter === "movies") return item.media_type === "movie";
       return true;
     });
-  }, [rawItems, queueFilter]);
+  }, [rawItems, activeQueueFilter]);
 
   const sectionTitle = useMemo(() => {
     if (tab !== "search") {
@@ -1023,7 +1042,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                 { id: "upcoming", label: "Upcoming" },
                 { id: "tv", label: "TV" },
                 { id: "movies", label: "Movies" },
-                ...(tab === "watchlist" && sportsPrefs.show_in_queue && sportsPrefs.tracked_teams.length > 0
+                ...(sportsChipAvailable
                   ? ([{ id: "sports", label: "🏈🏀 Sports" }] as const)
                   : []),
               ] as const
@@ -1031,10 +1050,10 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
               <button
                 key={chip.id}
                 type="button"
-                className={`filter-chip ${queueFilter === chip.id ? "active" : ""}`}
+                className={`filter-chip ${activeQueueFilter === chip.id ? "active" : ""}`}
                 onClick={() => setQueueFilter(chip.id)}
                 role="tab"
-                aria-selected={queueFilter === chip.id}
+                aria-selected={activeQueueFilter === chip.id}
               >
                 {chip.label}
               </button>
@@ -1248,7 +1267,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         </div>
       ) : (
         <div className="empty-state">
-          {tab === "watchlist" && queueFilter === "sports" ? (
+          {tab === "watchlist" && activeQueueFilter === "sports" ? (
             <div>
               <p>
                 No upcoming games for your tracked teams match your current streaming services (
@@ -1270,6 +1289,13 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                   View All Games in Sports Tab →
                 </button>
               </div>
+            </div>
+          ) : isLocalTab && activeQueueFilter !== "all" && localItems.length > 0 ? (
+            <div>
+              <p>No titles on this list match the current filter.</p>
+              <button type="button" className="pill-button secondary" onClick={() => setQueueFilter("all")}>
+                Show all
+              </button>
             </div>
           ) : tab === "watchlist"
             ? "Your queue is empty. Search for upcoming or anticipated shows and movies to add."

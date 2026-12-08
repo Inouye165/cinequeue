@@ -78,19 +78,27 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     rating?: number | null;
   }) => {
     if (!params.tmdbId || params.tmdbId <= 0) return;
-    await movieService.saveMovie(
-      {
-        tmdbId: params.tmdbId,
-        mediaType: params.mediaType === "tv" ? "tv" : "movie",
-        title: params.title,
-        posterPath: normalizePosterPath(params.posterPath),
-        releaseDate: params.releaseDate ?? undefined,
-        status: params.status,
-        watchStatus: params.watchStatus,
-        rating: params.rating,
-      },
-      ownerId
-    );
+    const base = {
+      tmdbId: params.tmdbId,
+      mediaType: params.mediaType === "tv" ? "tv" : "movie",
+      title: params.title,
+      posterPath: normalizePosterPath(params.posterPath),
+      releaseDate: params.releaseDate ?? undefined,
+    };
+    if (typeof params.rating === "number" && params.rating > 0) {
+      // Rating must not move a title out of Queue / To Watch / Monitoring / Library.
+      await movieService.rateMovie({ ...base, rating: params.rating }, ownerId);
+    } else {
+      await movieService.saveMovie(
+        {
+          ...base,
+          status: params.status,
+          watchStatus: params.watchStatus,
+          rating: params.rating,
+        },
+        ownerId
+      );
+    }
     if (ownerId !== "guest_local") {
       void syncService.triggerSync(ownerId);
     }

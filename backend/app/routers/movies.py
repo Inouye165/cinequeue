@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 from typing import Any
 
@@ -8,6 +9,16 @@ from app.auth import get_current_user
 from app.services.tmdb import TmdbClient, TmdbUpstreamError, fetch_news
 
 logger = logging.getLogger(__name__)
+
+# Shape-compatible placeholder used when TMDB watch providers are temporarily unavailable.
+_EMPTY_WATCH_PROVIDERS: dict[str, Any] = {
+    "link": None,
+    "categories": {"streaming": [], "free": [], "rent": [], "buy": []},
+    "is_free_streaming": False,
+    "is_on_sale": False,
+    "buy_original_price": None,
+    "buy_current_price": None,
+}
 
 
 async def _enrich_with_watch_providers(
@@ -254,28 +265,43 @@ async def media_details(
                 logger.warning(f"Could not retrieve user rating for {media_type}/{tmdb_id}: {e}")
             return None
 
-        # Concurrently fetch other details and user rating
-        providers, reviews, release_info, news, trailers, cast_changes, user_rating = await asyncio.gather(
-            tmdb.get_watch_providers(media_type, tmdb_id),
-            tmdb.get_reviews(media_type, tmdb_id),
-            tmdb.get_release_info(media_type, tmdb_id),
-            fetch_news(details["title"]),
-            tmdb.get_videos(media_type, tmdb_id),
-            cast_changes_task,
-            _lookup_user_rating(),
+        # Concurrently fetch secondary details and user rating. The core details above are
+        # required; these sections are optional, so one failing TMDB call (429/5xx/timeout)
+        # degrades only its own section instead of failing the whole detail view with 502.
+        secondary_parts = (
+            ("watch_providers", tmdb.get_watch_providers(media_type, tmdb_id), _EMPTY_WATCH_PROVIDERS),
+            ("reviews", tmdb.get_reviews(media_type, tmdb_id), []),
+            ("release_info", tmdb.get_release_info(media_type, tmdb_id), {}),
+            ("news", fetch_news(details["title"]), []),
+            ("trailers", tmdb.get_videos(media_type, tmdb_id), []),
+            ("cast_changes", cast_changes_task, None),
+            ("user_rating", _lookup_user_rating(), None),
         )
+        results = await asyncio.gather(*(part[1] for part in secondary_parts), return_exceptions=True)
+        secondary: dict[str, Any] = {}
+        for (name, _, default), result in zip(secondary_parts, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Media details section %s unavailable for %s/%s: %s",
+                    name, media_type, tmdb_id, type(result).__name__,
+                )
+                secondary[name] = copy.deepcopy(default)
+            else:
+                secondary[name] = result
 
         logger.info(f"Media details retrieved successfully for {media_type}/{tmdb_id}")
         return {
             **details,
-            "watch_providers": providers,
-            "reviews": reviews,
-            "release_info": release_info,
-            "news": news,
-            "trailers": trailers,
+            "watch_providers": secondary["watch_providers"],
+            "reviews": secondary["reviews"],
+            "release_info": secondary["release_info"],
+            "news": secondary["news"],
+            "trailers": secondary["trailers"],
             "next_season": next_season,
-            "cast_changes": cast_changes,
-            "user_rating": user_rating,
+            "cast_changes": secondary["cast_changes"],
+            "user_rating": secondary["user_rating"],
         }
     except HTTPException:
         raise

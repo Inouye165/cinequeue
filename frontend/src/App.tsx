@@ -34,6 +34,12 @@ function CinequeueApp() {
   const [approvals, setApprovals] = useState<any[]>([]);
   const [loginLogs, setLoginLogs] = useState<any[]>([]);
 
+  // Once a cloud session is established, the "Sign in to sync" screen has done its job.
+  // Leaving the flag set would bounce the user back to UserLogin on any transient session reset.
+  useEffect(() => {
+    if (sessionReady) setShowUserLogin(false);
+  }, [sessionReady]);
+
   const activeAdminName = adminUsername || (contextIsAdmin && (profile?.email || user?.email) ? (profile?.email || user?.email) : null);
 
   const loadAdminData = useCallback(async (signal?: AbortSignal) => {
