@@ -20,6 +20,7 @@ import { DEFAULT_CATALOG, sportsService } from "../services/sportsService";
 import { syncService } from "../services/syncService";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { buildQueueAvailabilityStatus, sortQueueItems } from "../utils/queueStatusUtils";
+import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
 import type {
   MediaDetails,
   MediaItem,
@@ -1048,6 +1049,18 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           <div className="media-grid">
             {ratedMovies.map((movie) => {
               const posterUrl = formatPosterUrl(movie.poster_url || movie.poster_path);
+              const watchMatch = watchlist.find(
+                (i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === `${movie.media_type}:${movie.tmdb_id}`
+              );
+              const playTarget = resolveMediaPlayTarget(
+                {
+                  id: movie.tmdb_id,
+                  media_type: movie.media_type,
+                  title: movie.title,
+                  watch_providers: watchMatch?.watch_providers,
+                },
+                userServicesSet
+              );
               return (
                 <div key={`${movie.media_type}:${movie.tmdb_id}`} className="media-card rated-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                   <div
@@ -1076,28 +1089,47 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                         size="md"
                       />
                     </div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "4px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "4px", gap: "8px" }}>
                       <span style={{ fontSize: "0.75rem", color: "rgba(255, 255, 255, 0.5)" }}>
                         Rated {movie.rated_ago || "recently"}
                       </span>
-                      <button
-                        type="button"
-                        title="Remove rating"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleEditRatedMovie(movie, 0);
-                        }}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          color: "rgba(255, 99, 132, 0.8)",
-                          cursor: "pointer",
-                          fontSize: "0.85rem",
-                          padding: "2px 6px",
-                        }}
-                      >
-                        🗑️
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <button
+                          type="button"
+                          className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+                          disabled={!playTarget.playable}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            launchStreamUrl(playTarget.url, playTarget.androidPackage);
+                          }}
+                          title={playTarget.reason}
+                          aria-label={
+                            playTarget.playable
+                              ? `Play ${movie.title} on ${playTarget.serviceName}`
+                              : `${movie.title}: ${playTarget.reason}`
+                          }
+                        >
+                          {playTarget.playable ? `▶ ${playTarget.serviceName}` : "▶ Play"}
+                        </button>
+                        <button
+                          type="button"
+                          title="Remove rating"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleEditRatedMovie(movie, 0);
+                          }}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            color: "rgba(255, 99, 132, 0.8)",
+                            cursor: "pointer",
+                            fontSize: "0.85rem",
+                            padding: "2px 6px",
+                          }}
+                        >
+                          🗑️
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

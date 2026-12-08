@@ -1,5 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
+  buildAndroidIntentUrl,
+  isAndroidDevice,
   launchStreamUrl,
   resolveGamePlayTarget,
   resolveMediaPlayTarget,
@@ -114,5 +116,18 @@ describe("streamingLauncher", () => {
 
     expect(launchStreamUrl("javascript:alert(1)")).toBe(false);
     expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("builds Android intent URLs with browser fallback when androidPackage is provided", () => {
+    expect(isAndroidDevice("Mozilla/5.0 (Linux; Android 14; Pixel 8)")).toBe(true);
+    expect(isAndroidDevice("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe(false);
+
+    const intent = buildAndroidIntentUrl(
+      "https://www.netflix.com/search?q=Inception",
+      "com.netflix.mediaclient"
+    );
+    expect(intent).toBe(
+      "intent://www.netflix.com/search?q=Inception#Intent;scheme=https;package=com.netflix.mediaclient;S.browser_fallback_url=https%3A%2F%2Fwww.netflix.com%2Fsearch%3Fq%3DInception;end"
+    );
   });
 });

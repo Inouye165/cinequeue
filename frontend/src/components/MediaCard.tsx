@@ -254,7 +254,7 @@ export function MediaCard({
             disabled={!playTarget.playable}
             onClick={(e) => {
               e.stopPropagation();
-              launchStreamUrl(playTarget.url);
+              launchStreamUrl(playTarget.url, playTarget.androidPackage);
             }}
             title={playTarget.reason}
             aria-label={

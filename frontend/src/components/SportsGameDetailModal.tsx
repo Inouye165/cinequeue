@@ -158,7 +158,7 @@ export const SportsGameDetailModal: React.FC<SportsGameDetailModalProps> = ({
               type="button"
               className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
               disabled={!playTarget.playable}
-              onClick={() => launchStreamUrl(playTarget.url)}
+              onClick={() => launchStreamUrl(playTarget.url, playTarget.androidPackage)}
               title={playTarget.reason}
               aria-label={playTarget.playable ? `${playTarget.label} in new browser tab` : playTarget.reason}
             >
