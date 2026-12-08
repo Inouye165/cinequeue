@@ -1,0 +1,118 @@
+import { describe, expect, it, vi, afterEach } from "vitest";
+import {
+  launchStreamUrl,
+  resolveGamePlayTarget,
+  resolveMediaPlayTarget,
+} from "../streamingLauncher";
+import type { MediaItem, SportsGame } from "../../types";
+
+function makeGame(overrides: Partial<SportsGame> = {}): SportsGame {
+  return {
+    id: "game_1",
+    league: "NBA",
+    title: "Boston Celtics at Los Angeles Lakers",
+    short_title: "BOS @ LAL",
+    start_time: "2026-12-08T20:00:00Z",
+    status: "live",
+    status_detail: "Q3 5:12",
+    is_live: true,
+    is_completed: false,
+    away_team: { id: "nba_bos", league: "NBA", abbr: "BOS", name: "Boston Celtics", short_name: "Celtics", logo: "" },
+    home_team: { id: "nba_lal", league: "NBA", abbr: "LAL", name: "Los Angeles Lakers", short_name: "Lakers", logo: "" },
+    broadcasts: ["NBC", "Peacock"],
+    streaming_service_ids: ["peacock", "youtube_tv"],
+    streaming_services: [
+      { id: "peacock", name: "Peacock", short_name: "Peacock", color: "#000", badge_bg: "#1e293b", description: "" },
+      { id: "youtube_tv", name: "YouTube TV / Live TV", short_name: "YouTube TV", color: "#f00", badge_bg: "#991b1b", description: "" },
+    ],
+    ...overrides,
+  };
+}
+
+describe("streamingLauncher", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("resolves a playable game when user owns a matching streaming service", () => {
+    const target = resolveGamePlayTarget(makeGame(), new Set(["peacock"]));
+    expect(target.playable).toBe(true);
+    expect(target.url).toBe("https://www.peacocktv.com/");
+    expect(target.serviceName).toBe("Peacock");
+    expect(target.label).toBe("▶ Play on Peacock");
+  });
+
+  it("marks a game unavailable when user has no matching streaming service", () => {
+    const target = resolveGamePlayTarget(makeGame(), new Set(["netflix"]));
+    expect(target.playable).toBe(false);
+    expect(target.url).toBeNull();
+  });
+
+  it("resolves a Netflix show with a search URL in a new browser", () => {
+    const show: MediaItem = {
+      id: 66732,
+      media_type: "tv",
+      title: "Stranger Things",
+      watch_providers: {
+        link: "https://www.themoviedb.org/tv/66732/watch",
+        categories: {
+          streaming: [{ name: "Netflix" }],
+        },
+      },
+    };
+
+    const target = resolveMediaPlayTarget(show, new Set(["netflix"]));
+    expect(target.playable).toBe(true);
+    expect(target.serviceName).toBe("Netflix");
+    expect(target.url).toBe("https://www.netflix.com/search?q=Stranger%20Things");
+  });
+
+  it("prefers the user's configured streaming service when multiple providers exist", () => {
+    const movie: MediaItem = {
+      id: 100,
+      media_type: "movie",
+      title: "Example Movie",
+      watch_providers: {
+        categories: {
+          streaming: [{ name: "Hulu" }, { name: "Max" }],
+        },
+      },
+    };
+
+    const target = resolveMediaPlayTarget(movie, new Set(["max"]));
+    expect(target.playable).toBe(true);
+    expect(target.serviceName).toBe("Max");
+    expect(target.url).toBe("https://play.max.com/search?q=Example%20Movie");
+  });
+
+  it("marks a show/movie unavailable when no streaming or free providers exist", () => {
+    const movie: MediaItem = {
+      id: 101,
+      media_type: "movie",
+      title: "Rent Only Movie",
+      watch_providers: {
+        categories: {
+          rent: [{ name: "Apple TV" }],
+          buy: [{ name: "Amazon Video" }],
+        },
+      },
+    };
+
+    const target = resolveMediaPlayTarget(movie);
+    expect(target.playable).toBe(false);
+    expect(target.url).toBeNull();
+  });
+
+  it("opens safe http/https URLs in a new browser tab with noopener,noreferrer", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    expect(launchStreamUrl("https://www.netflix.com/search?q=Dune")).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://www.netflix.com/search?q=Dune",
+      "_blank",
+      "noopener,noreferrer"
+    );
+
+    expect(launchStreamUrl("javascript:alert(1)")).toBe(false);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+});

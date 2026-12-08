@@ -110,4 +110,46 @@ describe("MediaCard", () => {
     fireEvent.click(addOption);
     expect(handleAdd).toHaveBeenCalledWith(mockMovie);
   });
+
+  it("renders an active Play button when streaming on Netflix and opens in a new browser tab", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const netflixMovie: MediaItem = {
+      ...mockMovie,
+      watch_providers: {
+        categories: {
+          streaming: [{ name: "Netflix" }],
+        },
+      },
+    };
+
+    render(
+      <MediaCard
+        item={netflixMovie}
+        onOpen={() => {}}
+      />
+    );
+
+    const playBtn = screen.getByRole("button", { name: "Play Inception on Netflix" }) as HTMLButtonElement;
+    expect(playBtn.disabled).toBe(false);
+    fireEvent.click(playBtn);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://www.netflix.com/search?q=Inception",
+      "_blank",
+      "noopener,noreferrer"
+    );
+    openSpy.mockRestore();
+  });
+
+  it("renders a disabled/greyed-out Play button when not available to stream", () => {
+    render(
+      <MediaCard
+        item={mockMovie}
+        onOpen={() => {}}
+      />
+    );
+
+    const playBtn = screen.getByRole("button", { name: /Inception: Not currently available on streaming/i }) as HTMLButtonElement;
+    expect(playBtn.disabled).toBe(true);
+    expect(playBtn.className).toContain("is-unavailable");
+  });
 });

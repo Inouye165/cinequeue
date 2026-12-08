@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { SportsGame, SportsTeam } from "../types";
+import { launchStreamUrl, resolveGamePlayTarget } from "../utils/streamingLauncher";
 
 interface SportsGameDetailModalProps {
   game: SportsGame | null;
@@ -109,6 +110,7 @@ export const SportsGameDetailModal: React.FC<SportsGameDetailModalProps> = ({
   const awayTracked = trackedTeams.has(game.away_team.id);
   const homeTracked = trackedTeams.has(game.home_team.id);
   const matchingServices = game.streaming_services.filter((s) => userServices.has(s.id));
+  const playTarget = resolveGamePlayTarget(game, userServices);
   const refreshing = isRefreshing || localRefreshing;
 
   const awayLines = game.away_team.linescores || [];
@@ -152,6 +154,16 @@ export const SportsGameDetailModal: React.FC<SportsGameDetailModalProps> = ({
           </div>
 
           <div className="sports-fullscreen-topbar-actions">
+            <button
+              type="button"
+              className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+              disabled={!playTarget.playable}
+              onClick={() => launchStreamUrl(playTarget.url)}
+              title={playTarget.reason}
+              aria-label={playTarget.playable ? `${playTarget.label} in new browser tab` : playTarget.reason}
+            >
+              {playTarget.label}
+            </button>
             {onRefreshScores && (
               <button
                 type="button"

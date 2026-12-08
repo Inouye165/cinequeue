@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
 import { DEFAULT_TEAMS, toLocalDateKey } from "../services/sportsService";
 import { SportsGameDetailModal } from "./SportsGameDetailModal";
+import { launchStreamUrl, resolveGamePlayTarget } from "../utils/streamingLauncher";
 
 interface SportsTabProps {
   catalog: SportsCatalog;
@@ -174,6 +175,7 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = ({
     : `Streams on ${requiredServiceNames}`;
 
   const availabilitySecondaryText = `🗓️ ${formatGameTime(game.start_time, game.status_detail)}`;
+  const playTarget = resolveGamePlayTarget(game, userServices);
 
   return (
     <article
@@ -438,6 +440,19 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = ({
             })}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "8px", marginLeft: "auto" }}>
+            <button
+              type="button"
+              className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+              disabled={!playTarget.playable}
+              onClick={(e) => {
+                e.stopPropagation();
+                launchStreamUrl(playTarget.url);
+              }}
+              title={playTarget.reason}
+              aria-label={playTarget.playable ? `${playTarget.label} in new browser tab` : playTarget.reason}
+            >
+              {playTarget.label}
+            </button>
             {compactQueueMode && onOpenSetupModal && (
               <button
                 type="button"

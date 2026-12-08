@@ -3,6 +3,7 @@ import type { MediaItem, WatchlistItem } from "../types";
 import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { buildQueueAvailabilityStatus } from "../utils/queueStatusUtils";
+import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
 
 interface Props {
   item: MediaItem;
@@ -22,6 +23,7 @@ interface Props {
   onMoveToQueue?: (item: MediaItem) => void;
   onDragStartItem?: (item: MediaItem) => void;
   onDragEndItem?: () => void;
+  userServices?: Set<string>;
 }
 
 function formatFormat(format?: string | null) {
@@ -59,6 +61,7 @@ export function MediaCard({
   onMoveToQueue,
   onDragStartItem,
   onDragEndItem,
+  userServices,
 }: Props) {
   const [imageError, setImageError] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -70,6 +73,7 @@ export function MediaCard({
   const posterUrl = formatPosterUrl(rawPoster);
 
   const status = buildQueueAvailabilityStatus(item);
+  const playTarget = resolveMediaPlayTarget(item, userServices);
 
   // Close overflow menu on outside click or Escape
   useEffect(() => {
@@ -242,6 +246,25 @@ export function MediaCard({
               View details
             </button>
           )}
+
+          {/* Play on Streaming Service Button (greyed out when unavailable) */}
+          <button
+            type="button"
+            className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+            disabled={!playTarget.playable}
+            onClick={(e) => {
+              e.stopPropagation();
+              launchStreamUrl(playTarget.url);
+            }}
+            title={playTarget.reason}
+            aria-label={
+              playTarget.playable
+                ? `Play ${item.title} on ${playTarget.serviceName}`
+                : `${item.title}: ${playTarget.reason}`
+            }
+          >
+            {playTarget.playable ? `▶ ${playTarget.serviceName}` : "▶ Play"}
+          </button>
 
           {/* Kebab Overflow Menu */}
           <div className="overflow-menu-container" ref={menuRef}>

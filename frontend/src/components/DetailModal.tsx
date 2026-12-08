@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { MediaDetails, Trailer } from "../types";
 import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
+import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
 
 interface Props {
   details: MediaDetails;
@@ -22,6 +23,7 @@ interface Props {
   onMoveToFollowing: () => void;
   onMoveToQueue: () => void;
   onUpdateWatchOptions: (watchFreeStreaming: boolean, watchOnSaleBuy: boolean) => void;
+  userServices?: Set<string>;
 }
 
 const TRAILER_KEY_RE = /^[A-Za-z0-9_-]{6,20}$/;
@@ -121,8 +123,10 @@ export function DetailModal({
   onMoveToFollowing,
   onMoveToQueue,
   onUpdateWatchOptions,
+  userServices,
 }: Props) {
   const providers = details.watch_providers?.categories ?? {};
+  const playTarget = resolveMediaPlayTarget(details, userServices);
   const releaseInfo = details.release_info as Record<string, string | number | null | undefined>;
   const touchStartYRef = useRef<number | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
@@ -297,6 +301,21 @@ export function DetailModal({
               </div>
               
               <div className="detail-owned-section">
+                <button
+                  type="button"
+                  className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+                  disabled={!playTarget.playable}
+                  onClick={() => launchStreamUrl(playTarget.url)}
+                  title={playTarget.reason}
+                  aria-label={
+                    playTarget.playable
+                      ? `${playTarget.label} in new browser tab`
+                      : `${details.title}: ${playTarget.reason}`
+                  }
+                >
+                  {playTarget.label}
+                </button>
+
                 {/* Queue / Following buttons */}
                 {!isOwned && (
                   <>

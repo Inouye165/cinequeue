@@ -1163,6 +1163,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                 onMoveToWatch={moveToWatch}
                 onMoveToFollowing={moveToFollowing}
                 onMoveToQueue={moveToQueue}
+                userServices={userServicesSet}
                 onDragStartItem={isOwned ? undefined : (dragItem) => setDraggedItem(dragItem)}
                 onDragEndItem={() => {
                   setDraggedItem(null);
@@ -1266,6 +1267,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
               onMoveToFollowing={() => void moveToFollowing(selected)}
               onMoveToQueue={() => void moveToQueue(selected)}
               onUpdateWatchOptions={handleUpdateWatchOptions}
+              userServices={userServicesSet}
             />
           );
         })()

@@ -291,4 +291,39 @@ describe("SportsTab Component", () => {
     fireEvent.click(screen.getByRole("button", { name: /Close game scoreboard/i }));
     expect(screen.queryByRole("dialog", { name: /scoreboard/i })).toBeNull();
   });
+
+  it("renders Play button that launches matching streaming service and disables when unavailable", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const prefs: SportsPreferences = {
+      streaming_services: ["peacock"],
+      tracked_teams: [],
+      show_in_queue: true,
+      setup_completed: true,
+    };
+
+    render(
+      <SportsTab
+        catalog={DEFAULT_CATALOG}
+        games={MOCK_GAMES}
+        preferences={prefs}
+        loading={false}
+        onSavePreferences={vi.fn()}
+        onRefreshSchedule={vi.fn()}
+      />
+    );
+
+    const playableBtn = screen.getByRole("button", { name: /Play on Peacock in new browser tab/i });
+    expect(playableBtn).not.toBeDisabled();
+    fireEvent.click(playableBtn);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://www.peacocktv.com/",
+      "_blank",
+      "noopener,noreferrer"
+    );
+
+    const unavailableBtn = screen.getByRole("button", { name: /Not available on your selected streaming services/i });
+    expect(unavailableBtn).toBeDisabled();
+    expect(unavailableBtn.className).toContain("is-unavailable");
+    openSpy.mockRestore();
+  });
 });
