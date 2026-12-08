@@ -492,7 +492,8 @@ def test_security_headers_csp(client):
     assert "connect-src 'self' https://image.tmdb.org https://*.tmdb.org" in csp
     assert "https://*.googleusercontent.com" in csp
     assert "https://cinequeue-inouye-2026.firebaseapp.com" in csp
-    assert "https://*.firebaseapp.com" in csp
+    assert "https://*.firebaseapp.com" not in csp
+    assert "form-action 'self'" in csp
     
     # Assert YouTube origins are present
     assert "https://img.youtube.com" in csp

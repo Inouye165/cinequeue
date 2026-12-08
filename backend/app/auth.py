@@ -9,8 +9,8 @@ import re
 import time
 import asyncio
 import threading
-from collections import deque
-from typing import Optional
+from collections import OrderedDict, deque
+from typing import Any, Optional
 from fastapi import HTTPException, Depends, Request
 from fastapi.security import APIKeyCookie
 from pydantic import BaseModel
@@ -189,14 +189,93 @@ session_cookie_scheme = APIKeyCookie(name=SESSION_COOKIE_NAME, auto_error=False)
 
 USER_LOGIN_MAX_FAILURES = 20
 USER_LOGIN_WINDOW_SECONDS = 300.0
-_user_login_failures: dict[str, deque[float]] = {}
+_MAX_TRACKED_IPS = 4096
+_user_login_failures: OrderedDict[str, deque[float]] = OrderedDict()
 _user_login_lock = threading.Lock()
+
+_MAX_REVOKED_USERS = 4096
+_revoked_sessions_before: OrderedDict[str, float] = OrderedDict()
+_revoked_sessions_lock = threading.Lock()
+
+_APPROVAL_CACHE_TTL_SECONDS = 30.0
+_MAX_APPROVAL_CACHE_ENTRIES = 512
+_approval_cache: OrderedDict[tuple[int, str], tuple[float, dict[str, Any] | None]] = OrderedDict()
+_approval_cache_lock = threading.Lock()
 
 
 def reset_user_login_rate_limits() -> None:
     """Reset the in-memory user session creation failure tracker."""
     with _user_login_lock:
         _user_login_failures.clear()
+
+
+def reset_revoked_sessions() -> None:
+    """Reset the in-memory session revocation tracker."""
+    with _revoked_sessions_lock:
+        _revoked_sessions_before.clear()
+
+
+def record_user_session_revocation(uid: str, revoked_at: float | None = None) -> None:
+    """Record that session cookies issued at or before revoked_at for uid are revoked."""
+    if not uid:
+        return
+    ts = float(revoked_at if revoked_at is not None else time.time())
+    with _revoked_sessions_lock:
+        _revoked_sessions_before[uid] = ts
+        _revoked_sessions_before.move_to_end(uid)
+        while len(_revoked_sessions_before) > _MAX_REVOKED_USERS:
+            _revoked_sessions_before.popitem(last=False)
+
+
+def is_session_revoked(uid: str | None, issued_at: float | int | None) -> bool:
+    """Return True if uid has a recorded logout/revocation newer than or equal to issued_at."""
+    if not uid:
+        return False
+    with _revoked_sessions_lock:
+        revoked_before = _revoked_sessions_before.get(uid)
+        if revoked_before is None:
+            return False
+        _revoked_sessions_before.move_to_end(uid)
+    if issued_at is None:
+        return True
+    try:
+        return float(issued_at) <= revoked_before
+    except (TypeError, ValueError):
+        return True
+
+
+def invalidate_user_approval_cache(email: str | None = None) -> None:
+    """Invalidate cached user approval entries for an email (or all entries if None)."""
+    with _approval_cache_lock:
+        if email is None:
+            _approval_cache.clear()
+            return
+        norm = email.strip().lower()
+        keys_to_drop = [k for k in _approval_cache if k[1] == norm]
+        for k in keys_to_drop:
+            _approval_cache.pop(k, None)
+
+
+async def _get_cached_user_approval(repo: Any, email_normalized: str) -> dict[str, Any] | None:
+    """Fetch user approval status with a short bounded TTL cache."""
+    cache_key = (id(repo), email_normalized)
+    now = time.monotonic()
+    with _approval_cache_lock:
+        cached = _approval_cache.get(cache_key)
+        if cached is not None:
+            expires_at, val = cached
+            if now < expires_at:
+                _approval_cache.move_to_end(cache_key)
+                return val
+            _approval_cache.pop(cache_key, None)
+
+    approval = await asyncio.to_thread(repo.get_user_approval, email_normalized)
+    with _approval_cache_lock:
+        _approval_cache[cache_key] = (time.monotonic() + _APPROVAL_CACHE_TTL_SECONDS, approval)
+        _approval_cache.move_to_end(cache_key)
+        while len(_approval_cache) > _MAX_APPROVAL_CACHE_ENTRIES:
+            _approval_cache.popitem(last=False)
+    return approval
 
 
 def _prune_user_failures_locked(dq: deque[float], cutoff: float) -> None:
@@ -215,6 +294,7 @@ def is_user_login_rate_limited(client_ip: str) -> bool:
         if not dq:
             _user_login_failures.pop(client_ip, None)
             return False
+        _user_login_failures.move_to_end(client_ip)
         return len(dq) >= USER_LOGIN_MAX_FAILURES
 
 
@@ -222,9 +302,16 @@ def record_user_login_failure(client_ip: str) -> None:
     now = time.monotonic()
     cutoff = now - USER_LOGIN_WINDOW_SECONDS
     with _user_login_lock:
-        dq = _user_login_failures.setdefault(client_ip, deque())
+        dq = _user_login_failures.get(client_ip)
+        if dq is None:
+            dq = deque()
+            _user_login_failures[client_ip] = dq
+        else:
+            _user_login_failures.move_to_end(client_ip)
         _prune_user_failures_locked(dq, cutoff)
         dq.append(now)
+        while len(_user_login_failures) > _MAX_TRACKED_IPS:
+            _user_login_failures.popitem(last=False)
 
 
 def clear_user_login_failures(client_ip: str) -> None:
@@ -372,6 +459,13 @@ async def get_current_user(
         if hasattr(request, "state"):
             request.state.used_cookie_auth = used_cookie_auth
 
+        if used_cookie_auth and decoded_claims:
+            claim_uid = decoded_claims.get("uid") or decoded_claims.get("sub")
+            claim_time = decoded_claims.get("auth_time") or decoded_claims.get("iat")
+            if is_session_revoked(claim_uid, claim_time):
+                logger.warning("Session cookie rejected because user session was revoked")
+                raise HTTPException(status_code=401, detail="Session has been revoked")
+
         if used_cookie_auth and request.method not in {"GET", "HEAD", "OPTIONS"}:
             validate_origin(request)
             csrf_header = request.headers.get("X-CSRF-Token") or request.headers.get("x-csrf-token") or ""
@@ -388,7 +482,7 @@ async def get_current_user(
         repo = getattr(request.app.state, "watchlist_repo", None) if hasattr(request.app, "state") else None
         
         if repo:
-            approval = await asyncio.to_thread(repo.get_user_approval, email_normalized)
+            approval = await _get_cached_user_approval(repo, email_normalized)
             if approval:
                 status = approval.get("status")
                 if status != "approved":

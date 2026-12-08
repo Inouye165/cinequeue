@@ -1,4 +1,7 @@
 import logging
+import threading
+import time
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -117,8 +120,16 @@ async def lifespan(app: FastAPI):
         logger.warning("Failed to start Firebase Auth pre-warming task: %s", e)
 
     app.state.http_client = httpx.AsyncClient(follow_redirects=False, timeout=(5.0, 15.0))
+    app.state.bg_refresh_tasks = set()
 
     yield
+    bg_tasks = getattr(app.state, "bg_refresh_tasks", None)
+    if bg_tasks:
+        pending = [t for t in list(bg_tasks) if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    from app.services.sports_service import sports_service
+    await sports_service.close()
     if getattr(app.state, "http_client", None):
         await app.state.http_client.aclose()
         logger.info("Shared HTTP client closed")
@@ -165,7 +176,7 @@ app.add_middleware(
 async def add_security_headers(request, call_next):
     response = await call_next(request)
     
-    is_auth_proxy = request.url.path.startswith("/__/auth/") or request.url.path.startswith("/api/auth/")
+    is_auth_proxy = request.url.path.startswith("/__/auth/")
     
     if not is_auth_proxy:
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -173,18 +184,23 @@ async def add_security_headers(request, call_next):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
-        
+
+        auth_domain_origin = f"https://{FIREBASE_AUTH_DOMAIN}" if FIREBASE_AUTH_DOMAIN else ""
+        frame_sources = ["'self'", auth_domain_origin, "https://www.youtube.com", "https://www.youtube-nocookie.com"]
+        frame_src_str = " ".join(src for src in frame_sources if src)
+
         csp = (
             "default-src 'self'; "
             "base-uri 'self'; "
+            "form-action 'self'; "
             "object-src 'none'; "
             "frame-ancestors 'none'; "
             "script-src 'self' https://apis.google.com https://www.gstatic.com; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' https://fonts.gstatic.com; "
             "img-src 'self' data: https://image.tmdb.org https://*.tmdb.org https://*.googleusercontent.com https://img.youtube.com https://i.ytimg.com https://a.espncdn.com https://*.espncdn.com; "
-            "frame-src 'self' https://cinequeue-inouye-2026.firebaseapp.com https://*.firebaseapp.com https://www.youtube.com https://www.youtube-nocookie.com; "
-            "connect-src 'self' https://image.tmdb.org https://*.tmdb.org https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://*.googleapis.com;"
+            f"frame-src {frame_src_str}; "
+            "connect-src 'self' https://image.tmdb.org https://*.tmdb.org https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com;"
         )
         response.headers["Content-Security-Policy"] = csp
     else:
@@ -229,6 +245,30 @@ _ALLOWED_FIREBASE_AUTH_PATHS = {
     "init.json",
 }
 _MAX_AUTH_PROXY_BODY_BYTES = 64 * 1024
+_AUTH_PROXY_RATE_LOCK = threading.Lock()
+_AUTH_PROXY_IP_TIMESTAMPS: OrderedDict[str, deque[float]] = OrderedDict()
+_AUTH_PROXY_MAX_IPS = 4096
+_AUTH_PROXY_MAX_PER_MIN = 120
+
+
+def _is_auth_proxy_rate_limited(client_ip: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _AUTH_PROXY_RATE_LOCK:
+        dq = _AUTH_PROXY_IP_TIMESTAMPS.get(client_ip)
+        if dq is None:
+            dq = deque()
+            _AUTH_PROXY_IP_TIMESTAMPS[client_ip] = dq
+        else:
+            _AUTH_PROXY_IP_TIMESTAMPS.move_to_end(client_ip)
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= _AUTH_PROXY_MAX_PER_MIN:
+            return True
+        dq.append(now)
+        while len(_AUTH_PROXY_IP_TIMESTAMPS) > _AUTH_PROXY_MAX_IPS:
+            _AUTH_PROXY_IP_TIMESTAMPS.popitem(last=False)
+        return False
 
 
 def _resolve_proxy_redirect_host(request: Request) -> str:
@@ -260,6 +300,10 @@ async def firebase_auth_proxy(path: str, request: Request):
     # Security: Limit request methods strictly to GET and POST
     if request.method not in ("GET", "POST"):
         return Response(status_code=405, content="Method Not Allowed")
+
+    from app.auth import extract_client_ip
+    if _is_auth_proxy_rate_limited(extract_client_ip(request)):
+        return Response(status_code=429, content="Too Many Requests")
 
     # Security: Strict allowlist for Firebase Auth helper routes (prevent traversal/SSRF)
     cleaned_path = path.lstrip("/")

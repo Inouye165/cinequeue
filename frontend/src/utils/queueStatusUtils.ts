@@ -466,32 +466,38 @@ export function getQueueSortRank(state: string): number {
  * Sorts array of MediaItems according to default queue availability status priority
  */
 export function sortQueueItems<T extends MediaItem>(items: T[]): T[] {
-  return [...items].sort((a, b) => {
-    const statusA = buildQueueAvailabilityStatus(a);
-    const statusB = buildQueueAvailabilityStatus(b);
-    const rankA = getQueueSortRank(statusA.state);
-    const rankB = getQueueSortRank(statusB.state);
-
-    if (rankA !== rankB) {
-      return rankA - rankB;
-    }
-
-    if (statusA.state === "available" && statusB.state === "available") {
-      const dateA = statusA.date || a.release_date || "0000-00-00";
-      const dateB = statusB.date || b.release_date || "0000-00-00";
-      const cmp = dateA.localeCompare(dateB);
-      if (cmp !== 0) return cmp;
-      return a.title.localeCompare(b.title);
-    }
-
-    if (statusA.state === "upcoming" && statusB.state === "upcoming") {
-      const dateA = statusA.date || a.release_date || "9999-99-99";
-      const dateB = statusB.date || b.release_date || "9999-99-99";
-      const cmp = dateA.localeCompare(dateB);
-      if (cmp !== 0) return cmp;
-      return a.title.localeCompare(b.title);
-    }
-
-    return a.title.localeCompare(b.title);
+  const decorated = items.map((item) => {
+    const status = buildQueueAvailabilityStatus(item);
+    return {
+      item,
+      status,
+      rank: getQueueSortRank(status.state),
+    };
   });
+
+  decorated.sort((a, b) => {
+    if (a.rank !== b.rank) {
+      return a.rank - b.rank;
+    }
+
+    if (a.status.state === "available" && b.status.state === "available") {
+      const dateA = a.status.date || a.item.release_date || "0000-00-00";
+      const dateB = b.status.date || b.item.release_date || "0000-00-00";
+      const cmp = dateA.localeCompare(dateB);
+      if (cmp !== 0) return cmp;
+      return a.item.title.localeCompare(b.item.title);
+    }
+
+    if (a.status.state === "upcoming" && b.status.state === "upcoming") {
+      const dateA = a.status.date || a.item.release_date || "9999-99-99";
+      const dateB = b.status.date || b.item.release_date || "9999-99-99";
+      const cmp = dateA.localeCompare(dateB);
+      if (cmp !== 0) return cmp;
+      return a.item.title.localeCompare(b.item.title);
+    }
+
+    return a.item.title.localeCompare(b.item.title);
+  });
+
+  return decorated.map((entry) => entry.item);
 }

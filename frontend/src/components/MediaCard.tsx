@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { memo, useState, useRef, useEffect } from "react";
 import type { MediaItem, WatchlistItem } from "../types";
 import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
@@ -44,7 +44,7 @@ function getStateIcon(state: string): string {
   }
 }
 
-export function MediaCard({
+export const MediaCard = memo(function MediaCard({
   item,
   onOpen,
   onAdd,
@@ -357,4 +357,4 @@ export function MediaCard({
       </div>
     </article>
   );
-}
+});

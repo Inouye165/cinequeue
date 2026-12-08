@@ -161,6 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const generationRef = useRef(0);
   const authSequenceRef = useRef(0);
   const adminMePromiseRef = useRef<Promise<any> | null>(null);
+  const logoutPromiseRef = useRef<Promise<void> | null>(null);
 
   const fetchAdminMe = async (token: string): Promise<{ username: string; is_admin?: boolean }> => {
     if (adminMePromiseRef.current) {
@@ -540,6 +541,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const handleUnauthorized = () => {
+      authSequenceRef.current++;
+      adminMePromiseRef.current = null;
       setAuthToken(null);
       syncService.setAuthenticatedOwner(null);
       setIdToken(null);
@@ -557,6 +560,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loginWithGoogle = async () => {
+    if (logoutPromiseRef.current) {
+      await logoutPromiseRef.current.catch(() => {});
+    }
     localStorage.removeItem("cinequeue_device_only");
     authLog.info("loginWithGoogle: starting");
     startTrace();
@@ -605,7 +611,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    authSequenceRef.current++;
+    const seq = ++authSequenceRef.current;
+    adminMePromiseRef.current = null;
     setAuthToken(null);
     syncService.setAuthenticatedOwner(null);
     localStorage.removeItem("cinequeue_local_owner");
@@ -620,40 +627,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setError(null);
     setLoading(true);
     recordEvent("auth_context_state_update_completed", "success");
-    try {
-      const auth = await getFirebaseAuth();
-      await firebaseSignOut(auth);
-      
-      const csrfData = await api.csrf();
-      await api.logout(csrfData.csrf_token);
-    } catch (err) {
-      console.error("Sign out action failed:", err);
-    } finally {
+
+    const runLogout = (async () => {
       try {
-        if (typeof sessionStorage !== "undefined") {
-          for (let i = sessionStorage.length - 1; i >= 0; i--) {
-            const k = sessionStorage.key(i);
-            if (k && k.startsWith("cinequeue_briefing_")) {
-              sessionStorage.removeItem(k);
-            }
+        const auth = await getFirebaseAuth();
+        await firebaseSignOut(auth);
+        if (seq === authSequenceRef.current) {
+          const csrfData = await api.csrf();
+          if (seq === authSequenceRef.current) {
+            await api.logout(csrfData.csrf_token);
           }
         }
-      } catch {
-        // Ignore storage errors
+      } catch (err) {
+        console.error("Sign out action failed:", err);
+      } finally {
+        if (seq === authSequenceRef.current) {
+          try {
+            if (typeof sessionStorage !== "undefined") {
+              for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                const k = sessionStorage.key(i);
+                if (k && k.startsWith("cinequeue_briefing_")) {
+                  sessionStorage.removeItem(k);
+                }
+              }
+            }
+          } catch {
+            // Ignore storage errors
+          }
+          clearAuthDebugLogs();
+          clearTraceHistory();
+          setUser(null);
+          setFirebaseUser(null);
+          setIdToken(null);
+          setIsAdmin(false);
+          setRole(null);
+          setProfile(null);
+          setSessionReady(false);
+          setRoleLoading(false);
+          setProfileLoading(false);
+          setAuthorizationReady(true);
+          setLoading(false);
+        }
       }
-      clearAuthDebugLogs();
-      clearTraceHistory();
-      setUser(null);
-      setFirebaseUser(null);
-      setIdToken(null);
-      setIsAdmin(false);
-      setRole(null);
-      setProfile(null);
-      setSessionReady(false);
-      setRoleLoading(false);
-      setProfileLoading(false);
-      setAuthorizationReady(true);
-      setLoading(false);
+    })();
+
+    logoutPromiseRef.current = runLogout;
+    try {
+      await runLogout;
+    } finally {
+      if (logoutPromiseRef.current === runLogout) {
+        logoutPromiseRef.current = null;
+      }
     }
   };
 

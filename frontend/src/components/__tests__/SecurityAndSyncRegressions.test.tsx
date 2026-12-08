@@ -211,4 +211,44 @@ describe("Security, XSS, and Sync Concurrency Regressions", () => {
     expect(synced.streaming_services).toEqual(["hulu", "espn_plus"]);
     expect(synced.tracked_teams).toEqual(["nba_lal"]);
   });
+
+  it("sportsService.syncPreferencesFromServer does not revert a concurrent savePreferences edit", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    let resolveRemote!: (val: any) => void;
+    vi.spyOn(api, "sportsPreferences").mockImplementation(
+      () => new Promise((res) => { resolveRemote = res; })
+    );
+    const saveSpy = vi.spyOn(api, "saveSportsPreferences").mockImplementation(async (prefs) => ({
+      streaming_services: prefs.streaming_services ?? [],
+      tracked_teams: prefs.tracked_teams ?? [],
+      show_in_queue: prefs.show_in_queue ?? true,
+      setup_completed: prefs.setup_completed ?? true,
+      updated_at: "2026-12-08T12:00:05.000Z",
+    }));
+
+    const syncPromise = sportsService.syncPreferencesFromServer("u_race");
+    // Wait a microtask so api.sportsPreferences() is in flight
+    await Promise.resolve();
+
+    // User saves a newer preference while GET is in flight
+    await sportsService.savePreferences("u_race", {
+      streaming_services: ["peacock"],
+      tracked_teams: ["nfl_sf"],
+      setup_completed: true,
+    }, true);
+
+    // Stale remote payload arrives later
+    resolveRemote({
+      streaming_services: [],
+      tracked_teams: [],
+      show_in_queue: true,
+      setup_completed: true,
+      updated_at: "2026-12-08T12:00:10.000Z",
+    });
+
+    const result = await syncPromise;
+    expect(result.streaming_services).toEqual(["peacock"]);
+    expect(result.tracked_teams).toEqual(["nfl_sf"]);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+  });
 });

@@ -518,12 +518,15 @@ export function DetailModal({
                     <>
                       <strong>Streaming (Subscription)</strong>
                       <div className="provider-list">
-                        {providers.streaming.map((p) => (
-                          <span className="provider" key={p.name}>
-                            {p.logo_url ? <img src={p.logo_url} alt="" /> : null}
-                            {p.name}
-                          </span>
-                        ))}
+                        {providers.streaming.map((p) => {
+                          const logoUrl = toSafeHttpUrl(p.logo_url);
+                          return (
+                            <span className="provider" key={p.name}>
+                              {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                              {p.name}
+                            </span>
+                          );
+                        })}
                       </div>
                     </>
                   ) : null}
@@ -531,12 +534,15 @@ export function DetailModal({
                     <>
                       <strong>Streaming (Free / Ads)</strong>
                       <div className="provider-list">
-                        {providers.free.map((p) => (
-                          <span className="provider" key={p.name}>
-                            {p.logo_url ? <img src={p.logo_url} alt="" /> : null}
-                            {p.name}
-                          </span>
-                        ))}
+                        {providers.free.map((p) => {
+                          const logoUrl = toSafeHttpUrl(p.logo_url);
+                          return (
+                            <span className="provider" key={p.name}>
+                              {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                              {p.name}
+                            </span>
+                          );
+                        })}
                       </div>
                     </>
                   ) : null}
@@ -553,12 +559,15 @@ export function DetailModal({
                 <>
                   <strong>Rent</strong>
                   <div className="provider-list">
-                    {providers.rent.map((p) => (
-                      <span className="provider" key={p.name}>
-                        {p.logo_url ? <img src={p.logo_url} alt="" /> : null}
-                        {p.name}
-                      </span>
-                    ))}
+                    {providers.rent.map((p) => {
+                      const logoUrl = toSafeHttpUrl(p.logo_url);
+                      return (
+                        <span className="provider" key={p.name}>
+                          {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                          {p.name}
+                        </span>
+                      );
+                    })}
                   </div>
                 </>
               ) : null}
@@ -566,18 +575,21 @@ export function DetailModal({
                 <>
                   <strong>Buy</strong>
                   <div className="provider-list">
-                    {providers.buy.map((p) => (
-                      <span className="provider" key={p.name}>
-                        {p.logo_url ? <img src={p.logo_url} alt="" /> : null}
-                        {p.name}
-                        {p.current_price ? (
-                          <span style={{ fontSize: "0.8rem", marginLeft: "4px", color: p.is_on_sale ? "var(--danger)" : "var(--text-muted)", fontWeight: p.is_on_sale ? "bold" : "normal" }}>
-                            ({p.is_on_sale ? <span style={{ textDecoration: "line-through", marginRight: "4px", color: "var(--text-muted)", fontWeight: "normal" }}>{p.original_price}</span> : null}
-                            {p.current_price})
-                          </span>
-                        ) : null}
-                      </span>
-                    ))}
+                    {providers.buy.map((p) => {
+                      const logoUrl = toSafeHttpUrl(p.logo_url);
+                      return (
+                        <span className="provider" key={p.name}>
+                          {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                          {p.name}
+                          {p.current_price ? (
+                            <span style={{ fontSize: "0.8rem", marginLeft: "4px", color: p.is_on_sale ? "var(--danger)" : "var(--text-muted)", fontWeight: p.is_on_sale ? "bold" : "normal" }}>
+                              ({p.is_on_sale ? <span style={{ textDecoration: "line-through", marginRight: "4px", color: "var(--text-muted)", fontWeight: "normal" }}>{p.original_price}</span> : null}
+                              {p.current_price})
+                            </span>
+                          ) : null}
+                        </span>
+                      );
+                    })}
                   </div>
                 </>
               ) : null}

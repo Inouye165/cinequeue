@@ -1,4 +1,7 @@
 import logging
+import threading
+import time
+from collections import OrderedDict, deque
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -8,6 +11,40 @@ from app.auth import CurrentUser, get_current_user, require_cookie_csrf_and_orig
 from app.services.agent_service import AiAgentService
 
 logger = logging.getLogger(__name__)
+
+_AGENT_RATE_LOCK = threading.Lock()
+_AGENT_CHAT_TIMESTAMPS: OrderedDict[str, deque[float]] = OrderedDict()
+_AGENT_REFRESH_TIMESTAMPS: OrderedDict[str, deque[float]] = OrderedDict()
+_MAX_AGENT_RATE_USERS = 2048
+_AGENT_CHAT_MAX_PER_MIN = 30
+_AGENT_REFRESH_MAX_PER_MIN = 10
+
+
+def _check_agent_rate_limit(
+    bucket: OrderedDict[str, deque[float]],
+    user_id: str,
+    limit: int,
+    window_seconds: float = 60.0,
+) -> None:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _AGENT_RATE_LOCK:
+        dq = bucket.get(user_id)
+        if dq is None:
+            dq = deque()
+            bucket[user_id] = dq
+        else:
+            bucket.move_to_end(user_id)
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many AI requests. Please wait a moment and try again.",
+            )
+        dq.append(now)
+        while len(bucket) > _MAX_AGENT_RATE_USERS:
+            bucket.popitem(last=False)
 
 router = APIRouter(
     prefix="/api/agent",
@@ -38,10 +75,12 @@ from app.services.briefing_service import BriefingService
 @router.get("/briefing")
 async def get_agent_briefing(
     request: Request,
-    session_id: str | None = Query(default=None, max_length=128),
+    session_id: str | None = Query(default=None, max_length=128, pattern=r"^[A-Za-z0-9._-]+$"),
     force_refresh: bool = False,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
+    if force_refresh:
+        _check_agent_rate_limit(_AGENT_REFRESH_TIMESTAMPS, current_user.uid, _AGENT_REFRESH_MAX_PER_MIN)
     import uuid
     request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
     briefing_run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -95,6 +134,7 @@ async def send_chat_message(
 ) -> dict[str, Any]:
     if not payload.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty")
+    _check_agent_rate_limit(_AGENT_CHAT_TIMESTAMPS, current_user.uid, _AGENT_CHAT_MAX_PER_MIN)
     repo = request.app.state.watchlist_repo
     tmdb = getattr(request.app.state, "tmdb", None)
     return await AiAgentService.process_chat(current_user.uid, payload.message.strip(), repo, tmdb)

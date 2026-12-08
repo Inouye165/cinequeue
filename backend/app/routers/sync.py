@@ -105,7 +105,7 @@ def push_movie_sync(
       media_type = p.get("mediaType") or p.get("media_type") or "movie"
       title = p.get("title") or "Untitled"
 
-      if not tmdb_id:
+      if not tmdb_id or isinstance(tmdb_id, bool):
         failed_ops.append(
             {"operationId": op.operationId, "reason": "Missing tmdb_id"}
         )
@@ -117,8 +117,8 @@ def push_movie_sync(
         continue
       try:
         tmdb_id_int = int(tmdb_id)
-        if tmdb_id_int <= 0:
-          raise ValueError("tmdb_id must be positive")
+        if tmdb_id_int <= 0 or tmdb_id_int > 2_147_483_647:
+          raise ValueError("tmdb_id out of range")
       except (TypeError, ValueError):
         failed_ops.append(
             {"operationId": op.operationId, "reason": "Invalid tmdb_id"}
@@ -146,15 +146,21 @@ def push_movie_sync(
           raise ValueError("Invalid ownedFormat")
         if not isinstance(title, str) or len(title) > 500:
           raise ValueError("Invalid title")
+        poster_path_val = p.get("posterPath") or p.get("poster_path")
+        if poster_path_val is not None and (not isinstance(poster_path_val, str) or len(poster_path_val) > 500):
+          raise ValueError("Invalid poster_path")
+        release_date_val = p.get("releaseDate") or p.get("release_date")
+        if release_date_val is not None and (not isinstance(release_date_val, str) or len(release_date_val) > 64):
+          raise ValueError("Invalid release_date")
 
         try:
           repo.add_item(
               user_id=user_id,
               media_type=media_type,
-              tmdb_id=int(tmdb_id),
+              tmdb_id=tmdb_id_int,
               title=title,
-              poster_path=p.get("posterPath") or p.get("poster_path"),
-              release_date=p.get("releaseDate") or p.get("release_date"),
+              poster_path=poster_path_val,
+              release_date=release_date_val,
               is_owned=is_owned,
               owned_format=p.get("ownedFormat"),
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
@@ -166,7 +172,7 @@ def push_movie_sync(
           repo.update_item(
               user_id=user_id,
               media_type=media_type,
-              tmdb_id=int(tmdb_id),
+              tmdb_id=tmdb_id_int,
               is_owned=is_owned,
               owned_format=p.get("ownedFormat"),
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
@@ -180,15 +186,15 @@ def push_movie_sync(
           repo.rate_movie(
               user_id=user_id,
               media_type=media_type,
-              tmdb_id=int(tmdb_id),
+              tmdb_id=tmdb_id_int,
               title=title,
-              poster_path=p.get("posterPath") or p.get("poster_path"),
-              release_date=p.get("releaseDate") or p.get("release_date"),
+              poster_path=poster_path_val,
+              release_date=release_date_val,
               rating=user_rating,
           )
         elif "rating" in p and rating is not None:
           repo.delete_rated_movie(
-              user_id, media_type, int(tmdb_id), remove_unowned_watched=False
+              user_id, media_type, tmdb_id_int, remove_unowned_watched=False
           )
 
         processed_ids.append(op.operationId)

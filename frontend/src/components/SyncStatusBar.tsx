@@ -23,8 +23,7 @@ export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
   }, []);
 
   const handleRetry = () => {
-    void syncService.retryFailed(ownerId);
-    void syncService.retryNow(ownerId);
+    void syncService.retryAll(ownerId);
   };
 
   const handleDismissFailed = async () => {

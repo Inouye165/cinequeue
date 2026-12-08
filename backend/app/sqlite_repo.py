@@ -6,8 +6,10 @@ import sqlite3
 import hashlib
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any, Optional
+import uuid
 
 from app.config import DATA_DIR, DB_PATH
 from app.repo_helpers import (
@@ -31,11 +33,12 @@ class SqliteWatchlistRepository(WatchlistRepository):
     def __init__(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self._restoration_lock = threading.Lock()
-        self._restoration_cache: dict[str, float] = {}
+        self._restoration_cache: OrderedDict[str, float] = OrderedDict()
         self._init_db()
 
     def _init_db(self) -> None:
         with self._connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sync_receipts (
                     user_id TEXT NOT NULL,
@@ -471,13 +474,18 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_watchlist_user_added ON watchlist(user_id, added_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rated_movies_user_updated ON rated_movies(user_id, updated_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_user_id ON agent_conversations(user_id, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_logs_user_ts ON agent_decision_logs(user_id, timestamp DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_login_logs_ts ON login_logs(timestamp DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_admin_sessions_username ON admin_sessions(username)")
 
     @contextmanager
     def _connection(self):
         conn = sqlite3.connect(DB_PATH, timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             yield conn
@@ -901,21 +909,18 @@ class SqliteWatchlistRepository(WatchlistRepository):
             if not hasattr(self, "_restoration_lock"):
                 self._restoration_lock = threading.Lock()
             with self._restoration_lock:
-                if not hasattr(self, "_restoration_cache"):
-                    self._restoration_cache = {}
-
-                # Periodic cleanup of expired items if cache grows large
-                if len(self._restoration_cache) > 500:
-                    self._restoration_cache = {
-                        k: t for k, t in self._restoration_cache.items()
-                        if (now - t) < window_seconds
-                    }
+                if not hasattr(self, "_restoration_cache") or not isinstance(self._restoration_cache, OrderedDict):
+                    self._restoration_cache = OrderedDict()
 
                 last_time = self._restoration_cache.get(cache_key)
                 if last_time is not None and (now - last_time) < window_seconds:
+                    self._restoration_cache.move_to_end(cache_key)
                     return True
 
                 self._restoration_cache[cache_key] = now
+                self._restoration_cache.move_to_end(cache_key)
+                while len(self._restoration_cache) > 1024:
+                    self._restoration_cache.popitem(last=False)
                 return False
         except Exception as e:
             logger.error("Error evaluating session restoration deduplication: %s", e)
@@ -974,7 +979,26 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """,
                 (user_id, preset, custom_prompt, location, tz, notify_on_login, auto_add_mentioned, track_price_drops, auto_speak_briefing, now),
             )
-        return self.get_agent_settings(user_id)
+            row = conn.execute(
+                "SELECT * FROM agent_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        if not row:
+            return default_agent_settings(user_id, now)
+        keys = row.keys()
+        saved_tz = (row["timezone"] if ("timezone" in keys and row["timezone"] is not None) else (row["user_timezone"] if ("user_timezone" in keys and row["user_timezone"] is not None) else "America/Los_Angeles"))
+        return {
+            "user_id": row["user_id"],
+            "personality_preset": row["personality_preset"],
+            "custom_prompt": row["custom_prompt"] or "",
+            "location": row["location"] if ("location" in keys and row["location"]) else "",
+            "timezone": saved_tz,
+            "user_timezone": saved_tz,
+            "notify_on_login": bool(row["notify_on_login"]),
+            "auto_add_mentioned": bool(row["auto_add_mentioned"]),
+            "track_price_drops": bool(row["track_price_drops"]),
+            "auto_speak_briefing": bool(row["auto_speak_briefing"]) if ("auto_speak_briefing" in keys and row["auto_speak_briefing"] is not None) else False,
+            "updated_at": row["updated_at"],
+        }
 
     def update_agent_last_login(self, user_id: str, timestamp: str) -> None:
         now = self.utc_now_iso()
@@ -1256,10 +1280,12 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 except Exception:
                     pass
 
+            lease_token = uuid.uuid4().hex
             claiming_record = {
                 "user_id": user_id,
                 "date_str": date_str,
                 "status": "generating",
+                "lease_token": lease_token,
                 "lease_expires_at": lease_exp,
                 "created_at": now_iso,
             }
@@ -1278,11 +1304,32 @@ class SqliteWatchlistRepository(WatchlistRepository):
 
         return True, None
 
-    def save_daily_greeting(self, user_id: str, date_str: str, briefing_data: dict[str, Any]) -> dict[str, Any]:
+    def save_daily_greeting(
+        self,
+        user_id: str,
+        date_str: str,
+        briefing_data: dict[str, Any],
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
         now = self.utc_now_iso()
         briefing_data.setdefault("status", "completed")
         briefing_json = json.dumps(briefing_data)
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if lease_token is not None:
+                existing_row = conn.execute(
+                    "SELECT briefing_json FROM daily_greetings WHERE user_id = ? AND date_str = ?",
+                    (user_id, date_str),
+                ).fetchone()
+                if existing_row and existing_row["briefing_json"]:
+                    try:
+                        existing_data = json.loads(existing_row["briefing_json"])
+                        existing_token = existing_data.get("lease_token")
+                        if existing_token and existing_token != lease_token:
+                            logger.warning("Skipping stale daily_greeting save due to lease token mismatch")
+                            return existing_data
+                    except Exception:
+                        pass
             conn.execute(
                 """
                 INSERT INTO daily_greetings (user_id, date_str, briefing_json, created_at)
@@ -1319,6 +1366,23 @@ class SqliteWatchlistRepository(WatchlistRepository):
             results.append(d)
         return results
 
+    def get_rated_movie(self, user_id: str, media_type: str, tmdb_id: int) -> dict[str, Any] | None:
+        from app.models import poster_url
+        from datetime import datetime, timezone
+
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                (user_id, media_type, tmdb_id),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        p_path = d.get("poster_path")
+        d["poster_url"] = poster_url(p_path) if p_path else None
+        d["rated_ago"] = format_rated_ago(d.get("updated_at") or d.get("rated_at"), now=datetime.now(timezone.utc))
+        return d
+
     def rate_movie(
         self,
         user_id: str,
@@ -1333,6 +1397,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
         # Clamp rating between 1 and 5
         rating = max(1, min(5, int(rating)))
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
@@ -1354,8 +1419,6 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """,
                 (rating, user_id, media_type, tmdb_id),
             )
-        # Fetch updated record
-        with self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
                 (user_id, media_type, tmdb_id),

@@ -304,59 +304,86 @@ export const sportsService = {
   },
 
   async syncPreferencesFromServer(ownerId: string): Promise<SportsPreferences> {
+    const genBefore = latestSaveGen.get(ownerId) ?? 0;
     const local = await this.getLocalPreferences(ownerId);
     if (ownerId === "guest_local" || !navigator.onLine) {
       return local;
     }
     try {
       const remote = await api.sportsPreferences();
-      const localNewerThanRemote = Boolean(
-        local.setup_completed &&
-          local.updated_at &&
-          (!remote.updated_at || local.updated_at > remote.updated_at)
-      );
-      if (local.setup_completed && (!remote.setup_completed || localNewerThanRemote)) {
-        const pushed = await api.saveSportsPreferences(local);
-        await db.localMetadata.put({
-          key: prefsKey(ownerId),
-          value: pushed,
-          updatedAt: pushed.updated_at || new Date().toISOString(),
-        });
-        try {
-          if (typeof localStorage !== "undefined") {
-            localStorage.setItem(prefsKey(ownerId), JSON.stringify(pushed));
+      const prevQueue = saveQueues.get(ownerId) ?? Promise.resolve({ ...DEFAULT_PREFS });
+      const run = prevQueue
+        .catch(() => ({ ...DEFAULT_PREFS }))
+        .then(async () => {
+          if ((latestSaveGen.get(ownerId) ?? 0) !== genBefore) {
+            return this.getLocalPreferences(ownerId);
           }
-        } catch {
-          // Ignore storage errors
-        }
-        return pushed;
-      }
-      if (
-        remote.setup_completed &&
-        (!local.setup_completed ||
-          (remote.updated_at && (!local.updated_at || remote.updated_at >= local.updated_at)))
-      ) {
-        await db.localMetadata.put({
-          key: prefsKey(ownerId),
-          value: remote,
-          updatedAt: remote.updated_at || new Date().toISOString(),
-        });
-        try {
-          if (typeof localStorage !== "undefined") {
-            localStorage.setItem(prefsKey(ownerId), JSON.stringify(remote));
+          const latestLocal = await this.getLocalPreferences(ownerId);
+          const localNewerThanRemote = Boolean(
+            latestLocal.setup_completed &&
+              latestLocal.updated_at &&
+              (!remote.updated_at || latestLocal.updated_at > remote.updated_at)
+          );
+          if (latestLocal.setup_completed && (!remote.setup_completed || localNewerThanRemote)) {
+            const pushed = await api.saveSportsPreferences(latestLocal);
+            if ((latestSaveGen.get(ownerId) ?? 0) !== genBefore) {
+              return this.getLocalPreferences(ownerId);
+            }
+            await db.localMetadata.put({
+              key: prefsKey(ownerId),
+              value: pushed,
+              updatedAt: pushed.updated_at || new Date().toISOString(),
+            });
+            try {
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem(prefsKey(ownerId), JSON.stringify(pushed));
+              }
+            } catch {
+              // Ignore storage errors
+            }
+            return pushed;
           }
-        } catch {
-          // Ignore storage errors
+          if (
+            remote.setup_completed &&
+            (!latestLocal.setup_completed ||
+              (remote.updated_at && (!latestLocal.updated_at || remote.updated_at >= latestLocal.updated_at)))
+          ) {
+            await db.localMetadata.put({
+              key: prefsKey(ownerId),
+              value: remote,
+              updatedAt: remote.updated_at || new Date().toISOString(),
+            });
+            try {
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem(prefsKey(ownerId), JSON.stringify(remote));
+              }
+            } catch {
+              // Ignore storage errors
+            }
+            return remote;
+          }
+          return remote.setup_completed ? remote : latestLocal;
+        });
+      const settled = run.finally(() => {
+        if (saveQueues.get(ownerId) === settled) {
+          saveQueues.delete(ownerId);
         }
-        return remote;
-      }
-      return remote.setup_completed ? remote : local;
+      });
+      saveQueues.set(ownerId, settled);
+      return await settled;
     } catch {
-      return local;
+      return this.getLocalPreferences(ownerId);
     }
   },
 
   async getCatalog(allowNetwork = true): Promise<SportsCatalog> {
+    const cached = await db.localMetadata.get("sports_catalog");
+    if (cached && cached.value && cached.updatedAt) {
+      const updatedMs = Date.parse(cached.updatedAt);
+      if (Number.isFinite(updatedMs) && Date.now() - updatedMs < 24 * 60 * 60 * 1000) {
+        return mergeCatalogWithDefaults(cached.value as SportsCatalog);
+      }
+    }
     if (allowNetwork && navigator.onLine) {
       try {
         const cat = mergeCatalogWithDefaults(await api.sportsCatalog());
@@ -370,7 +397,6 @@ export const sportsService = {
         // Fallback to cache or default
       }
     }
-    const cached = await db.localMetadata.get("sports_catalog");
     if (cached && cached.value) {
       return mergeCatalogWithDefaults(cached.value as SportsCatalog);
     }

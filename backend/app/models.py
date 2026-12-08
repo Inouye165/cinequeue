@@ -44,16 +44,22 @@ def days_label(days: int | None) -> str:
 
 
 def poster_url(path: str | None, size: str = "w342") -> str | None:
-    if not path:
+    if not path or not isinstance(path, str):
         return None
-    if path.startswith("http://") or path.startswith("https://"):
+    cleaned = path.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("http://") or cleaned.startswith("https://"):
         import re
-        path = re.sub(r"^https?://image\.tmdb\.org/t/p/w\d+", "", path)
-        if path.startswith("http://") or path.startswith("https://"):
-            return path
-    if not path.startswith("/"):
-        path = "/" + path
-    return f"https://image.tmdb.org/t/p/{size}{path}"
+        cleaned = re.sub(r"^https?://image\.tmdb\.org/t/p/w\d+", "", cleaned)
+        if cleaned.startswith("http://") or cleaned.startswith("https://"):
+            return cleaned
+    elif ":" in cleaned:
+        # Reject unexpected schemes like javascript: or data:
+        return None
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    return f"https://image.tmdb.org/t/p/{size}{cleaned}"
 
 
 def enrich_media_item(item: dict[str, Any], media_type: str) -> dict[str, Any]:

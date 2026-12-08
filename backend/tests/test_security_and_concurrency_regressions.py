@@ -386,3 +386,92 @@ def test_global_exception_handler_hides_stack_traces():
             assert res.json() == {"detail": "Internal server error"}
             assert "db_secret_path" not in res.text
             assert "Traceback" not in res.text
+
+
+def test_session_restore_header_cannot_bypass_recent_auth_without_valid_cookie(client_with_auth):
+    csrf_resp = client_with_auth.get("/api/auth/csrf")
+    csrf_token = csrf_resp.json()["csrf_token"]
+    valid_origin = "https://cinequeue-7tvty3vmvq-uw.a.run.app"
+    stale_auth_time = int(time.time()) - 600  # 10 minutes old (> 5 min limit)
+
+    with patch("firebase_admin.auth.verify_id_token", return_value={
+        "uid": "user_stale",
+        "email": "inouye165@gmail.com",
+        "email_verified": True,
+        "auth_time": stale_auth_time,
+    }), patch("firebase_admin.auth.create_session_cookie", return_value="should_not_mint"):
+        res = client_with_auth.post(
+            "/api/auth/session",
+            json={"id_token": "stale_tok", "csrf_token": csrf_token},
+            headers={"Origin": valid_origin, "X-Session-Restore": "1"},
+        )
+        assert res.status_code == 401
+
+
+def test_revoked_session_cookie_is_rejected_by_get_current_user(client_with_auth):
+    from app.auth import record_user_session_revocation, reset_revoked_sessions
+
+    reset_revoked_sessions()
+    now = int(time.time())
+    client_with_auth.cookies.set("cinequeue_session", "revoked_cookie_val")
+    try:
+        with patch("firebase_admin.auth.verify_session_cookie", return_value={
+            "uid": "revoked_uid_1",
+            "email": "inouye165@gmail.com",
+            "auth_time": now - 10,
+        }):
+            ok_res = client_with_auth.get("/api/watchlist")
+            assert ok_res.status_code == 200
+
+            record_user_session_revocation("revoked_uid_1", revoked_at=now)
+            revoked_res = client_with_auth.get("/api/watchlist")
+            assert revoked_res.status_code == 401
+    finally:
+        reset_revoked_sessions()
+
+
+def test_admin_login_rejects_traversal_username_without_500(client_with_auth):
+    csrf_resp = client_with_auth.get("/api/auth/csrf")
+    csrf_token = csrf_resp.json()["csrf_token"]
+    valid_origin = "https://cinequeue-7tvty3vmvq-uw.a.run.app"
+
+    res = client_with_auth.post(
+        "/api/admin/login",
+        json={"username": "../evil/path", "password": "wrong_password_123", "csrf_token": csrf_token},
+        headers={"Origin": valid_origin},
+    )
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_sports_service_singleflight_and_no_fallback_overwrite():
+    import httpx
+    from unittest.mock import MagicMock
+    from app.services.sports_service import SportsService
+
+    svc = SportsService(cache_ttl_seconds=1, refresh_cooldown_seconds=0)
+    empty_resp = MagicMock(status_code=200)
+    empty_resp.json.return_value = {"events": []}
+
+    with patch("app.services.sports_service.httpx.AsyncClient") as mock_client_cls:
+        client_inst = AsyncMock()
+        client_inst.get = AsyncMock(return_value=empty_resp)
+        mock_client_cls.return_value.__aenter__.return_value = client_inst
+
+        # Concurrent callers share one upstream batch via per-key lock
+        r1, r2 = await asyncio.gather(svc.get_schedule(), svc.get_schedule())
+        assert r1 == []
+        assert r2 == []
+        calls_after_first_wave = client_inst.get.await_count
+        assert calls_after_first_wave >= 2
+
+    # Force refresh failure must not overwrite previously valid upstream [] cache with fake fallback games
+    await asyncio.sleep(0.05)
+    with patch("app.services.sports_service.httpx.AsyncClient") as mock_client_cls:
+        client_inst = AsyncMock()
+        client_inst.get = AsyncMock(side_effect=httpx.ConnectError("upstream down"))
+        mock_client_cls.return_value.__aenter__.return_value = client_inst
+
+        res = await svc.get_schedule(force_refresh=True)
+        assert res == []
+

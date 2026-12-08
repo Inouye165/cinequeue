@@ -291,7 +291,13 @@ class WatchlistRepository(ABC):
         ...
 
     @abstractmethod
-    def save_daily_greeting(self, user_id: str, date_str: str, briefing_data: dict[str, Any]) -> dict[str, Any]:
+    def save_daily_greeting(
+        self,
+        user_id: str,
+        date_str: str,
+        briefing_data: dict[str, Any],
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
         """Save or cache daily briefing output for a specific date (YYYY-MM-DD)."""
         ...
 
@@ -322,6 +328,11 @@ class WatchlistRepository(ABC):
     @abstractmethod
     def list_rated_movies(self, user_id: str) -> list[dict[str, Any]]:
         """Return all movies rated by user ordered by update timestamp descending."""
+        ...
+
+    @abstractmethod
+    def get_rated_movie(self, user_id: str, media_type: str, tmdb_id: int) -> dict[str, Any] | None:
+        """Return a single rated movie record for a user if present."""
         ...
 
     @abstractmethod

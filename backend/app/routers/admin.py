@@ -11,7 +11,7 @@ from app.config import (
     ADMIN_SESSION_COOKIE_NAME,
     SESSION_COOKIE_SECURE,
 )
-from app.auth import validate_csrf, validate_origin, extract_client_ip
+from app.auth import validate_csrf, validate_origin, extract_client_ip, invalidate_user_approval_cache
 from app.services.admin_auth import (
     verify_password,
     verify_password_async,
@@ -83,8 +83,27 @@ async def admin_login(
         logger.warning("Admin login rate limited for IP %s", ip_address)
         raise HTTPException(status_code=429, detail="Too many failed login attempts. Please try again later.")
 
+    if (
+        not username_normalized
+        or "/" in username_normalized
+        or "\\" in username_normalized
+        or ".." in username_normalized
+        or "\x00" in username_normalized
+    ):
+        await dummy_password_work(body.password)
+        record_admin_login_failure(ip_address)
+        repo.log_login_attempt(
+            email="invalid_username",
+            status="failed",
+            reason="invalid_username_characters",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            timestamp=timestamp,
+        )
+        raise HTTPException(status_code=401, detail="Invalid admin credentials")
+
     # 2. Check credentials with constant-time / dummy PBKDF2 defense
-    admin_user = repo.get_admin_user(username_normalized) if username_normalized else None
+    admin_user = repo.get_admin_user(username_normalized)
     success = False
     reason = "invalid_credentials"
 
@@ -210,6 +229,7 @@ async def approve_request(
         decided_at=decided_at,
         decided_by=current_admin,
     )
+    invalidate_user_approval_cache(email_normalized)
     logger.info("Admin %s approved user %s", current_admin, email_normalized)
     return {"status": "success"}
 
@@ -231,6 +251,7 @@ async def deny_request(
         decided_at=decided_at,
         decided_by=current_admin,
     )
+    invalidate_user_approval_cache(email_normalized)
     logger.info("Admin %s revoked/denied access for user %s", current_admin, email_normalized)
     return {"status": "success"}
 
@@ -268,6 +289,7 @@ async def invite_user(
             decided_at=decided_at,
             decided_by=current_admin,
         )
+    invalidate_user_approval_cache(email_normalized)
     logger.info("Admin %s invited/pre-approved user %s", current_admin, email_normalized)
 
     # Determine origin/app URL from request headers, validated against AUTH_ALLOWED_ORIGINS
@@ -425,8 +447,8 @@ async def save_agent_decision_config(
         errs = cfg.validate()
         if errs:
             raise HTTPException(status_code=400, detail="; ".join(errs))
-    except TypeError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid configuration parameters: {e}")
+    except TypeError:
+        raise HTTPException(status_code=400, detail="Invalid configuration parameters")
 
     saved = repo.save_decision_config(cfg.to_dict(), updated_by=current_admin, change_note=body.change_note)
     logger.info("Admin %s updated decision config to version %d", current_admin, saved["version"])

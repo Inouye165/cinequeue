@@ -5,7 +5,7 @@ import logging
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from fastapi import Depends, HTTPException, Request
@@ -55,7 +55,8 @@ async def dummy_password_work(password: str) -> None:
 
 ADMIN_LOGIN_MAX_FAILURES = 5
 ADMIN_LOGIN_WINDOW_SECONDS = 300.0
-_admin_login_failures: dict[str, deque[float]] = {}
+_MAX_TRACKED_ADMIN_IPS = 4096
+_admin_login_failures: OrderedDict[str, deque[float]] = OrderedDict()
 _admin_login_lock = threading.Lock()
 
 def reset_admin_login_rate_limits() -> None:
@@ -78,15 +79,23 @@ def is_admin_login_rate_limited(client_ip: str) -> bool:
         if not dq:
             _admin_login_failures.pop(client_ip, None)
             return False
+        _admin_login_failures.move_to_end(client_ip)
         return len(dq) >= ADMIN_LOGIN_MAX_FAILURES
 
 def record_admin_login_failure(client_ip: str) -> None:
     now = time.monotonic()
     cutoff = now - ADMIN_LOGIN_WINDOW_SECONDS
     with _admin_login_lock:
-        dq = _admin_login_failures.setdefault(client_ip, deque())
+        dq = _admin_login_failures.get(client_ip)
+        if dq is None:
+            dq = deque()
+            _admin_login_failures[client_ip] = dq
+        else:
+            _admin_login_failures.move_to_end(client_ip)
         _prune_failures_locked(dq, cutoff)
         dq.append(now)
+        while len(_admin_login_failures) > _MAX_TRACKED_ADMIN_IPS:
+            _admin_login_failures.popitem(last=False)
 
 def clear_admin_login_failures(client_ip: str) -> None:
     with _admin_login_lock:

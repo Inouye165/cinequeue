@@ -185,12 +185,12 @@ class BriefingService:
         now_iso = repo.utc_now_iso()
 
         # Step 1: Load settings
-        settings = repo.get_agent_settings(user_id)
+        settings = await asyncio.to_thread(repo.get_agent_settings, user_id)
         run_ctx.add_timeline_event("settings_load", "completed")
         if not settings.get("notify_on_login", True):
             summary = run_ctx.finalize_run(result_source="disabled", final_status="skipped")
             try:
-                repo.add_decision_log(summary)
+                await asyncio.to_thread(repo.add_decision_log, summary)
             except Exception:
                 pass
             return {"enabled": False, "briefing": None, "updates": []}
@@ -210,7 +210,7 @@ class BriefingService:
         # Step 3: Persistent Daily Cache Lookup FIRST (before weather, TMDB, news, or candidate scoring)
         if not force_refresh:
             start_lookup = time.perf_counter()
-            cached_daily = repo.get_daily_greeting(user_id, stable_cache_key)
+            cached_daily = await asyncio.to_thread(repo.get_daily_greeting, user_id, stable_cache_key)
             lookup_dur_ms = round((time.perf_counter() - start_lookup) * 1000, 2)
 
             if cached_daily:
@@ -374,17 +374,19 @@ class BriefingService:
 
         # Step 5: Data Collection & Generation (Protected by exception handler)
         try:
-            briefing_state = repo.get_user_briefing_state(user_id)
+            briefing_state, items, presented_keys = await asyncio.gather(
+                asyncio.to_thread(repo.get_user_briefing_state, user_id),
+                asyncio.to_thread(repo.list_items, user_id),
+                asyncio.to_thread(repo.get_presented_briefing_keys, user_id),
+            )
             previous_login_at = briefing_state.get("previous_login_at")
             previous_briefing_presented_at = briefing_state.get("previous_briefing_presented_at")
 
-            items = repo.list_items(user_id)
             monitored = [
                 item for item in items
                 if not item.get("is_owned") and (item.get("status") in {"following", "queue", "watchlist"} or not item.get("status"))
             ]
 
-            presented_keys = repo.get_presented_briefing_keys(user_id)
             candidate_items: list[dict[str, Any]] = []
             already_presented_count = 0
 
@@ -393,8 +395,30 @@ class BriefingService:
             weather_service = WeatherService()
             weather_data = await weather_service.get_weather_data(location) if location else None
 
-            # Step 6: Refresh release information strictly for movies/shows released on the current date or since last login
+            # Step 6: Refresh release information concurrently for monitored TV shows
             prev_login_date = previous_login_at[:10] if previous_login_at else None
+
+            tv_details_by_id: dict[int, dict[str, Any]] = {}
+            if tmdb:
+                tv_sem = asyncio.Semaphore(6)
+                tv_ids = [
+                    item["tmdb_id"]
+                    for item in monitored
+                    if item.get("media_type") == "tv" and item.get("tmdb_id")
+                ]
+
+                async def _fetch_tv(tid: int) -> tuple[int, dict[str, Any] | None]:
+                    async with tv_sem:
+                        try:
+                            return tid, await tmdb.get_details("tv", tid)
+                        except Exception as e:
+                            logger.warning(f"Error checking TV details for {tid}: {e}")
+                            return tid, None
+
+                if tv_ids:
+                    for tid, t_det in await asyncio.gather(*(_fetch_tv(tid) for tid in tv_ids)):
+                        if t_det:
+                            tv_details_by_id[tid] = t_det
 
             for item in monitored:
                 media_type = item.get("media_type", "movie")
@@ -406,17 +430,14 @@ class BriefingService:
                 days_away = None
                 next_season_num = None
 
-                if media_type == "tv" and tmdb and tmdb_id:
-                    try:
-                        details = await tmdb.get_details("tv", tmdb_id)
-                        seasons = details.get("seasons", [])
-                        next_season = tmdb.get_next_season(seasons) if seasons else None
-                        if next_season:
-                            air_date = next_season.get("air_date") or air_date
-                            days_away = next_season.get("days_away")
-                            next_season_num = next_season.get("season_number")
-                    except Exception as e:
-                        logger.warning(f"Error checking TV details for {title}: {e}")
+                if media_type == "tv" and tmdb and tmdb_id and tmdb_id in tv_details_by_id:
+                    details = tv_details_by_id[tmdb_id]
+                    seasons = details.get("seasons", [])
+                    next_season = tmdb.get_next_season(seasons) if seasons else None
+                    if next_season:
+                        air_date = next_season.get("air_date") or air_date
+                        days_away = next_season.get("days_away")
+                        next_season_num = next_season.get("season_number")
 
                 if days_away is None and air_date:
                     from app.models import days_until
@@ -559,24 +580,25 @@ class BriefingService:
 
             # Record candidate decision log in database
             try:
-                repo.add_decision_log(decision_log.to_dict())
+                await asyncio.to_thread(repo.add_decision_log, decision_log.to_dict())
             except Exception as e:
                 logger.warning(f"Error recording agent decision log: {e}")
 
             # Record trivia and news presentation history
             for sc in selected_engine_candidates:
                 if sc.type == CandidateType.PERSONALIZED_TRIVIA.value:
-                    repo.record_trivia_presentation(user_id, sc.candidate_id)
+                    await asyncio.to_thread(repo.record_trivia_presentation, user_id, sc.candidate_id)
                 elif sc.type == CandidateType.MAJOR_EXTERNAL_ENTERTAINMENT_NEWS.value:
                     cluster_id = sc.source or sc.candidate_id
-                    repo.record_news_presentation(user_id, cluster_id, sc.summary)
+                    await asyncio.to_thread(repo.record_news_presentation, user_id, cluster_id, sc.summary)
 
             # Persist presentation records
             if selected_items:
-                repo.record_briefing_presentations(user_id, selected_items)
+                await asyncio.to_thread(repo.record_briefing_presentations, user_id, selected_items)
 
             # Update login & presentation timestamps
-            repo.update_user_briefing_state(
+            await asyncio.to_thread(
+                repo.update_user_briefing_state,
                 user_id=user_id,
                 login_at=now_iso,
                 briefing_presented_at=now_iso if selected_count > 0 else previous_briefing_presented_at,
@@ -609,7 +631,7 @@ class BriefingService:
             }
 
             if session_id:
-                repo.save_agent_session(user_id, session_id, briefing_data)
+                await asyncio.to_thread(repo.save_agent_session, user_id, session_id, briefing_data)
                 run_ctx.add_timeline_event("session_cache_write", "completed")
 
             # Save briefing into chat history so startup chat is available in Chat AI

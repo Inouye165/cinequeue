@@ -173,10 +173,15 @@ export function isAndroidDevice(userAgent?: string): boolean {
   return /Android/i.test(ua);
 }
 
+const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+
 export function buildAndroidIntentUrl(httpsUrl: string, androidPackage: string): string {
-  const withoutScheme = httpsUrl.replace(/^https?:\/\//i, "");
-  const scheme = httpsUrl.toLowerCase().startsWith("http://") ? "http" : "https";
-  return `intent://${withoutScheme}#Intent;scheme=${scheme};package=${androidPackage};S.browser_fallback_url=${encodeURIComponent(httpsUrl)};end`;
+  const parsed = new URL(httpsUrl);
+  parsed.hash = "";
+  const sanitized = parsed.href.replace(/;/g, "%3B");
+  const withoutScheme = sanitized.replace(/^https?:\/\//i, "");
+  const scheme = parsed.protocol === "http:" ? "http" : "https";
+  return `intent://${withoutScheme}#Intent;scheme=${scheme};package=${androidPackage};S.browser_fallback_url=${encodeURIComponent(sanitized)};end`;
 }
 
 export function launchStreamUrl(
@@ -186,7 +191,7 @@ export function launchStreamUrl(
   const safe = toSafeHttpUrl(url);
   if (!safe) return false;
 
-  if (androidPackage && isAndroidDevice()) {
+  if (androidPackage && ANDROID_PACKAGE_RE.test(androidPackage) && isAndroidDevice()) {
     const intentUrl = buildAndroidIntentUrl(safe, androidPackage);
     window.location.assign(intentUrl);
     return true;

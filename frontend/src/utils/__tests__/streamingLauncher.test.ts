@@ -129,5 +129,28 @@ describe("streamingLauncher", () => {
     expect(intent).toBe(
       "intent://www.netflix.com/search?q=Inception#Intent;scheme=https;package=com.netflix.mediaclient;S.browser_fallback_url=https%3A%2F%2Fwww.netflix.com%2Fsearch%3Fq%3DInception;end"
     );
+
+    // Strips # fragments and encodes semicolons to prevent Android Intent parameter injection
+    const injected = buildAndroidIntentUrl(
+      "https://www.netflix.com/search?q=a;b#Intent;component=evil",
+      "com.netflix.mediaclient"
+    );
+    expect(injected).not.toContain("component=evil");
+    expect(injected.startsWith("intent://www.netflix.com/search?q=a%3Bb#Intent;")).toBe(true);
+  });
+
+  it("rejects invalid androidPackage values and falls back to window.open", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" });
+
+    expect(
+      launchStreamUrl("https://www.netflix.com/search?q=Dune", "com.evil;end#Intent")
+    ).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://www.netflix.com/search?q=Dune",
+      "_blank",
+      "noopener,noreferrer"
+    );
+    vi.unstubAllGlobals();
   });
 });

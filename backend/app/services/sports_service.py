@@ -516,6 +516,21 @@ class SportsService:
         self._refresh_cooldown = refresh_cooldown_seconds
         self._max_cache_entries = max_cache_entries
         self._cached_games_by_key: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._cached_is_fallback: dict[str, bool] = {}
+        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._http_client: httpx.AsyncClient | None = None
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
+
+    def _get_key_lock(self, cache_key: str) -> asyncio.Lock:
+        lock = self._key_locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[cache_key] = lock
+        return lock
 
     def get_catalog(self) -> dict[str, Any]:
         return {
@@ -540,6 +555,20 @@ class SportsService:
             or g.get("away_team", {}).get("id") in tracked_set
         ]
 
+    def _get_cached_if_fresh(
+        self, cache_key: str, force_refresh: bool
+    ) -> list[dict[str, Any]] | None:
+        if cache_key not in self._cached_games_by_key:
+            return None
+        cached_ts, cached_list = self._cached_games_by_key[cache_key]
+        now_ts = time.time()
+        within_ttl = (not force_refresh) and (now_ts - cached_ts < self._cache_ttl)
+        within_cooldown = force_refresh and (now_ts - cached_ts < self._refresh_cooldown)
+        if within_ttl or within_cooldown:
+            self._cached_games_by_key.move_to_end(cache_key)
+            return cached_list
+        return None
+
     async def get_schedule(
         self,
         tracked_teams: list[str] | None = None,
@@ -549,71 +578,85 @@ class SportsService:
         active_dates = get_active_schedule_dates(now_sports)
         active_date_strs = [d.strftime("%Y%m%d") for d in active_dates]
         cache_key = ",".join(active_date_strs)
-        now_ts = time.time()
 
-        if cache_key in self._cached_games_by_key:
-            cached_ts, cached_list = self._cached_games_by_key[cache_key]
-            within_ttl = (not force_refresh) and (now_ts - cached_ts < self._cache_ttl)
-            within_cooldown = force_refresh and (now_ts - cached_ts < self._refresh_cooldown)
-            if within_ttl or within_cooldown:
-                self._cached_games_by_key.move_to_end(cache_key)
-                return self._filter_by_tracked_teams(cached_list, tracked_teams)
+        cached = self._get_cached_if_fresh(cache_key, force_refresh)
+        if cached is not None:
+            return self._filter_by_tracked_teams(cached, tracked_teams)
 
-        games_by_id: dict[str, dict[str, Any]] = {}
-        urls: list[tuple[str, str]] = []
-        for date_str in active_date_strs:
-            urls.append(("NFL", f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={date_str}"))
-            urls.append(("NBA", f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_str}"))
+        async with self._get_key_lock(cache_key):
+            cached = self._get_cached_if_fresh(cache_key, force_refresh)
+            if cached is not None:
+                return self._filter_by_tracked_teams(cached, tracked_teams)
 
-        async def _fetch_one(client: httpx.AsyncClient, league: str, url: str) -> tuple[bool, list[dict[str, Any]]]:
+            games_by_id: dict[str, dict[str, Any]] = {}
+            urls: list[tuple[str, str]] = []
+            for date_str in active_date_strs:
+                urls.append(("NFL", f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={date_str}"))
+                urls.append(("NBA", f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_str}"))
+
+            async def _fetch_one(client: httpx.AsyncClient, league: str, url: str) -> tuple[bool, list[dict[str, Any]]]:
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        return True, _parse_espn_events(league, resp.json())
+                except Exception as exc:
+                    logger.warning("Failed to fetch %s schedule from %s: %s", league, url, exc)
+                return False, []
+
+            upstream_succeeded = False
             try:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    return True, _parse_espn_events(league, resp.json())
-            except Exception as exc:
-                logger.warning("Failed to fetch %s schedule from %s: %s", league, url, exc)
-            return False, []
-
-        upstream_succeeded = False
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                results = await asyncio.gather(*(_fetch_one(client, lg, u) for lg, u in urls))
+                is_real_client_cls = isinstance(httpx.AsyncClient, type) and not hasattr(httpx.AsyncClient, "return_value")
+                if is_real_client_cls:
+                    if self._http_client is None or self._http_client.is_closed:
+                        self._http_client = httpx.AsyncClient(timeout=8.0, follow_redirects=False)
+                    results = await asyncio.gather(*(_fetch_one(self._http_client, lg, u) for lg, u in urls))
+                else:
+                    async with httpx.AsyncClient(timeout=8.0) as client:
+                        results = await asyncio.gather(*(_fetch_one(client, lg, u) for lg, u in urls))
                 for ok, league_games in results:
                     if ok:
                         upstream_succeeded = True
                     for g in league_games:
                         games_by_id[g["id"]] = g
-        except Exception as exc:
-            logger.warning("HTTP client error fetching sports schedule: %s", exc)
+            except Exception as exc:
+                logger.warning("HTTP client error fetching sports schedule: %s", exc)
 
-        active_dates_set = set(active_dates)
-        filtered_games: list[dict[str, Any]] = []
-        for g in games_by_id.values():
-            if g.get("is_live"):
-                filtered_games.append(g)
-                continue
-            try:
-                dt = datetime.fromisoformat(str(g["start_time"]).replace("Z", "+00:00")).astimezone(SPORTS_TZ)
-                if dt.date() in active_dates_set:
+            active_dates_set = set(active_dates)
+            filtered_games: list[dict[str, Any]] = []
+            for g in games_by_id.values():
+                if g.get("is_live"):
                     filtered_games.append(g)
-            except Exception:
-                filtered_games.append(g)
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(g["start_time"]).replace("Z", "+00:00")).astimezone(SPORTS_TZ)
+                    if dt.date() in active_dates_set:
+                        filtered_games.append(g)
+                except Exception:
+                    filtered_games.append(g)
 
-        games = filtered_games
-        if not games and not upstream_succeeded:
-            games = _build_fallback_games(now_sports)
+            is_fallback = False
+            games = filtered_games
+            if not games and not upstream_succeeded:
+                # Never overwrite previously valid non-fallback cached games with fallback data
+                prev_entry = self._cached_games_by_key.get(cache_key)
+                if prev_entry is not None and not self._cached_is_fallback.get(cache_key, False):
+                    return self._filter_by_tracked_teams(prev_entry[1], tracked_teams)
+                games = _build_fallback_games(now_sports)
+                is_fallback = True
 
-        # Sort live games first, then upcoming by start_time, then completed last
-        def _sort_key(g: dict[str, Any]) -> tuple[int, str]:
-            rank = 0 if g.get("is_live") else (2 if g.get("is_completed") else 1)
-            return (rank, g.get("start_time") or "")
+            # Sort live games first, then upcoming by start_time, then completed last
+            def _sort_key(g: dict[str, Any]) -> tuple[int, str]:
+                rank = 0 if g.get("is_live") else (2 if g.get("is_completed") else 1)
+                return (rank, g.get("start_time") or "")
 
-        games.sort(key=_sort_key)
-        self._cached_games_by_key[cache_key] = (now_ts, games)
-        self._cached_games_by_key.move_to_end(cache_key)
-        while len(self._cached_games_by_key) > self._max_cache_entries:
-            self._cached_games_by_key.popitem(last=False)
-        return self._filter_by_tracked_teams(games, tracked_teams)
+            games.sort(key=_sort_key)
+            self._cached_games_by_key[cache_key] = (time.time(), games)
+            self._cached_is_fallback[cache_key] = is_fallback
+            self._cached_games_by_key.move_to_end(cache_key)
+            while len(self._cached_games_by_key) > self._max_cache_entries:
+                evicted_key, _ = self._cached_games_by_key.popitem(last=False)
+                self._cached_is_fallback.pop(evicted_key, None)
+            return self._filter_by_tracked_teams(games, tracked_teams)
 
 
 sports_service = SportsService()

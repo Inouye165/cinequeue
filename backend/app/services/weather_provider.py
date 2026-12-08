@@ -9,6 +9,14 @@ from urllib.parse import quote
 import httpx
 
 logger = logging.getLogger(__name__)
+_WEATHER_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_weather_http_client() -> httpx.AsyncClient:
+    global _WEATHER_HTTP_CLIENT
+    if _WEATHER_HTTP_CLIENT is None or _WEATHER_HTTP_CLIENT.is_closed:
+        _WEATHER_HTTP_CLIENT = httpx.AsyncClient(timeout=4.0, follow_redirects=False)
+    return _WEATHER_HTTP_CLIENT
 
 
 @dataclass
@@ -57,49 +65,49 @@ class WttrInWeatherProvider(WeatherProvider):
             return None
         encoded_loc = quote(loc_str, safe="")
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                res = await client.get(f"https://wttr.in/{encoded_loc}?format=j1")
-                if res.status_code == 200:
-                    data = res.json()
-                    curr = data.get("current_condition", [{}])[0]
-                    area_info = data.get("nearest_area", [{}])[0]
-                    weather_days = data.get("weather", [])
+            client = _get_weather_http_client()
+            res = await client.get(f"https://wttr.in/{encoded_loc}?format=j1")
+            if res.status_code == 200:
+                data = res.json()
+                curr = data.get("current_condition", [{}])[0]
+                area_info = data.get("nearest_area", [{}])[0]
+                weather_days = data.get("weather", [])
 
-                    temp_f_val = float(curr.get("temp_F", 0))
-                    temp_c_val = float(curr.get("temp_C", 0))
-                    desc_list = curr.get("weatherDesc", [{}])
-                    desc = desc_list[0].get("value", "Clear") if desc_list else "Clear"
+                temp_f_val = float(curr.get("temp_F", 0))
+                temp_c_val = float(curr.get("temp_C", 0))
+                desc_list = curr.get("weatherDesc", [{}])
+                desc = desc_list[0].get("value", "Clear") if desc_list else "Clear"
 
-                    area_name = area_info.get("areaName", [{}])[0].get("value", loc_str)
-                    region = area_info.get("region", [{}])[0].get("value", "")
-                    location_label = f"{area_name}, {region}".strip(", ") if region else area_name
+                area_name = area_info.get("areaName", [{}])[0].get("value", loc_str)
+                region = area_info.get("region", [{}])[0].get("value", "")
+                location_label = f"{area_name}, {region}".strip(", ") if region else area_name
 
-                    high_f = None
-                    low_f = None
-                    precip_prob = None
+                high_f = None
+                low_f = None
+                precip_prob = None
 
-                    if weather_days:
-                        today_forecast = weather_days[0]
-                        high_f = float(today_forecast.get("maxtempF", temp_f_val))
-                        low_f = float(today_forecast.get("mintempF", temp_f_val))
-                        hourly = today_forecast.get("hourly", [])
-                        if hourly:
-                            chance_rain = max([int(h.get("chanceofrain", 0)) for h in hourly], default=0)
-                            precip_prob = chance_rain
+                if weather_days:
+                    today_forecast = weather_days[0]
+                    high_f = float(today_forecast.get("maxtempF", temp_f_val))
+                    low_f = float(today_forecast.get("mintempF", temp_f_val))
+                    hourly = today_forecast.get("hourly", [])
+                    if hourly:
+                        chance_rain = max([int(h.get("chanceofrain", 0)) for h in hourly], default=0)
+                        precip_prob = chance_rain
 
-                    return WeatherData(
-                        conditions=desc,
-                        temperature_f=temp_f_val,
-                        temperature_c=temp_c_val,
-                        high_f=high_f,
-                        low_f=low_f,
-                        precipitation_probability=precip_prob,
-                        significant_alert=None,
-                        retrieved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        location_used=location_label,
-                        provider_name=self.provider_name,
-                        status="success",
-                    )
+                return WeatherData(
+                    conditions=desc,
+                    temperature_f=temp_f_val,
+                    temperature_c=temp_c_val,
+                    high_f=high_f,
+                    low_f=low_f,
+                    precipitation_probability=precip_prob,
+                    significant_alert=None,
+                    retrieved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    location_used=location_label,
+                    provider_name=self.provider_name,
+                    status="success",
+                )
         except Exception as e:
             logger.warning(f"WttrInWeatherProvider failed for '{loc_str}': {e}")
             return None
@@ -117,72 +125,72 @@ class OpenMeteoWeatherProvider(WeatherProvider):
         if not loc_str:
             return None
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                geo_res = await client.get(
-                    "https://geocoding-api.open-meteo.com/v1/search",
-                    params={"name": loc_str, "count": 5},
+            client = _get_weather_http_client()
+            geo_res = await client.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": loc_str, "count": 5},
+            )
+            if geo_res.status_code != 200:
+                return None
+
+            results = geo_res.json().get("results")
+            if not results:
+                return None
+
+            results.sort(key=lambda x: x.get("population") or 0, reverse=True)
+            place = results[0]
+            lat = place.get("latitude")
+            lon = place.get("longitude")
+            place_name = place.get("name", loc_str)
+            admin1 = place.get("admin1", "")
+            loc_display = f"{place_name}, {admin1}".strip(", ")
+
+            wx_res = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+                    "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                    "temperature_unit": "fahrenheit",
+                    "wind_speed_unit": "mph",
+                    "timezone": "auto",
+                },
+            )
+            if wx_res.status_code == 200:
+                data = wx_res.json()
+                current = data.get("current", {})
+                daily = data.get("daily", {})
+
+                temp_f = float(current.get("temperature_2m", 0.0))
+                temp_c = round((temp_f - 32) * 5 / 9, 1)
+                wcode = current.get("weather_code", 0)
+
+                high_f = float(daily.get("temperature_2m_max", [temp_f])[0]) if daily.get("temperature_2m_max") else None
+                low_f = float(daily.get("temperature_2m_min", [temp_f])[0]) if daily.get("temperature_2m_min") else None
+                precip = int(daily.get("precipitation_probability_max", [0])[0]) if daily.get("precipitation_probability_max") else None
+
+                code_map = {
+                    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+                    45: "Foggy", 51: "Light drizzle", 61: "Rain", 63: "Moderate rain",
+                    65: "Heavy rain", 71: "Snow", 80: "Rain showers", 95: "Thunderstorm",
+                }
+                desc = code_map.get(wcode, "Weather")
+                alert = "Thunderstorm Warning" if wcode == 95 else None
+
+                return WeatherData(
+                    conditions=desc,
+                    temperature_f=temp_f,
+                    temperature_c=temp_c,
+                    high_f=high_f,
+                    low_f=low_f,
+                    precipitation_probability=precip,
+                    significant_alert=alert,
+                    retrieved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    location_used=loc_display,
+                    provider_name=self.provider_name,
+                    status="success",
                 )
-                if geo_res.status_code != 200:
-                    return None
-
-                results = geo_res.json().get("results")
-                if not results:
-                    return None
-
-                results.sort(key=lambda x: x.get("population") or 0, reverse=True)
-                place = results[0]
-                lat = place.get("latitude")
-                lon = place.get("longitude")
-                place_name = place.get("name", loc_str)
-                admin1 = place.get("admin1", "")
-                loc_display = f"{place_name}, {admin1}".strip(", ")
-
-                wx_res = await client.get(
-                    "https://api.open-meteo.com/v1/forecast",
-                    params={
-                        "latitude": lat,
-                        "longitude": lon,
-                        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
-                        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-                        "temperature_unit": "fahrenheit",
-                        "wind_speed_unit": "mph",
-                        "timezone": "auto",
-                    },
-                )
-                if wx_res.status_code == 200:
-                    data = wx_res.json()
-                    current = data.get("current", {})
-                    daily = data.get("daily", {})
-
-                    temp_f = float(current.get("temperature_2m", 0.0))
-                    temp_c = round((temp_f - 32) * 5 / 9, 1)
-                    wcode = current.get("weather_code", 0)
-
-                    high_f = float(daily.get("temperature_2m_max", [temp_f])[0]) if daily.get("temperature_2m_max") else None
-                    low_f = float(daily.get("temperature_2m_min", [temp_f])[0]) if daily.get("temperature_2m_min") else None
-                    precip = int(daily.get("precipitation_probability_max", [0])[0]) if daily.get("precipitation_probability_max") else None
-
-                    code_map = {
-                        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
-                        45: "Foggy", 51: "Light drizzle", 61: "Rain", 63: "Moderate rain",
-                        65: "Heavy rain", 71: "Snow", 80: "Rain showers", 95: "Thunderstorm",
-                    }
-                    desc = code_map.get(wcode, "Weather")
-                    alert = "Thunderstorm Warning" if wcode == 95 else None
-
-                    return WeatherData(
-                        conditions=desc,
-                        temperature_f=temp_f,
-                        temperature_c=temp_c,
-                        high_f=high_f,
-                        low_f=low_f,
-                        precipitation_probability=precip,
-                        significant_alert=alert,
-                        retrieved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        location_used=loc_display,
-                        provider_name=self.provider_name,
-                        status="success",
-                    )
         except Exception as e:
             logger.warning(f"OpenMeteoWeatherProvider failed for '{loc_str}': {e}")
             return None

@@ -2,6 +2,7 @@ import base64
 import datetime
 import json
 import logging
+import os
 import time
 import re
 import asyncio
@@ -11,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, Depends, Backgr
 from pydantic import BaseModel, Field
 from firebase_admin import auth as firebase_auth
 
+import app.config as config
 from app.config import (
     AUTH_ENABLED,
     AUTH_MODE,
@@ -36,6 +38,8 @@ from app.auth import (
     is_user_login_rate_limited,
     record_user_login_failure,
     clear_user_login_failures,
+    invalidate_user_approval_cache,
+    record_user_session_revocation,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,7 +200,25 @@ async def create_session(
         await log_failure("unknown", "origin_validation_failed", 401)
         raise
 
-    is_session_restore = request.headers.get("X-Session-Restore") == "1"
+    requested_session_restore = request.headers.get("X-Session-Restore") == "1"
+    existing_session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    verified_session_restore = False
+    existing_session_uid: str | None = None
+    if requested_session_restore and existing_session_cookie:
+        try:
+            existing_claims = await asyncio.to_thread(
+                firebase_auth.verify_session_cookie,
+                existing_session_cookie,
+                check_revoked=True,
+                clock_skew_seconds=60,
+            )
+            existing_session_uid = existing_claims.get("uid") or existing_claims.get("sub")
+            if existing_session_uid:
+                verified_session_restore = True
+        except Exception as restore_err:
+            logger.warning("Session restore rejected because existing session cookie could not be verified: %s", restore_err)
+
+    is_session_restore = verified_session_restore
     max_auth_age_seconds = 30 * 24 * 60 * 60 if is_session_restore else 5 * 60
 
     # Stage 3.5: Early auth_time pre-check (decode JWT payload without verification)
@@ -285,7 +307,13 @@ async def create_session(
             await log_failure(email, "auth_time_missing", 401)
             raise HTTPException(status_code=401, detail="Authentication time is too old")
         age = time.time() - auth_time
-        if age > max_auth_age_seconds:
+        token_uid = decoded_token.get("uid") or decoded_token.get("sub")
+        effective_max_age = (
+            max_auth_age_seconds
+            if (is_session_restore and existing_session_uid and token_uid == existing_session_uid)
+            else 5 * 60
+        )
+        if age > effective_max_age:
             logger.warning("Session Creation Stage 5: ID token auth_time is too old: %s", auth_time)
             record_user_login_failure(ip_address)
             await log_failure(email, "auth_time_expired", 401)
@@ -322,9 +350,11 @@ async def create_session(
             if AUTH_MODE == "allowlist" and email in AUTH_ALLOWED_EMAILS:
                 await asyncio.to_thread(repo.create_user_approval, email, "approved", timestamp)
                 await asyncio.to_thread(repo.update_user_approval, email, "approved", timestamp, "system_allowlist")
+                invalidate_user_approval_cache(email)
                 approval = {"email": email, "status": "approved"}
             else:
                 await asyncio.to_thread(repo.create_user_approval, email, "pending", timestamp)
+                invalidate_user_approval_cache(email)
                 approval = {"email": email, "status": "pending"}
 
         status = approval.get("status")
@@ -416,10 +446,11 @@ async def create_session(
             email,
         )
 
-        response.headers["X-Session-Timing-Total-Ms"] = f"{total_ms:.1f}"
-        response.headers["X-Session-Timing-Verify-Token-Ms"] = f"{verify_token_ms:.1f}"
-        response.headers["X-Session-Timing-Db-Approval-Ms"] = f"{db_approval_ms:.1f}"
-        response.headers["X-Session-Timing-Create-Cookie-Ms"] = f"{create_cookie_ms:.1f}"
+        if config.ENVIRONMENT != "production" or os.getenv("AUTH_PERFORMANCE_DEBUG", "").strip().lower() == "true":
+            response.headers["X-Session-Timing-Total-Ms"] = f"{total_ms:.1f}"
+            response.headers["X-Session-Timing-Verify-Token-Ms"] = f"{verify_token_ms:.1f}"
+            response.headers["X-Session-Timing-Db-Approval-Ms"] = f"{db_approval_ms:.1f}"
+            response.headers["X-Session-Timing-Create-Cookie-Ms"] = f"{create_cookie_ms:.1f}"
 
         return {"status": "success"}
     except Exception as e:
@@ -484,7 +515,8 @@ async def get_me(
 
     t_end = time.perf_counter()
     total_ms = (t_end - t_start) * 1000.0
-    response.headers["X-Me-Timing-Total-Ms"] = f"{total_ms:.1f}"
+    if config.ENVIRONMENT != "production" or os.getenv("AUTH_PERFORMANCE_DEBUG", "").strip().lower() == "true":
+        response.headers["X-Me-Timing-Total-Ms"] = f"{total_ms:.1f}"
     logger.info("[ME_TIMING] total_ms=%.1f email=%s", total_ms, current_user.email if current_user else "unknown")
 
     return current_user
@@ -508,6 +540,7 @@ async def logout(body: LogoutRequest, request: Request, response: Response):
             )
             uid = decoded.get("uid") or decoded.get("sub")
             if uid:
+                record_user_session_revocation(uid)
                 await asyncio.to_thread(firebase_auth.revoke_refresh_tokens, uid)
         except Exception as e:
             logger.debug("Best-effort refresh token revocation during logout skipped: %s", e)
