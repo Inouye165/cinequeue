@@ -7,14 +7,14 @@ This temporary performance-monitoring system instruments and traces the complete
 ## 1. How to Enable Tracing
 
 ### Frontend (Diagnostics Panel & Console Summary)
-Set the environment flag in your frontend `.env` file (or build environment):
+Set the environment flag in your `frontend/.env` file (or build environment):
 ```ini
 VITE_AUTH_PERFORMANCE_DEBUG=true
 ```
-*When enabled, this displays a floating dashboard overlay at the bottom-right of the screen and outputs structured console tables on flow completion.*
+*Note: The diagnostics overlay is gated by `(import.meta.env.DEV || isAdmin)` and activates when `VITE_AUTH_PERFORMANCE_DEBUG=true` **or** `?debug` is present in the URL. In production builds, non-admin users never see the panel.*
 
 ### Backend (Detailed Structured Timing Logs)
-Set the environment flag in your backend `.env` file:
+Set the environment flag in your repository root `.env` file (`backend/app/config.py` loads `ROOT_DIR/.env`, not `backend/.env`):
 ```ini
 AUTH_PERFORMANCE_DEBUG=true
 ```
@@ -66,7 +66,7 @@ It only captures safe operational telemetry such as:
 ## 5. How to Disable & Remove the Monitoring
 
 ### Disabling
-Simply set the variables in `.env` to `false`:
+Set `VITE_AUTH_PERFORMANCE_DEBUG=false` in `frontend/.env` and `AUTH_PERFORMANCE_DEBUG=false` in the root `.env`:
 ```ini
 VITE_AUTH_PERFORMANCE_DEBUG=false
 AUTH_PERFORMANCE_DEBUG=false
@@ -74,8 +74,8 @@ AUTH_PERFORMANCE_DEBUG=false
 
 ### Complete Removal
 To completely remove this temporary instrument:
-1. Delete [authPerformanceMonitor.ts](file:///c:/Users/inouy/projects/cinequeue/frontend/src/utils/authPerformanceMonitor.ts), [AuthDiagnosticsPanel.tsx](file:///c:/Users/inouy/projects/cinequeue/frontend/src/components/AuthDiagnosticsPanel.tsx), and [authPerformanceMonitor.test.ts](file:///c:/Users/inouy/projects/cinequeue/frontend/src/utils/authPerformanceMonitor.test.ts).
-2. Revert the imports and instrumentation checkpoints inside [AuthContext.tsx](file:///c:/Users/inouy/projects/cinequeue/frontend/src/context/AuthContext.tsx) and [api.ts](file:///c:/Users/inouy/projects/cinequeue/frontend/src/api.ts).
-3. Revert `<AuthDiagnosticsPanel />` from [App.tsx](file:///c:/Users/inouy/projects/cinequeue/frontend/src/App.tsx).
-4. Revert `AuthPerfMiddleware` from [main.py](file:///c:/Users/inouy/projects/cinequeue/backend/app/main.py) and remove the [auth_perf.py](file:///c:/Users/inouy/projects/cinequeue/backend/app/auth_perf.py) and [test_auth_perf.py](file:///c:/Users/inouy/projects/cinequeue/backend/tests/test_auth_perf.py) files.
-5. Revert timing additions from [services/admin_auth.py](file:///c:/Users/inouy/projects/cinequeue/backend/app/services/admin_auth.py).
+1. Delete [authPerformanceMonitor.ts](../frontend/src/utils/authPerformanceMonitor.ts), [AuthDiagnosticsPanel.tsx](../frontend/src/components/AuthDiagnosticsPanel.tsx), and [authPerformanceMonitor.test.ts](../frontend/src/utils/authPerformanceMonitor.test.ts).
+2. Revert the imports and instrumentation checkpoints inside [AuthContext.tsx](../frontend/src/context/AuthContext.tsx) and [api.ts](../frontend/src/api.ts).
+3. Revert `<AuthDiagnosticsPanel />` from [App.tsx](../frontend/src/App.tsx).
+4. Revert `AuthPerfMiddleware` from [main.py](../backend/app/main.py) and remove [auth_perf.py](../backend/app/auth_perf.py) and [test_auth_perf.py](../backend/tests/test_auth_perf.py).
+5. Revert timing additions from [services/admin_auth.py](../backend/app/services/admin_auth.py).

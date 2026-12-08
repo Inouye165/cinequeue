@@ -45,7 +45,7 @@ export class SyncService {
         this.controller?.abort();
         this.updateStatus({ state: "offline" });
       });
-      liveQuery(() => Promise.all([db.syncQueue.toArray(), db.movies.toArray()])).subscribe({
+      liveQuery(() => db.syncQueue.toArray()).subscribe({
         next: () => { void this.refreshStatus(); },
         error: (error) => this.updateStatus({ state: "sync_error", error: `Device storage unavailable: ${String(error)}` }),
       });
@@ -205,9 +205,13 @@ export class SyncService {
         });
         const result = parsePush(await send("/api/sync/movies/push", { protocolVersion: 2, operations: batch }));
         if (!current()) return false;
+        const batchOpIds = new Set(batch.map((sent) => sent.operationId));
+        const appliedById = new Map(result.applied_operations.map((item) => [item.operationId, item]));
+        const conflictById = new Map(result.conflicts.map((item) => [item.operationId, item]));
+        const failureById = new Map(result.failed_operations.map((item) => [item.operationId, item]));
         const received = new Set<string>();
         for (const op of [...result.applied_operations, ...result.conflicts, ...result.failed_operations]) {
-          if (received.has(op.operationId) || !batch.some((sent) => sent.operationId === op.operationId)) {
+          if (received.has(op.operationId) || !batchOpIds.has(op.operationId)) {
             throw new Error("Invalid sync acknowledgement operation ID.");
           }
           received.add(op.operationId);
@@ -215,9 +219,9 @@ export class SyncService {
         if (received.size !== batch.length) throw new Error("Incomplete sync acknowledgement; pending changes retained.");
         await db.transaction("rw", db.movies, db.syncQueue, async () => {
           for (const op of batch) {
-            const applied = result.applied_operations.find((item) => item.operationId === op.operationId);
-            const conflict = result.conflicts.find((item) => item.operationId === op.operationId);
-            const failure = result.failed_operations.find((item) => item.operationId === op.operationId);
+            const applied = appliedById.get(op.operationId);
+            const conflict = conflictById.get(op.operationId);
+            const failure = failureById.get(op.operationId);
             const movie = await db.movies.get([ownerId, op.entityId]);
             if (applied) {
               await db.syncQueue.delete(op.operationId);
@@ -283,6 +287,24 @@ export class SyncService {
     }
   }
 
+  public async retryAll(ownerId: string): Promise<boolean> {
+    const generation = this.generation;
+    try {
+      await db.syncQueue
+        .where("ownerId")
+        .equals(ownerId)
+        .filter((op) => op.status === "failed" || op.status === "pending")
+        .modify({ status: "pending", nextAttemptAt: undefined });
+    } catch (error) {
+      console.error("Could not retry device changes:", error);
+      if (generation === this.generation && ownerId === this.workspaceId) {
+        this.updateStatus({ state: "sync_error", error: `Could not retry device changes: ${String(error)}` });
+      }
+      return false;
+    }
+    return this.triggerSync(ownerId);
+  }
+
   public async retryFailed(ownerId: string): Promise<boolean> {
     return this.retryOperations(ownerId, "failed");
   }
@@ -307,7 +329,11 @@ export class SyncService {
   }
 
   public async clearWorkspace(ownerId: string): Promise<void> {
+    const inflight = this.running;
     this.controller?.abort();
+    if (inflight) {
+      await inflight.catch(() => {});
+    }
     const controller = new AbortController();
     const cleared = await withSyncLock(ownerId, controller, async () => {
       await movieService.clearLocalData(ownerId);

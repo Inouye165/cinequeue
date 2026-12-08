@@ -285,11 +285,14 @@ class TestFirestoreRepository:
         mock_doc1 = self._make_mock_doc({}, "movie_1")
         mock_doc2 = self._make_mock_doc({}, "tv_2")
         self.mock_collection.stream.return_value = [mock_doc1, mock_doc2]
+        mock_batch = MagicMock()
+        self.mock_client.batch.return_value = mock_batch
 
         self.repo.clear_all("user123")
 
-        mock_doc1.reference.delete.assert_called_once()
-        mock_doc2.reference.delete.assert_called_once()
+        mock_batch.delete.assert_any_call(mock_doc1.reference)
+        mock_batch.delete.assert_any_call(mock_doc2.reference)
+        mock_batch.commit.assert_called_once()
         self.mock_users_collection.document.assert_called_with("user123")
 
     def test_status_support(self):

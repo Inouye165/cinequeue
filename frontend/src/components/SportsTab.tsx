@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
 import { DEFAULT_TEAMS, toLocalDateKey } from "../services/sportsService";
 import { SportsGameDetailModal } from "./SportsGameDetailModal";
@@ -97,7 +97,7 @@ interface SportsGameCardProps {
   onSelectGame?: (game: SportsGame) => void;
 }
 
-export const SportsGameCard: React.FC<SportsGameCardProps> = ({
+export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
   game,
   userServices,
   trackedTeams,
@@ -478,7 +478,7 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = ({
       </div>
     </article>
   );
-};
+});
 
 export interface SportsSetupModalProps {
   isOpen: boolean;
@@ -497,6 +497,10 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
 }) => {
   const [teamSearchQuery, setTeamSearchQuery] = useState("");
   const [modalLeagueTab, setModalLeagueTab] = useState<SportsLeague>("NFL");
+  const pendingPrefsRef = useRef(preferences);
+  useEffect(() => {
+    pendingPrefsRef.current = preferences;
+  }, [preferences]);
 
   const userServicesSet = useMemo(
     () => new Set(preferences.streaming_services),
@@ -524,34 +528,43 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
   if (!isOpen) return null;
 
   const handleToggleService = async (serviceId: string) => {
-    const next = new Set(preferences.streaming_services);
+    const curr = pendingPrefsRef.current;
+    const next = new Set(curr.streaming_services);
     if (next.has(serviceId)) {
       next.delete(serviceId);
     } else {
       next.add(serviceId);
     }
+    const streaming_services = Array.from(next);
+    pendingPrefsRef.current = { ...curr, streaming_services, setup_completed: true };
     await onSavePreferences({
-      streaming_services: Array.from(next),
+      streaming_services,
       setup_completed: true,
     });
   };
 
   const handleToggleTeam = async (teamId: string) => {
-    const next = new Set(preferences.tracked_teams);
+    const curr = pendingPrefsRef.current;
+    const next = new Set(curr.tracked_teams);
     if (next.has(teamId)) {
       next.delete(teamId);
     } else {
       next.add(teamId);
     }
+    const tracked_teams = Array.from(next);
+    pendingPrefsRef.current = { ...curr, tracked_teams, setup_completed: true };
     await onSavePreferences({
-      tracked_teams: Array.from(next),
+      tracked_teams,
       setup_completed: true,
     });
   };
 
   const handleToggleShowInQueue = async () => {
+    const curr = pendingPrefsRef.current;
+    const show_in_queue = !curr.show_in_queue;
+    pendingPrefsRef.current = { ...curr, show_in_queue, setup_completed: true };
     await onSavePreferences({
-      show_in_queue: !preferences.show_in_queue,
+      show_in_queue,
       setup_completed: true,
     });
   };
@@ -747,36 +760,49 @@ export const SportsTab: React.FC<SportsTabProps> = ({
   }, [games]);
 
   const isWeekendSlate = new Date().getDay() === 5 || availableDayTabs.length > 1;
+  const tabPrefsRef = useRef(preferences);
+  useEffect(() => {
+    tabPrefsRef.current = preferences;
+  }, [preferences]);
 
   const handleToggleService = async (serviceId: string) => {
-    const next = new Set(preferences.streaming_services);
+    const curr = tabPrefsRef.current;
+    const next = new Set(curr.streaming_services);
     if (next.has(serviceId)) {
       next.delete(serviceId);
     } else {
       next.add(serviceId);
     }
+    const streaming_services = Array.from(next);
+    tabPrefsRef.current = { ...curr, streaming_services, setup_completed: true };
     await onSavePreferences({
-      streaming_services: Array.from(next),
+      streaming_services,
       setup_completed: true,
     });
   };
 
   const handleToggleTeam = async (teamId: string) => {
-    const next = new Set(preferences.tracked_teams);
+    const curr = tabPrefsRef.current;
+    const next = new Set(curr.tracked_teams);
     if (next.has(teamId)) {
       next.delete(teamId);
     } else {
       next.add(teamId);
     }
+    const tracked_teams = Array.from(next);
+    tabPrefsRef.current = { ...curr, tracked_teams, setup_completed: true };
     await onSavePreferences({
-      tracked_teams: Array.from(next),
+      tracked_teams,
       setup_completed: true,
     });
   };
 
   const handleToggleShowInQueue = async () => {
+    const curr = tabPrefsRef.current;
+    const show_in_queue = !curr.show_in_queue;
+    tabPrefsRef.current = { ...curr, show_in_queue, setup_completed: true };
     await onSavePreferences({
-      show_in_queue: !preferences.show_in_queue,
+      show_in_queue,
       setup_completed: true,
     });
   };

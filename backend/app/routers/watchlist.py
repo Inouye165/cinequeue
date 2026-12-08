@@ -20,23 +20,39 @@ router = APIRouter(
 )
 
 
+_BG_REFRESH_SEMAPHORE = asyncio.Semaphore(5)
+_INFLIGHT_BG_REFRESHES: set[tuple[str, str, int]] = set()
+
+
 async def refresh_cache_in_background(repo, user_id: str, media_type: str, tmdb_id: int, tmdb: TmdbClient):
+    key = (user_id, media_type, tmdb_id)
+    if key in _INFLIGHT_BG_REFRESHES:
+        return
+    _INFLIGHT_BG_REFRESHES.add(key)
     try:
-        details = await tmdb.get_details(media_type, tmdb_id)
-        try:
-            providers = await tmdb.get_watch_providers(media_type, tmdb_id)
-            details["watch_providers"] = providers
-        except Exception as exc:
-            logger.warning(f"Failed to fetch watch providers for {media_type}/{tmdb_id} in background: {exc}")
-        try:
-            rel_info = await tmdb.get_release_info(media_type, tmdb_id)
-            details["release_info"] = rel_info
-        except Exception as exc:
-            logger.warning(f"Failed to fetch release info for {media_type}/{tmdb_id} in background: {exc}")
-        repo.update_item_cache(user_id, media_type, tmdb_id, details)
-        logger.info(f"Background cache refresh succeeded for {media_type}/{tmdb_id}")
+        async with _BG_REFRESH_SEMAPHORE:
+            details, providers, rel_info = await asyncio.gather(
+                tmdb.get_details(media_type, tmdb_id),
+                tmdb.get_watch_providers(media_type, tmdb_id),
+                tmdb.get_release_info(media_type, tmdb_id),
+                return_exceptions=True,
+            )
+            if isinstance(details, Exception):
+                raise details
+            if isinstance(providers, dict):
+                details["watch_providers"] = providers
+            elif isinstance(providers, Exception):
+                logger.warning(f"Failed to fetch watch providers for {media_type}/{tmdb_id} in background: {providers}")
+            if isinstance(rel_info, dict):
+                details["release_info"] = rel_info
+            elif isinstance(rel_info, Exception):
+                logger.warning(f"Failed to fetch release info for {media_type}/{tmdb_id} in background: {rel_info}")
+            await asyncio.to_thread(repo.update_item_cache, user_id, media_type, tmdb_id, details)
+            logger.info(f"Background cache refresh succeeded for {media_type}/{tmdb_id}")
     except Exception as exc:
         logger.warning(f"Background cache refresh failed for {media_type}/{tmdb_id}: {exc}")
+    finally:
+        _INFLIGHT_BG_REFRESHES.discard(key)
 
 
 @router.get("")
@@ -48,7 +64,7 @@ async def list_watchlist(
     logger.info("List watchlist request for user: %s", current_user.uid)
     try:
         repo = request.app.state.watchlist_repo
-        rows = repo.list_items(current_user.uid)
+        rows = await asyncio.to_thread(repo.list_items, current_user.uid)
 
         tmdb: TmdbClient | None = getattr(request.app.state, "tmdb", None)
         enrich_semaphore = asyncio.Semaphore(8)
@@ -90,8 +106,9 @@ async def list_watchlist(
                         pass
 
                 if details:
-                    # Stale cache is available, schedule background task
-                    if tmdb:
+                    # Stale cache is available, schedule deduplicated background task
+                    bg_key = (current_user.uid, enriched["media_type"], enriched["tmdb_id"])
+                    if tmdb and bg_key not in _INFLIGHT_BG_REFRESHES:
                         background_tasks.add_task(
                             refresh_cache_in_background,
                             repo,
@@ -104,18 +121,21 @@ async def list_watchlist(
                     # No cache available, fetch synchronously if tmdb is available (bounded concurrency)
                     try:
                         async with enrich_semaphore:
-                            details = await tmdb.get_details(enriched["media_type"], enriched["tmdb_id"])
-                            try:
-                                providers = await tmdb.get_watch_providers(enriched["media_type"], enriched["tmdb_id"])
-                                details["watch_providers"] = providers
-                            except Exception:
-                                pass
-                            try:
-                                rel_info = await tmdb.get_release_info(enriched["media_type"], enriched["tmdb_id"])
-                                details["release_info"] = rel_info
-                            except Exception:
-                                pass
-                        repo.update_item_cache(
+                            details_res, providers_res, rel_res = await asyncio.gather(
+                                tmdb.get_details(enriched["media_type"], enriched["tmdb_id"]),
+                                tmdb.get_watch_providers(enriched["media_type"], enriched["tmdb_id"]),
+                                tmdb.get_release_info(enriched["media_type"], enriched["tmdb_id"]),
+                                return_exceptions=True,
+                            )
+                        if isinstance(details_res, Exception):
+                            raise details_res
+                        details = details_res
+                        if isinstance(providers_res, dict):
+                            details["watch_providers"] = providers_res
+                        if isinstance(rel_res, dict):
+                            details["release_info"] = rel_res
+                        await asyncio.to_thread(
+                            repo.update_item_cache,
                             current_user.uid,
                             enriched["media_type"],
                             enriched["tmdb_id"],
@@ -156,6 +176,14 @@ async def list_watchlist(
                             full_details = await tmdb.get_details(enriched["media_type"], enriched["tmdb_id"])
                         if full_details.get("seasons"):
                             next_season = tmdb.get_next_season(full_details["seasons"])
+                            details["seasons"] = full_details["seasons"]
+                            await asyncio.to_thread(
+                                repo.update_item_cache,
+                                current_user.uid,
+                                enriched["media_type"],
+                                enriched["tmdb_id"],
+                                details,
+                            )
                     except Exception as exc:
                         logger.warning(f"Could not retrieve next season for {enriched['tmdb_id']}: {exc}")
 

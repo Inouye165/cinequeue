@@ -45,6 +45,31 @@ class TmdbClient:
         )
         self._max_cache_size = 512
         self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._inflight: dict[str, asyncio.Future[Any]] = {}
+        self._now_playing_ids: tuple[float, frozenset[int]] | None = None
+
+    async def _singleflight(self, key: str, coro_factory):
+        existing = self._inflight.get(key)
+        if existing is not None:
+            return copy.deepcopy(await asyncio.shield(existing))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._inflight[key] = fut
+        try:
+            res = await coro_factory()
+            if not fut.done():
+                fut.set_result(res)
+            return copy.deepcopy(res)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            self._inflight.pop(key, None)
+
+    def get_cached_watch_providers(self, media_type: str, tmdb_id: int) -> dict[str, Any] | None:
+        """Return cached watch_providers synchronously without network I/O."""
+        return self._get_cached(f"providers:{media_type}:{tmdb_id}", 43200.0)
 
     def _get_cached(self, key: str, ttl_seconds: float) -> Any | None:
         if key in self._cache:
@@ -164,9 +189,12 @@ class TmdbClient:
                 ctx.record_external_cache_hit("tmdb_search")
             return cached
 
-        # 1. Search movies and tv by title
-        movie_data = await self._get("/search/movie", query=query, region="US", language="en-US")
-        tv_data = await self._get("/search/tv", query=query, region="US", language="en-US")
+        # 1. Search movies, tv, and matching person concurrently
+        movie_data, tv_data, person = await asyncio.gather(
+            self._get("/search/movie", query=query, region="US", language="en-US"),
+            self._get("/search/tv", query=query, region="US", language="en-US"),
+            self.search_person(query),
+        )
         results: list[dict[str, Any]] = []
         for item in movie_data.get("results", [])[:8]:
             results.append(enrich_media_item(item, "movie"))
@@ -175,7 +203,6 @@ class TmdbClient:
 
         # 2. If the query also matches an actor/director (e.g. "Chris Pratt"), include their filmography
         try:
-            person = await self.search_person(query)
             if person and (person.get("popularity", 0) > 2.0 or len(person.get("known_for", [])) > 0):
                 dept = person.get("known_for_department")
                 if dept == "Directing":
@@ -258,37 +285,25 @@ class TmdbClient:
 
         # If actors or director are provided, use accurate person combined credits
         if actor_names or director_clean:
-            candidate_lists: list[list[dict[str, Any]]] = []
-
-            # 1. Fetch credits for each actor
-            if actor_names:
-                for a_name in actor_names[:10]:
-                    a_credits = await self.get_person_credits(a_name)
-                    if not a_credits:
-                        return []  # Actor specified but has no matching credits
-                    candidate_lists.append(a_credits)
-
-            # 2. Fetch credits for director
+            credit_tasks = [self.get_person_credits(a_name) for a_name in actor_names[:10]]
             if director_clean:
-                d_credits = await self.get_director_credits(director_clean)
-                if not d_credits:
-                    return []  # Director specified but has no matching credits
-                candidate_lists.append(d_credits)
+                credit_tasks.append(self.get_director_credits(director_clean))
 
-            # Intersect all candidate lists (AND logic across all actors and director)
+            candidate_lists = list(await asyncio.gather(*credit_tasks))
+            if any(not lst for lst in candidate_lists):
+                return []
+
+            # Intersect all candidate lists in O(K * N) using key sets
             if candidate_lists:
-                first_list = candidate_lists[0]
-                intersected = []
-                for item in first_list:
-                    k = f"{item['media_type']}:{item['id']}"
-                    in_all = True
-                    for other_list in candidate_lists[1:]:
-                        if not any(f"{o['media_type']}:{o['id']}" == k for o in other_list):
-                            in_all = False
-                            break
-                    if in_all:
-                        intersected.append(item)
-                results = intersected
+                other_key_sets = [
+                    {f"{o['media_type']}:{o['id']}" for o in other_list}
+                    for other_list in candidate_lists[1:]
+                ]
+                results = [
+                    item
+                    for item in candidate_lists[0]
+                    if all(f"{item['media_type']}:{item['id']}" in ks for ks in other_key_sets)
+                ]
 
         else:
             # When no person is specified, query TMDB discover endpoints
@@ -319,21 +334,30 @@ class TmdbClient:
                 movie_params["primary_release_date.lte"] = f"{eff_year_to}-12-31"
                 tv_params["first_air_date.lte"] = f"{eff_year_to}-12-31"
 
-            if media_type in {"all", "movie"}:
+            async def _fetch_discover_movies() -> list[dict[str, Any]]:
                 try:
                     m_data = await self._get("/discover/movie", **movie_params)
-                    for item in m_data.get("results", [])[:20]:
-                        results.append(enrich_media_item(item, "movie"))
+                    return [enrich_media_item(item, "movie") for item in m_data.get("results", [])[:20]]
                 except Exception as e:
                     logger.warning(f"Failed discover movie query: {e}")
+                    return []
 
-            if media_type in {"all", "tv"}:
+            async def _fetch_discover_tv() -> list[dict[str, Any]]:
                 try:
                     tv_data = await self._get("/discover/tv", **tv_params)
-                    for item in tv_data.get("results", [])[:20]:
-                        results.append(enrich_media_item(item, "tv"))
+                    return [enrich_media_item(item, "tv") for item in tv_data.get("results", [])[:20]]
                 except Exception as e:
                     logger.warning(f"Failed discover tv query: {e}")
+                    return []
+
+            discover_tasks = []
+            if media_type in {"all", "movie"}:
+                discover_tasks.append(_fetch_discover_movies())
+            if media_type in {"all", "tv"}:
+                discover_tasks.append(_fetch_discover_tv())
+            if discover_tasks:
+                for chunk in await asyncio.gather(*discover_tasks):
+                    results.extend(chunk)
 
         # Filter by media_type
         if media_type and media_type != "all":
@@ -396,10 +420,14 @@ class TmdbClient:
         if cached is not None:
             return cached
 
-        data = await self._get("/movie/now_playing", region="US", language="en-US")
-        res = [enrich_media_item(item, "movie") for item in data.get("results", [])]
-        self._set_cached(cache_key, res)
-        return res
+        async def _load():
+            data = await self._get("/movie/now_playing", region="US", language="en-US")
+            res = [enrich_media_item(item, "movie") for item in data.get("results", [])]
+            self._set_cached(cache_key, res)
+            self._now_playing_ids = (time.time(), frozenset(item["id"] for item in res if "id" in item))
+            return res
+
+        return await self._singleflight(cache_key, _load)
 
     async def trending(self) -> list[dict[str, Any]]:
         cache_key = "trending"
@@ -437,39 +465,42 @@ class TmdbClient:
                 ctx.record_external_cache_hit("tmdb_details")
             return cached
 
-        data = await self._get(f"/{media_type}/{tmdb_id}", language="en-US")
-        release = data.get("release_date") or data.get("first_air_date")
-        days = days_until(release)
-        genres = [g["name"] for g in data.get("genres", [])]
-        runtime = data.get("runtime")
-        if not runtime and data.get("episode_run_time"):
-            runtime = data["episode_run_time"][0] if data["episode_run_time"] else None
+        async def _load():
+            data = await self._get(f"/{media_type}/{tmdb_id}", language="en-US")
+            release = data.get("release_date") or data.get("first_air_date")
+            days = days_until(release)
+            genres = [g["name"] for g in data.get("genres", [])]
+            runtime = data.get("runtime")
+            if not runtime and data.get("episode_run_time"):
+                runtime = data["episode_run_time"][0] if data["episode_run_time"] else None
 
-        res = {
-            "id": data["id"],
-            "media_type": media_type,
-            "title": data.get("title") or data.get("name"),
-            "overview": data.get("overview", ""),
-            "tagline": data.get("tagline", ""),
-            "poster_url": poster_url(data.get("poster_path")),
-            "backdrop_url": poster_url(data.get("backdrop_path"), "w1280"),
-            "release_date": release,
-            "days_away": days,
-            "days_label": days_label(days),
-            "vote_average": data.get("vote_average"),
-            "vote_count": data.get("vote_count"),
-            "genres": genres,
-            "runtime_minutes": runtime,
-            "status": data.get("status"),
-            "homepage": data.get("homepage"),
-            "seasons": data.get("seasons") if media_type == "tv" else None,
-            "number_of_episodes": data.get("number_of_episodes") if media_type == "tv" else None,
-            "number_of_seasons": data.get("number_of_seasons") if media_type == "tv" else None,
-            "next_episode_to_air": data.get("next_episode_to_air") if media_type == "tv" else None,
-            "last_episode_to_air": data.get("last_episode_to_air") if media_type == "tv" else None,
-        }
-        self._set_cached(cache_key, res)
-        return res
+            res = {
+                "id": data["id"],
+                "media_type": media_type,
+                "title": data.get("title") or data.get("name"),
+                "overview": data.get("overview", ""),
+                "tagline": data.get("tagline", ""),
+                "poster_url": poster_url(data.get("poster_path")),
+                "backdrop_url": poster_url(data.get("backdrop_path"), "w1280"),
+                "release_date": release,
+                "days_away": days,
+                "days_label": days_label(days),
+                "vote_average": data.get("vote_average"),
+                "vote_count": data.get("vote_count"),
+                "genres": genres,
+                "runtime_minutes": runtime,
+                "status": data.get("status"),
+                "homepage": data.get("homepage"),
+                "seasons": data.get("seasons") if media_type == "tv" else None,
+                "number_of_episodes": data.get("number_of_episodes") if media_type == "tv" else None,
+                "number_of_seasons": data.get("number_of_seasons") if media_type == "tv" else None,
+                "next_episode_to_air": data.get("next_episode_to_air") if media_type == "tv" else None,
+                "last_episode_to_air": data.get("last_episode_to_air") if media_type == "tv" else None,
+            }
+            self._set_cached(cache_key, res)
+            return res
+
+        return await self._singleflight(cache_key, _load)
 
     async def get_recommendations(self, media_type: str, tmdb_id: int) -> list[dict[str, Any]]:
         """Fetch recommended/similar titles for a given movie or show."""
@@ -688,8 +719,13 @@ class TmdbClient:
             return []
 
     async def _is_in_theatres(self, tmdb_id: int) -> bool:
+        np_ids = getattr(self, "_now_playing_ids", None)
+        if np_ids is not None and (time.time() - np_ids[0]) < 21600.0:
+            return tmdb_id in np_ids[1]
         now_playing = await self.now_playing()
-        return any(item["id"] == tmdb_id for item in now_playing)
+        ids_set = frozenset(item["id"] for item in now_playing if "id" in item)
+        self._now_playing_ids = (time.time(), ids_set)
+        return tmdb_id in ids_set
 
     async def get_reviews(self, media_type: str, tmdb_id: int) -> list[dict[str, Any]]:
         data = await self._get(f"/{media_type}/{tmdb_id}/reviews")
@@ -780,6 +816,15 @@ def _format_providers(providers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 _NEWS_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
 _NEWS_CACHE_MAX_SIZE = 128
 _NEWS_CACHE_TTL_SECONDS = 900.0
+_NEWS_INFLIGHT: dict[str, asyncio.Future[list[dict[str, Any]]]] = {}
+_NEWS_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_news_http_client() -> httpx.AsyncClient:
+    global _NEWS_HTTP_CLIENT
+    if _NEWS_HTTP_CLIENT is None or _NEWS_HTTP_CLIENT.is_closed:
+        _NEWS_HTTP_CLIENT = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+    return _NEWS_HTTP_CLIENT
 
 
 async def fetch_news(title: str, limit: int = 6) -> list[dict[str, Any]]:
@@ -795,16 +840,24 @@ async def fetch_news(title: str, limit: int = 6) -> list[dict[str, Any]]:
             return copy.deepcopy(cached_articles)
         del _NEWS_CACHE[cache_key]
 
+    existing_fut = _NEWS_INFLIGHT.get(cache_key)
+    if existing_fut is not None:
+        return copy.deepcopy(await asyncio.shield(existing_fut))
+
     if ctx:
         ctx.record_external_attempt("news")
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
+    _NEWS_INFLIGHT[cache_key] = fut
 
     query = quote_plus(f"{title} movie OR show")
     url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            feed = await client.get(url)
-            feed.raise_for_status()
-            parsed = feedparser.parse(feed.text)
+        client = _get_news_http_client()
+        feed = await client.get(url)
+        feed.raise_for_status()
+        parsed = feedparser.parse(feed.text)
         articles = []
         for entry in parsed.entries[:limit]:
             articles.append(
@@ -815,11 +868,18 @@ async def fetch_news(title: str, limit: int = 6) -> list[dict[str, Any]]:
                     "published_at": entry.get("published", ""),
                 }
             )
-        _NEWS_CACHE[cache_key] = (now_ts, copy.deepcopy(articles))
+        write_ts = time.time()
+        _NEWS_CACHE[cache_key] = (write_ts, copy.deepcopy(articles))
         _NEWS_CACHE.move_to_end(cache_key)
         while len(_NEWS_CACHE) > _NEWS_CACHE_MAX_SIZE:
             _NEWS_CACHE.popitem(last=False)
+        if not fut.done():
+            fut.set_result(articles)
         return articles
     except Exception as e:
         logger.warning(f"Error fetching news for '{title}': {e}")
+        if not fut.done():
+            fut.set_result([])
         return []
+    finally:
+        _NEWS_INFLIGHT.pop(cache_key, None)

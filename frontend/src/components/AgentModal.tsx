@@ -7,6 +7,16 @@ import { StarRating } from "./StarRating";
 import { ActionConfirmationModal, type PendingActionItem } from "./ActionConfirmationModal";
 import type { AgentLogsResponse, AgentSettings, ChatMessage, PersonalityPreset, RatedMovie } from "../types";
 
+function toSafeHttpUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 
 interface AgentModalProps {
   ownerId: string;
@@ -386,10 +396,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                       <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                                         {act.movies.map((m) => {
                                           const currentRating = quizRatings[m.tmdb_id] !== undefined ? quizRatings[m.tmdb_id] : (m.rating || 0);
+                                          const safePosterUrl = toSafeHttpUrl(m.poster_url);
                                           return (
                                             <div key={m.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
-                                              {m.poster_url ? (
-                                                <img src={m.poster_url} alt={m.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
+                                              {safePosterUrl ? (
+                                                <img src={safePosterUrl} alt={m.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
                                               ) : (
                                                 <div style={{ width: "40px", height: "60px", background: "#333", borderRadius: "4px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "10px", textAlign: "center" }}>{m.title}</div>
                                               )}
@@ -410,10 +421,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   );
                                 }
                                 if (act.action === "streaming_recommendation") {
+                                  const safeRecPoster = toSafeHttpUrl(act.poster_url);
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(0, 229, 255, 0.4)", display: "flex", gap: "12px", alignItems: "center" }}>
-                                      {act.poster_url ? (
-                                        <img src={act.poster_url} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
+                                      {safeRecPoster ? (
+                                        <img src={safeRecPoster} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
                                       ) : null}
                                       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
                                         <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "#fff" }}>🎬 {act.title}</span>
@@ -445,10 +457,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   );
                                 }
                                 if (act.action === "rate_movie") {
+                                  const safeRatePoster = toSafeHttpUrl(act.poster_url);
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(255, 184, 0, 0.5)", display: "flex", gap: "12px", alignItems: "center" }}>
-                                      {act.poster_url ? (
-                                        <img src={act.poster_url} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
+                                      {safeRatePoster ? (
+                                        <img src={safeRatePoster} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
                                       ) : null}
                                       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
                                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -471,11 +484,13 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                         <span>🔍</span> Search Results for "{act.query}"
                                       </h4>
                                       <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                                        {act.results.map((r) => (
-                                          <div key={r.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
-                                            {r.poster_url ? (
-                                              <img src={r.poster_url} alt={r.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
-                                            ) : (
+                                        {act.results.map((r) => {
+                                          const safeResultPoster = toSafeHttpUrl(r.poster_url);
+                                          return (
+                                            <div key={r.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
+                                              {safeResultPoster ? (
+                                                <img src={safeResultPoster} alt={r.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
+                                              ) : (
                                               <div style={{ width: "40px", height: "60px", background: "#333", borderRadius: "4px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "10px", textAlign: "center" }}>{r.title}</div>
                                             )}
                                             <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "2px" }}>
@@ -521,7 +536,8 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                               </div>
                                             </div>
                                           </div>
-                                        ))}
+                                          );
+                                        })}
                                       </div>
                                     </div>
                                   );

@@ -12,35 +12,50 @@ All sensitive configuration is stored in `.env` file (gitignored). Copy `.env.ex
 # TMDB API Configuration
 TMDB_API_KEY=your_tmdb_api_key_here
 
-# Data Storage
+# Data Storage (defaults to backend/data/watchlist.db if unset)
 DATA_DIR=./data
 
-# Backend Configuration
-BACKEND_PORT=8001
-BACKEND_HOST=127.0.0.1
+# Backend Configuration (8081 for local dev, 8080 default in Docker/Cloud Run)
+PORT=8081
 
-# Frontend Configuration
-FRONTEND_PORT=5180
+# Storage Backend ("sqlite" for local dev, "firestore" for Cloud Run)
+WATCHLIST_BACKEND=sqlite
+GOOGLE_CLOUD_PROJECT=cinequeue-inouye-2026
+
+# Auth & Firebase (set AUTH_ENABLED=false for local mock auth)
+ENVIRONMENT=development
+AUTH_ENABLED=false
+AUTH_MODE=allowlist
+AUTH_ALLOWED_EMAILS=you@example.com
+AUTH_ALLOWED_ORIGINS=http://localhost:5180,http://127.0.0.1:5180
+FIREBASE_PROJECT_ID=cinequeue-inouye-2026
+FIREBASE_API_KEY=your_firebase_api_key_here
 ```
 
-### Future Services (Placeholders)
+*(Note: Frontend `VITE_*` variables belong in `frontend/.env`, not the root `.env`. The Vite dev server runs on port **5180** — never 5173 — and proxies `/api` to `http://localhost:8081`.)*
+
+### Optional AI, Admin & Email Variables
 
 ```bash
-# Google Services
-GOOGLE_API_KEY=
-GOOGLE_CLOUD_PROJECT=
+# AI Assistant & Briefings (Gemini disabled unless ENABLE_AI_CALLS=true)
+ENABLE_AI_CALLS=false
+GEMINI_API_KEY=
+GEMINI_PRIMARY_MODEL=
+GEMINI_FALLBACK_MODEL=
 
-# AI/ML Services
-OPENAI_API_KEY=
-ANTHROPIC_API_KEY=
+# Admin Fallback Login & Sessions
+ENABLE_FALLBACK_ADMIN_AUTH=false
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=
+SESSION_COOKIE_DAYS=14
 
-# Database Services
-DATABASE_URL=
-REDIS_URL=
-
-# External APIs
-NEWS_API_KEY=
-WEATHER_API_KEY=
+# Invite Email (SMTP)
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASSWORD=
+SMTP_FROM=
+SMTP_USE_TLS=true
 ```
 
 ## Security Guidelines
@@ -61,10 +76,12 @@ When adding a new service to the home information repo:
 4. Add logging for the new service initialization
 5. Add tests for the new service configuration
 
-## Current Secrets
+## Current Secrets & Storage
 
-- **TMDB_API_KEY**: Used for movie/TV data from The Movie Database
-- **SQLite Database**: Stored in `backend/data/watchlist.db` (gitignored)
+- **TMDB_API_KEY**: Used for movie/TV data from The Movie Database (stored in Secret Manager in production)
+- **FIREBASE_API_KEY** / **GEMINI_API_KEY**: Firebase web client key and optional Gemini AI key
+- **SQLite Database**: Stored in `backend/data/watchlist.db` when `DATA_DIR` is unset, or `<DATA_DIR>/watchlist.db` when `DATA_DIR` is set (gitignored)
+- **Cloud Firestore**: Production persistent storage when `WATCHLIST_BACKEND=firestore`
 
 ## File Structure
 
@@ -84,12 +101,12 @@ cinequeue/
 
 ## Deployment
 
-For Google Cloud Run deployment, set environment variables via:
+For Google Cloud Run deployment, runtime configuration is loaded from `cloudrun-env.yaml` and secrets from Secret Manager (see `cloudbuild.yaml`):
 
 ```bash
 gcloud run deploy cinequeue \
-  --set-env-vars TMDB_API_KEY=your_key_here \
-  --set-env-vars BACKEND_PORT=8000
+  --set-secrets TMDB_API_KEY=tmdb-api-key:latest \
+  --env-vars-file cloudrun-env.yaml
 ```
 
 ## Troubleshooting
@@ -98,4 +115,4 @@ If API keys aren't loading:
 1. Check `.env` exists in project root
 2. Verify `backend/app/config.py` path resolution
 3. Check backend logs for loading errors
-4. Run health check: `curl http://localhost:8001/api/health`
+4. Run health check: `curl http://localhost:8081/api/health`

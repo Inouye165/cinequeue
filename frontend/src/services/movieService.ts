@@ -148,9 +148,7 @@ export const movieService = {
 
   async getMoviesForOwner(ownerId: string): Promise<LocalMovie[]> {
     const allMovies = await db.movies.where("ownerId").equals(ownerId).toArray();
-    const active = allMovies.filter((m) => !m.deletedAt);
-    writeInstantSnapshot(ownerId, active);
-    return active;
+    return allMovies.filter((m) => !m.deletedAt);
   },
 
   async getWatchlistForOwner(ownerId: string): Promise<WatchlistItem[]> {

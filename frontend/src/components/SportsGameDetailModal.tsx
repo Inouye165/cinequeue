@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { SportsGame, SportsTeam } from "../types";
 import { launchStreamUrl, resolveGamePlayTarget } from "../utils/streamingLauncher";
@@ -14,11 +14,22 @@ interface SportsGameDetailModalProps {
   isRefreshing?: boolean;
 }
 
+function toSafeHttpUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveTeamLogo(team: SportsTeam): string {
-  if (team.logo && team.logo.trim()) return team.logo.trim();
+  const safeLogo = toSafeHttpUrl(team.logo);
+  if (safeLogo) return safeLogo;
   const league = (team.league || "").toLowerCase();
   const abbr = (team.abbr || "").toLowerCase();
-  if ((league === "nfl" || league === "nba") && abbr && abbr !== "tbd") {
+  if ((league === "nfl" || league === "nba") && abbr && abbr !== "tbd" && /^[a-z0-9_-]+$/.test(abbr)) {
     return `https://a.espncdn.com/i/teamlogos/${league}/500/${abbr}.png`;
   }
   return "";
@@ -90,15 +101,47 @@ export const SportsGameDetailModal: React.FC<SportsGameDetailModalProps> = ({
   };
 
   // Auto-poll live scores every 20s while the full-screen card is open
+  const onRefreshRef = useRef(onRefreshScores);
+  onRefreshRef.current = onRefreshScores;
+  const pollInFlightRef = useRef(false);
+
   useEffect(() => {
-    if (!game || !game.is_live || !onRefreshScores) return;
-    const timer = window.setInterval(() => {
-      void Promise.resolve(onRefreshScores()).then(() => {
-        setLastUpdatedLabel(new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }));
-      });
-    }, 20000);
-    return () => window.clearInterval(timer);
-  }, [game?.id, game?.is_live, onRefreshScores]);
+    if (!game || !game.is_live || !onRefreshRef.current) return;
+    let active = true;
+    let timerId: number | undefined;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = window.setTimeout(() => {
+        if (!active) return;
+        const fn = onRefreshRef.current;
+        if (!fn || pollInFlightRef.current) {
+          scheduleNext();
+          return;
+        }
+        pollInFlightRef.current = true;
+        Promise.resolve(fn())
+          .then(() => {
+            if (active) {
+              setLastUpdatedLabel(
+                new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })
+              );
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            pollInFlightRef.current = false;
+            scheduleNext();
+          });
+      }, 20000);
+    };
+
+    scheduleNext();
+    return () => {
+      active = false;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [game?.id, game?.is_live]);
 
   if (!game) return null;
 

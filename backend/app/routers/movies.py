@@ -14,22 +14,37 @@ async def _enrich_with_watch_providers(
     tmdb: TmdbClient,
     items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Concurrently attach cached/TMDB watch_providers so Play buttons work on all cards."""
+    """Attach cached watch_providers synchronously and concurrently fetch misses."""
     if not items or not hasattr(tmdb, "get_watch_providers"):
+        return items
+
+    missing: list[dict[str, Any]] = []
+    has_sync_cache = isinstance(getattr(tmdb, "_cache", None), dict) and callable(
+        getattr(tmdb, "get_cached_watch_providers", None)
+    )
+    for item in items:
+        if item.get("watch_providers"):
+            continue
+        media_type = item.get("media_type")
+        tmdb_id = item.get("id")
+        if media_type not in ("movie", "tv") or not isinstance(tmdb_id, int):
+            continue
+        if has_sync_cache:
+            cached = tmdb.get_cached_watch_providers(media_type, tmdb_id)
+            if isinstance(cached, dict):
+                item["watch_providers"] = cached
+                continue
+        missing.append(item)
+
+    if not missing:
         return items
 
     sem = asyncio.Semaphore(10)
 
     async def _attach(item: dict[str, Any]) -> None:
-        if item.get("watch_providers"):
-            return
-        media_type = item.get("media_type")
-        tmdb_id = item.get("id")
-        if media_type not in ("movie", "tv") or not isinstance(tmdb_id, int):
-            return
         async with sem:
             try:
-                providers = await tmdb.get_watch_providers(media_type, tmdb_id)
+                providers = await tmdb.get_watch_providers(item["media_type"], item["id"])
                 if isinstance(providers, dict):
                     item["watch_providers"] = providers
             except Exception:
@@ -37,8 +52,8 @@ async def _enrich_with_watch_providers(
 
     try:
         await asyncio.wait_for(
-            asyncio.gather(*(_attach(item) for item in items), return_exceptions=True),
-            timeout=3.5,
+            asyncio.gather(*(_attach(item) for item in missing), return_exceptions=True),
+            timeout=2.5,
         )
     except asyncio.TimeoutError:
         logger.debug("Timed out enriching some list items with watch_providers")
@@ -47,7 +62,7 @@ async def _enrich_with_watch_providers(
 def require_tmdb_client(request: Request) -> TmdbClient:
     tmdb = getattr(request.app.state, "tmdb", None)
     if not tmdb:
-        raise HTTPException(status_code=503, detail="TMDB_API_KEY is not configured")
+        raise HTTPException(status_code=503, detail="Media service is not configured")
     return tmdb
 
 
@@ -222,31 +237,33 @@ async def media_details(
                 return None
             cast_changes_task = get_none()
 
-        # Concurrently fetch other details
-        providers, reviews, release_info, news, trailers, cast_changes = await asyncio.gather(
+        repo = getattr(request.app.state, "watchlist_repo", None)
+
+        async def _lookup_user_rating() -> int | None:
+            if not (repo and current_user):
+                return None
+            try:
+                user_id = getattr(current_user, "uid", str(current_user))
+                match_r = await asyncio.to_thread(repo.get_rated_movie, user_id, media_type, tmdb_id)
+                if match_r and isinstance(match_r, dict):
+                    return match_r.get("rating")
+                w_item = await asyncio.to_thread(repo.get_item, user_id, media_type, tmdb_id)
+                if w_item and w_item.get("user_rating"):
+                    return w_item.get("user_rating")
+            except Exception as e:
+                logger.warning(f"Could not retrieve user rating for {media_type}/{tmdb_id}: {e}")
+            return None
+
+        # Concurrently fetch other details and user rating
+        providers, reviews, release_info, news, trailers, cast_changes, user_rating = await asyncio.gather(
             tmdb.get_watch_providers(media_type, tmdb_id),
             tmdb.get_reviews(media_type, tmdb_id),
             tmdb.get_release_info(media_type, tmdb_id),
             fetch_news(details["title"]),
             tmdb.get_videos(media_type, tmdb_id),
             cast_changes_task,
+            _lookup_user_rating(),
         )
-
-        user_rating = None
-        repo = getattr(request.app.state, "watchlist_repo", None)
-        if repo and current_user:
-            try:
-                user_id = getattr(current_user, "uid", str(current_user))
-                rated_list = repo.list_rated_movies(user_id)
-                match_r = next((r for r in rated_list if r.get("media_type") == media_type and r.get("tmdb_id") == tmdb_id), None)
-                if match_r:
-                    user_rating = match_r.get("rating")
-                else:
-                    w_item = repo.get_item(user_id, media_type, tmdb_id)
-                    if w_item and w_item.get("user_rating"):
-                        user_rating = w_item.get("user_rating")
-            except Exception as e:
-                logger.warning(f"Could not retrieve user rating for {media_type}/{tmdb_id}: {e}")
 
         logger.info(f"Media details retrieved successfully for {media_type}/{tmdb_id}")
         return {

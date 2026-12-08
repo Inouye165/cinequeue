@@ -1,13 +1,13 @@
 # Cinequeue
 
-Personal movie and TV tracker with release countdowns, where-to-watch info, reviews, and news.
+Personal movie, TV, and live sports tracker with release countdowns, where-to-watch info, direct streaming launch buttons, AI briefings, reviews, and news.
 
 ## Stack
 
-- **Frontend:** React + TypeScript (Vite), Google Firebase Authentication (Client SDK)
+- **Frontend:** React + TypeScript (Vite), Dexie (IndexedDB) + PWA (`vite-plugin-pwa`/Workbox), Google Firebase Authentication (Client SDK)
 - **Backend:** Python FastAPI, Google Firebase Admin SDK (Session Cookie Verification)
-- **Data:** TMDB API + Google News RSS + Google Cloud Firestore (Watchlist Persistence)
-- **Deploy:** Google Cloud Run (Docker) via GitHub CI/CD
+- **Data:** TMDB API + ESPN Schedule API + Google News RSS + Weather (`wttr.in` / Open-Meteo) + Google Gemini API + Google Cloud Firestore / local SQLite
+- **Deploy:** Google Cloud Run (Docker) via GitHub CI/CD (`cloudbuild.yaml` / `cloudbuild-ci.yaml`)
 
 ## Authentication & Authorization
 
@@ -85,13 +85,24 @@ Cinequeue features production-grade per-user authentication and authorization us
 | Variable | Description | Default | Required in Prod |
 | :--- | :--- | :--- | :--- |
 | `TMDB_API_KEY` | TMDB developer API key for movie/TV database queries | None | **Yes** |
-| `WATCHLIST_BACKEND` | Database backend: `sqlite` or `firestore` | `sqlite` | **Yes** (set to `firestore`) |
-| `AUTH_ENABLED` | Set `true` to enable Firebase Auth and per-user database scoping | `false` | **Yes** (set to `true`) |
-| `AUTH_MODE` | Authorization mode: `allowlist` (only authorized emails) or `all` | `allowlist` | **Yes** |
-| `AUTH_ALLOWED_EMAILS` | Comma-separated allowlist of Google emails (e.g. `inouye165@gmail.com`) | None | **Yes** (when `AUTH_MODE=allowlist`) |
-| `AUTH_ALLOWED_ORIGINS` | Comma-separated allowed frontend Origins for CORS and CSRF | None | **Yes** (when `AUTH_ENABLED=true`) |
-| `SESSION_COOKIE_SECURE` | Set `true` to mandate HTTPS and use `__Host-` session cookies | `false` | **Yes** (when `AUTH_ENABLED=true`) |
-| `FIREBASE_PROJECT_ID` | GCP/Firebase project ID (`cinequeue-inouye-2026`) | None | **Yes** (when `AUTH_ENABLED=true`) |
+| `ENVIRONMENT` | Runtime mode: `development` or `production` | `development` | **Yes** (`production`) |
+| `WATCHLIST_BACKEND` | Database backend: `sqlite` or `firestore` | `sqlite` | **Yes** (`firestore`) |
+| `GOOGLE_CLOUD_PROJECT` | GCP project ID used by Firestore & Firebase (`cinequeue-inouye-2026`) | None | **Yes** (`firestore`) |
+| `AUTH_ENABLED` | Set `true` to enable Firebase Auth and per-user database scoping | `false` | **Yes** (`true`) |
+| `AUTH_MODE` | Authorization mode: `allowlist` (authorized emails) or `approval` (admin approval queue) | `allowlist` | **Yes** |
+| `AUTH_ALLOWED_EMAILS` | Comma-separated allowlist of Google emails (e.g. `inouye165@gmail.com`) | None | **Yes** (`allowlist`) |
+| `AUTH_ALLOWED_ORIGINS` | Comma-separated allowed frontend Origins for CORS and CSRF | None | **Yes** (`AUTH_ENABLED=true`) |
+| `SESSION_COOKIE_SECURE` | Mandate HTTPS and `__Host-` session cookies (`true` automatically when `ENVIRONMENT=production`) | `true` in prod, `false` in dev | Auto (`true` in prod) |
+| `FIREBASE_PROJECT_ID` | GCP/Firebase project ID | `GOOGLE_CLOUD_PROJECT` or `cinequeue-inouye-2026` | **Yes** (`AUTH_ENABLED=true`) |
+| `FIREBASE_API_KEY` | Firebase Web API key returned by `/api/auth/config` | None | **Yes** (`AUTH_ENABLED=true`) |
+| `FIREBASE_AUTH_DOMAIN` | Firebase Auth upstream domain | `<FIREBASE_PROJECT_ID>.firebaseapp.com` | Optional |
+| `PUBLIC_AUTH_DOMAIN` | Same-domain auth proxy host (set in `cloudrun-env.yaml`) | None | Recommended |
+| `APP_BASE_URL` | Canonical deployed app URL (for proxy/invite links) | `http://localhost:5180` | Recommended |
+
+**Optional AI, Admin & Invite Email Variables:**
+- `ENABLE_AI_CALLS` (`false` by default) + `GEMINI_API_KEY` + `GEMINI_PRIMARY_MODEL` / `GEMINI_FALLBACK_MODEL`
+- `ENABLE_FALLBACK_ADMIN_AUTH` (`false` by default) + `ADMIN_USERNAME` + `ADMIN_PASSWORD` + `SESSION_COOKIE_DAYS` (`14` default, `1..14`)
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS` (optional admin invite emails)
 
 ## Local Development
 
@@ -136,11 +147,11 @@ Or run the PowerShell script:
 cd backend
 python -m venv .venv
 .venv\Scripts\activate   # Windows
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 uvicorn app.main:app --reload --port 8081
 ```
 
-### 4. Frontend development (separate terminal)
+### 5. Frontend development (separate terminal)
 
 ```bash
 cd frontend
@@ -150,7 +161,7 @@ npm run dev
 
 Open [http://localhost:5180](http://localhost:5180). The Vite dev server proxies `/api` to port 8081.
 
-### 5. Local testing
+### 6. Local testing
 
 **Backend tests:**
 ```bash
@@ -176,7 +187,7 @@ Both Cloud Build pipelines run unit/component tests and browser regressions befo
 deployment. Browser tests use isolated profiles and an unavailable cloud API; they
 do not need Firebase credentials or touch live account data.
 
-### 6. Local Docker build and run
+### 7. Local Docker build and run
 
 ```bash
 docker build -t cinequeue .
@@ -190,9 +201,11 @@ Open [http://localhost:8080](http://localhost:8080).
 ### Required Google Cloud Services
 
 - **Cloud Run:** Serverless container runtime
+- **Cloud Firestore:** Persistent user watchlist, ratings, sports preferences, approvals, and AI telemetry
+- **Firebase Authentication:** Google Sign-In identity provider & session cookies
 - **Cloud Build:** CI/CD pipeline
-- **Artifact Registry:** Docker_image storage
-- **Secret Manager:** TMDB API key storage
+- **Artifact Registry:** Docker image storage
+- **Secret Manager:** TMDB API key & runtime secrets storage
 
 ### Configuration Details
 
@@ -203,9 +216,9 @@ Open [http://localhost:8080](http://localhost:8080).
 - **Secret Manager secret:** `tmdb-api-key`
 - **Runtime service account:** `cinequeue-runner@cinequeue-inouye-2026.iam.gserviceaccount.com`
 
-### Important: Temporary SQLite Storage
+### Storage Backends (Firestore in Prod vs. SQLite Locally)
 
-**SQLite data is temporary on Cloud Run.** Cloud Run containers are ephemeral - the SQLite database (`/app/data/watchlist.db`) will be reset on every deployment or instance restart. For persistent storage, migrate to Cloud SQL or Firestore.
+Production Cloud Run deployments use `WATCHLIST_BACKEND=firestore` (configured in `cloudrun-env.yaml` and passed via `--env-vars-file=cloudrun-env.yaml` in `cloudbuild.yaml`) for persistent storage. SQLite (`backend/data/watchlist.db`) is used as the default for local development (`WATCHLIST_BACKEND=sqlite`); if SQLite is ever used inside an ephemeral container, data resets on container restart.
 
 ### GitHub CI/CD Setup
 
@@ -213,11 +226,9 @@ Open [http://localhost:8080](http://localhost:8080).
 
 Used for all pull requests. Runs tests and builds, never deploys:
 
-- Installs backend dependencies
-- Runs backend tests
-- Installs frontend dependencies (using lockfile)
-- Runs frontend tests
-- Builds production frontend
+- Installs backend dependencies (`requirements-dev.txt`) and runs backend `pytest`
+- Installs frontend dependencies (`npm ci`), runs frontend `npm test`, and builds production bundle
+- Runs Playwright Chromium E2E regressions (`npm run test:e2e`)
 - Validates Docker build (no push, no deploy)
 - Fails immediately on any test or build failure
 
@@ -225,18 +236,18 @@ Used for all pull requests. Runs tests and builds, never deploys:
 
 Used only for main branch pushes. Performs full deployment:
 
-1. Installs and runs backend tests
-2. Installs and runs frontend tests
-3. Builds production frontend
-4. Builds Docker image
-5. Tags image with `$SHORT_SHA`
-6. Pushes image to Artifact Registry
-7. Deploys exact image to Cloud Run
+1. Installs and runs backend tests (`requirements-dev.txt`)
+2. Installs, tests, and builds production frontend
+3. Runs Playwright Chromium E2E regressions (`npm run test:e2e`)
+4. Builds Docker image and tags with `$SHORT_SHA`
+5. Pushes image to Artifact Registry
+6. Deploys exact image to Cloud Run (`--env-vars-file=cloudrun-env.yaml` and Secret Manager secrets)
 
 **Cloud Run deployment settings:**
 - Service: `cinequeue`
 - Region: `us-west1`
 - Runtime service account: `cinequeue-runner@cinequeue-inouye-2026.iam.gserviceaccount.com`
+- Environment config: `--env-vars-file=cloudrun-env.yaml`
 - Minimum instances: 0
 - Maximum instances: 1
 - Allow unauthenticated access
@@ -266,16 +277,12 @@ Expected response: `{"status": "ok", "tmdb_configured": true}`
 
 ## Features
 
-- Personal watch queue (SQLite - temporary on Cloud Run)
-- Upcoming movies, in-theatres, trending, and TV on-air
-- Days until release / next episode
-- Streaming, rent, buy, and theatre availability (US, via TMDB/JustWatch)
-- Aggregated TMDB reviews
-- Latest headlines from Google News RSS
-
-## Future ML hooks
-
-The Python backend is structured so you can add recommendation or sentiment models under `backend/app/services/` without changing the React UI.
+- **Offline-first collection & cloud sync:** IndexedDB/Dexie local workspace with conflict-safe v2 background sync to Cloud Firestore (or local SQLite in dev) and installable PWA support
+- **Queue, To Watch, Monitoring, My Library & My Ratings:** Organize shows/movies across tabs with drag-and-drop, owned format tracking, star ratings, and batch rating
+- **Sports Tab & Live Scoreboard:** Track NFL & NBA teams, filter by your streaming services, view live box scores and latest plays, and surface watchable games in My Queue
+- **Direct Play Launcher:** Launch shows, movies, and live sports directly on matching streaming services (new browser tab on desktop, native app intent/Universal Link on mobile when available; greyed out when unavailable)
+- **Discovery & Availability:** Upcoming movies, in-theatres, trending, TV on-air, advanced actor/director/year filters, days until release/next episode, US streaming/rent/buy pricing, TMDB reviews, and Google News RSS headlines
+- **AI Assistant & Daily Briefings:** Gemini-powered personalized chat, movie quizzes, weather-aware daily startup briefings with voice readout, and admin telemetry/prompt management (`/admin`)
 
 ## CI/CD Pipeline
 

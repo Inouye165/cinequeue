@@ -16,6 +16,7 @@ import { BatchRateModal } from "../components/BatchRateModal";
 import { SportsTab, SportsGameCard, SportsSetupModal } from "../components/SportsTab";
 import { SportsGameDetailModal } from "../components/SportsGameDetailModal";
 import { movieService, normalizePosterPath } from "../services/movieService";
+import { db } from "../db/cinequeueDb";
 import { DEFAULT_CATALOG, sportsService } from "../services/sportsService";
 import { syncService } from "../services/syncService";
 import { formatPosterUrl } from "../utils/mediaUtils";
@@ -79,9 +80,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const [dragOverDockTab, setDragOverDockTab] = useState<TabType | null>(null);
   const [statusToast, setStatusToast] = useState<{ message: string; targetTab?: TabType } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const enrichedShows = useRef(new Set<number>());
+  const enrichedShows = useRef(new Set<string>());
   const detailRequestIdRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const ownerIdRef = useRef(ownerId);
+  ownerIdRef.current = ownerId;
+  const sportsRequestIdRef = useRef(0);
 
   const closeDetails = useCallback(() => {
     detailRequestIdRef.current++;
@@ -110,33 +114,51 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     [watchlist],
   );
 
+  const watchlistByKey = useMemo(() => {
+    const map = new Map<string, WatchlistItem>();
+    for (const item of watchlist) {
+      map.set(`${item.media_type}:${item.tmdb_id ?? item.id}`, item);
+    }
+    return map;
+  }, [watchlist]);
+
   const reloadFromDb = useCallback(async () => {
-    const localWatch = await movieService.getWatchlistForOwner(ownerId);
-    const localRatings = await movieService.getRatingsForOwner(ownerId);
-    const localSportsPrefs = await sportsService.getLocalPreferences(ownerId);
+    const targetOwner = ownerId;
+    const [localWatch, localRatings, localSportsPrefs] = await Promise.all([
+      movieService.getWatchlistForOwner(targetOwner),
+      movieService.getRatingsForOwner(targetOwner),
+      sportsService.getLocalPreferences(targetOwner),
+    ]);
+    if (ownerIdRef.current !== targetOwner) return;
     setWatchlist(localWatch);
     setRatedMovies(localRatings);
     setSportsPrefs(localSportsPrefs);
   }, [ownerId]);
 
   const loadSportsData = useCallback(async (forceRefresh = false) => {
+    const reqId = ++sportsRequestIdRef.current;
+    const targetOwner = ownerId;
     setSportsLoading(true);
     try {
       const isCloudAuth = Boolean(user);
       const prefs = isCloudAuth
-        ? await sportsService.syncPreferencesFromServer(ownerId)
-        : await sportsService.getLocalPreferences(ownerId);
+        ? await sportsService.syncPreferencesFromServer(targetOwner)
+        : await sportsService.getLocalPreferences(targetOwner);
+      if (reqId !== sportsRequestIdRef.current || ownerIdRef.current !== targetOwner) return;
       setSportsPrefs(prefs);
       const [cat, sched] = await Promise.all([
         sportsService.getCatalog(isCloudAuth),
-        sportsService.getSchedule(undefined, forceRefresh, isCloudAuth, ownerId),
+        sportsService.getSchedule(undefined, forceRefresh, isCloudAuth, targetOwner),
       ]);
+      if (reqId !== sportsRequestIdRef.current || ownerIdRef.current !== targetOwner) return;
       setSportsCatalog(cat);
       setSportsGames(sched);
     } catch (err) {
       console.warn("Could not load sports schedule:", err);
     } finally {
-      setSportsLoading(false);
+      if (reqId === sportsRequestIdRef.current) {
+        setSportsLoading(false);
+      }
     }
   }, [ownerId, user]);
 
@@ -148,15 +170,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     async (
       patch: Partial<SportsPreferences> | ((current: SportsPreferences) => Partial<SportsPreferences>)
     ) => {
-      const prevTracked = sportsPrefs.tracked_teams.join(",");
       const saved = await sportsService.savePreferences(ownerId, patch, Boolean(user));
-      setSportsPrefs(saved);
-      if (user && saved.tracked_teams.join(",") !== prevTracked) {
-        const sched = await sportsService.getSchedule(undefined, false, true);
-        setSportsGames(sched);
+      if (ownerIdRef.current === ownerId) {
+        setSportsPrefs(saved);
       }
     },
-    [ownerId, user, sportsPrefs.tracked_teams]
+    [ownerId, user]
   );
 
   useEffect(() => {
@@ -201,19 +220,29 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   }, [user, ownerId]);
 
   useEffect(() => {
-    if (user && tab === "rated") {
-      setLoading(true);
-      loadRatedMovies().finally(() => setLoading(false));
-    }
+    if (!user || tab !== "rated") return;
+    let active = true;
+    setLoading(true);
+    loadRatedMovies().finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
   }, [tab, user, loadRatedMovies]);
 
   // Auto-enrich TV series in watchlist with seasons/next_season if missing from offline storage
   useEffect(() => {
     if (!user || !navigator.onLine || !watchlist.length) return;
-    const tvShowsNeedingEnrichment = watchlist.filter(
-      (item) => item.media_type === "tv" && !enrichedShows.current.has(item.tmdb_id ?? item.id) &&
-        !item.next_season && (!item.seasons || item.seasons.length === 0)
-    );
+    const tvShowsNeedingEnrichment = watchlist.filter((item) => {
+      const tmdbId = item.tmdb_id ?? item.id;
+      return (
+        item.media_type === "tv" &&
+        !enrichedShows.current.has(`${ownerId}:${tmdbId}`) &&
+        !item.next_season &&
+        (!item.seasons || item.seasons.length === 0)
+      );
+    });
     if (!tvShowsNeedingEnrichment.length) return;
 
     let active = true;
@@ -223,13 +252,15 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         if (!active) break;
         const tmdbId = item.tmdb_id ?? item.id;
         if (!tmdbId) continue;
+        const enrichKey = `${ownerId}:${tmdbId}`;
+        enrichedShows.current.add(enrichKey);
         try {
           const details = await api.details("tv", tmdbId);
           if (!active) break;
           await movieService.cacheDetails(ownerId, details);
-          enrichedShows.current.add(tmdbId);
           anyEnriched = true;
         } catch (err) {
+          enrichedShows.current.delete(enrichKey);
           console.warn(`Could not enrich TV show ${item.title}:`, err);
         }
       }
@@ -280,6 +311,13 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         const cached = await movieService.getCachedDiscoveryFeed<MediaItem>(tab);
         if (active && cached?.items?.length) {
           setRemoteItems(cached.items);
+          const updatedMs = cached.updatedAt ? Date.parse(cached.updatedAt) : NaN;
+          const isFresh = Number.isFinite(updatedMs) && Date.now() - updatedMs < 5 * 60 * 1000;
+          if (isFresh) {
+            setError(null);
+            setLoading(false);
+            return;
+          }
         }
         if (!user || !navigator.onLine) {
           if (active && !cached?.items?.length) {
@@ -640,17 +678,20 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     }
   };
 
-  const handleUpdateRating = async (item: MediaItem, rating: number) => {
+  const handleUpdateRating = useCallback(async (item: MediaItem, rating: number) => {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
     const itemId = `${item.media_type}_${tmdbId}`;
     const key = `${item.media_type}:${tmdbId}`;
-    const isTracked = queueKeys.has(key) || toWatchKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
-    const existingWatch = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
-    const preservedStatus = existingWatch?.is_owned
+    const dbRecord = await db.movies.get([ownerId, itemId]).catch(() => undefined);
+    const existingWatch = watchlistByKey.get(key);
+    const currentStatus = dbRecord && !dbRecord.deletedAt ? dbRecord.status : existingWatch?.status;
+    const currentIsOwned = dbRecord && !dbRecord.deletedAt ? Boolean(dbRecord.isOwned) : Boolean(existingWatch?.is_owned);
+    const isTracked = currentIsOwned || currentStatus === "queue" || currentStatus === "to_watch" || currentStatus === "following";
+    const preservedStatus = currentIsOwned
       ? "library"
-      : existingWatch?.status === "to_watch"
+      : currentStatus === "to_watch"
       ? "to_watch"
-      : existingWatch?.status === "following"
+      : currentStatus === "following"
       ? "following"
       : "queue";
     try {
@@ -689,18 +730,21 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save rating");
     }
-  };
+  }, [ownerId, watchlistByKey, reloadFromDb]);
 
-  const handleEditRatedMovie = async (movie: RatedMovie, rating: number) => {
+  const handleEditRatedMovie = useCallback(async (movie: RatedMovie, rating: number) => {
     const itemId = `${movie.media_type}_${movie.tmdb_id}`;
     const key = `${movie.media_type}:${movie.tmdb_id}`;
-    const isTracked = queueKeys.has(key) || toWatchKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
-    const existingWatch = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
-    const preservedStatus = existingWatch?.is_owned
+    const dbRecord = await db.movies.get([ownerId, itemId]).catch(() => undefined);
+    const existingWatch = watchlistByKey.get(key);
+    const currentStatus = dbRecord && !dbRecord.deletedAt ? dbRecord.status : existingWatch?.status;
+    const currentIsOwned = dbRecord && !dbRecord.deletedAt ? Boolean(dbRecord.isOwned) : Boolean(existingWatch?.is_owned);
+    const isTracked = currentIsOwned || currentStatus === "queue" || currentStatus === "to_watch" || currentStatus === "following";
+    const preservedStatus = currentIsOwned
       ? "library"
-      : existingWatch?.status === "to_watch"
+      : currentStatus === "to_watch"
       ? "to_watch"
-      : existingWatch?.status === "following"
+      : currentStatus === "following"
       ? "following"
       : "queue";
     try {
@@ -739,7 +783,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update rating");
     }
-  };
+  }, [ownerId, watchlistByKey, reloadFromDb]);
 
 
   const localItems = useMemo(() => {
@@ -957,7 +1001,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         onClose={() => setAgentModalOpen(false)}
         onWatchlistUpdated={() => {
           void loadWatchlist();
-          void loadRatedMovies();
         }}
       />}
 
@@ -1049,9 +1092,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           <div className="media-grid">
             {ratedMovies.map((movie) => {
               const posterUrl = formatPosterUrl(movie.poster_url || movie.poster_path);
-              const watchMatch = watchlist.find(
-                (i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === `${movie.media_type}:${movie.tmdb_id}`
-              );
+              const watchMatch = watchlistByKey.get(`${movie.media_type}:${movie.tmdb_id}`);
               const playTarget = resolveMediaPlayTarget(
                 {
                   id: movie.tmdb_id,
@@ -1174,9 +1215,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
             const isOnQueue = queueKeys.has(key);
             const isToWatch = toWatchKeys.has(key);
             const isFollowing = followingKeys.has(key);
-            const watchItem = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
+            const watchItem = watchlistByKey.get(key);
             const ownedFormat = watchItem?.owned_format || null;
-            const cardItem = watchItem ? { ...item, ...watchItem } : item;
+            const cardItem = watchItem && watchItem !== item ? { ...item, ...watchItem } : item;
             return (
               <MediaCard
                 key={key}
@@ -1253,7 +1294,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       )}
 
       <SportsGameDetailModal
-        game={sportsGames.find((g) => g.id === selectedSportsGameId) ?? null}
+        game={selectedSportsGameId ? sportsGames.find((g) => g.id === selectedSportsGameId) ?? null : null}
         onClose={() => setSelectedSportsGameId(null)}
         userServices={userServicesSet}
         trackedTeams={trackedTeamsSet}
@@ -1278,7 +1319,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         (() => {
           const selectedTmdbId = "tmdb_id" in selected && (selected as WatchlistItem).tmdb_id ? (selected as WatchlistItem).tmdb_id : selected.id;
           const watchKey = `${selected.media_type}:${selectedTmdbId}`;
-          const watchItem = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === watchKey);
+          const watchItem = watchlistByKey.get(watchKey);
           return (
             <DetailModal
               details={selected}
