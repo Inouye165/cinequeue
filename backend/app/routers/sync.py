@@ -139,7 +139,7 @@ def push_movie_sync(
         user_rating = int(rating) if rating and not isinstance(rating, bool) and int(rating) > 0 else 0
         if user_rating < 0 or user_rating > 5:
           raise ValueError("rating must be between 0 and 5")
-        if status not in {"queue", "following", "library", "watched"}:
+        if status not in {"queue", "to_watch", "following", "library", "watched"}:
           raise ValueError("Invalid status")
         owned_fmt = p.get("ownedFormat")
         if owned_fmt is not None and owned_fmt not in {"electronic", "cloud", "hard_copy"}:

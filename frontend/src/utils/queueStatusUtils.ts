@@ -206,7 +206,7 @@ export function buildQueueAvailabilityStatus(
   const showStatus =
     (item as any).media_status ||
     (item as any).show_status ||
-    (item.status && !["queue", "following", "library", "watched"].includes(item.status) ? item.status : null) ||
+    (item.status && !["queue", "to_watch", "following", "library", "watched"].includes(item.status) ? item.status : null) ||
     releaseInfo?.status;
   const premiereRaw = item.release_date;
 

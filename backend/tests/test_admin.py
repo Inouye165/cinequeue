@@ -617,11 +617,11 @@ def test_admin_bearer_token_unverified_email_rejected(mock_verify_token, client_
 def test_admin_dual_auth_falls_back_to_admin_cookie(mock_verify_token, client_with_admin_auth):
     """Non-admin Bearer user with valid fallback admin session cookie authenticates via cookie."""
     from datetime import datetime, timedelta, timezone
-    from app.services.admin_auth import ADMIN_SESSION_COOKIE_NAME
+    from app.services.admin_auth import ADMIN_SESSION_COOKIE_NAME, hash_session_token
 
     repo = client_with_admin_auth.app.state.watchlist_repo
     expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    repo.create_admin_session("valid_fallback_admin_sid", "admin", expires_at)
+    repo.create_admin_session(hash_session_token("valid_fallback_admin_sid"), "admin", expires_at)
 
     mock_verify_token.return_value = {
         "uid": "nonadmin_uid_456",

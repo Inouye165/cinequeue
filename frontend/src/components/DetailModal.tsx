@@ -6,6 +6,7 @@ import { formatPosterUrl } from "../utils/mediaUtils";
 interface Props {
   details: MediaDetails;
   isOnQueue: boolean;
+  isToWatch?: boolean;
   isFollowing: boolean;
   isOwned: boolean;
   ownedFormat: "electronic" | "cloud" | "hard_copy" | null;
@@ -17,6 +18,7 @@ interface Props {
   onRemove: () => void;
   onRate?: (rating: number) => void;
   onUpdateOwned: (item: MediaDetails, isOwned: boolean, format?: "electronic" | "cloud" | "hard_copy") => void;
+  onMoveToWatch?: () => void;
   onMoveToFollowing: () => void;
   onMoveToQueue: () => void;
   onUpdateWatchOptions: (watchFreeStreaming: boolean, watchOnSaleBuy: boolean) => void;
@@ -103,6 +105,7 @@ function TrailerPlayer({ trailer }: { trailer: Trailer }) {
 export function DetailModal({
   details,
   isOnQueue,
+  isToWatch = false,
   isFollowing,
   isOwned,
   ownedFormat,
@@ -114,6 +117,7 @@ export function DetailModal({
   onRemove,
   onRate,
   onUpdateOwned,
+  onMoveToWatch,
   onMoveToFollowing,
   onMoveToQueue,
   onUpdateWatchOptions,
@@ -230,6 +234,11 @@ export function DetailModal({
                     Owned
                   </span>
                 )}
+                {!isOwned && isToWatch && (
+                  <span className="badge-to-watch" style={{ position: "static", boxShadow: "none" }}>
+                    ▶ To Watch
+                  </span>
+                )}
                 {!isOwned && isFollowing && (
                   <span className="badge-monitoring" style={{ position: "static", boxShadow: "none", background: "var(--accent)", color: "#0b0d12" }}>
                     Monitoring
@@ -293,6 +302,11 @@ export function DetailModal({
                   <>
                     {isOnQueue && (
                       <>
+                        {onMoveToWatch && (
+                          <button type="button" className="pill-button primary" onClick={onMoveToWatch}>
+                            ▶ Move to To Watch
+                          </button>
+                        )}
                         <button type="button" className="pill-button secondary" onClick={onMoveToFollowing}>
                           Monitor Alerts
                         </button>
@@ -301,9 +315,27 @@ export function DetailModal({
                         </button>
                       </>
                     )}
-                    {isFollowing && (
+                    {isToWatch && (
                       <>
                         <button type="button" className="pill-button primary" onClick={onMoveToQueue}>
+                          Move to Queue
+                        </button>
+                        <button type="button" className="pill-button secondary" onClick={onMoveToFollowing}>
+                          Monitor Alerts
+                        </button>
+                        <button type="button" className="pill-button danger" onClick={onRemove}>
+                          Remove from To Watch
+                        </button>
+                      </>
+                    )}
+                    {isFollowing && (
+                      <>
+                        {onMoveToWatch && (
+                          <button type="button" className="pill-button primary" onClick={onMoveToWatch}>
+                            ▶ Move to To Watch
+                          </button>
+                        )}
+                        <button type="button" className="pill-button secondary" onClick={onMoveToQueue}>
                           Move to Queue
                         </button>
                         <button type="button" className="pill-button danger" onClick={onRemove}>
@@ -311,10 +343,17 @@ export function DetailModal({
                         </button>
                       </>
                     )}
-                    {!isOnQueue && !isFollowing && (
-                      <button type="button" className="pill-button primary" onClick={onAdd}>
-                        Add to queue
-                      </button>
+                    {!isOnQueue && !isToWatch && !isFollowing && (
+                      <>
+                        <button type="button" className="pill-button primary" onClick={onAdd}>
+                          Add to queue
+                        </button>
+                        {onMoveToWatch && (
+                          <button type="button" className="pill-button secondary" onClick={onMoveToWatch}>
+                            ▶ To Watch
+                          </button>
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -357,7 +396,7 @@ export function DetailModal({
                 ) : null}
               </div>
               
-              {!isOwned && (isOnQueue || isFollowing) && (
+              {!isOwned && (isOnQueue || isToWatch || isFollowing) && (
                 <div className="watch-alerts-container" style={{ marginTop: 20, padding: "12px 16px", background: "var(--bg-elevated)", borderRadius: "var(--radius)", border: "1px solid var(--border)" }}>
                   <span style={{ fontSize: "0.85rem", color: "var(--text-muted)", fontWeight: 600, display: "block", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.5px" }}>
                     Watch Alerts

@@ -13,11 +13,15 @@ interface Props {
   userRating?: number | null;
   isOnWatchlist?: boolean;
   isOnQueue?: boolean;
+  isToWatch?: boolean;
   isFollowing?: boolean;
   isOwned?: boolean;
   ownedFormat?: "electronic" | "cloud" | "hard_copy" | null;
+  onMoveToWatch?: (item: MediaItem) => void;
   onMoveToFollowing?: (item: MediaItem) => void;
   onMoveToQueue?: (item: MediaItem) => void;
+  onDragStartItem?: (item: MediaItem) => void;
+  onDragEndItem?: () => void;
 }
 
 function formatFormat(format?: string | null) {
@@ -46,14 +50,19 @@ export function MediaCard({
   onRate,
   userRating,
   isOnQueue,
+  isToWatch,
   isFollowing,
   isOwned,
   ownedFormat,
+  onMoveToWatch,
   onMoveToFollowing,
   onMoveToQueue,
+  onDragStartItem,
+  onDragEndItem,
 }: Props) {
   const [imageError, setImageError] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const watchItem = item as WatchlistItem;
@@ -89,8 +98,36 @@ export function MediaCard({
   const seasonStr = status.seasonNumber ? `Season ${status.seasonNumber}` : null;
   const metaText = [mediaTypeLabel, seasonStr || yearStr].filter(Boolean).join(" · ");
 
+  const canDrag = Boolean(onDragStartItem);
+
   return (
-    <article className="media-card" aria-label={`${item.title}, ${status.accessibilityLabel}`}>
+    <article
+      className={`media-card ${isDragging ? "is-dragging" : ""} ${canDrag ? "is-draggable" : ""}`}
+      aria-label={`${item.title}, ${status.accessibilityLabel}`}
+      draggable={canDrag}
+      onDragStart={
+        canDrag
+          ? (e) => {
+              setIsDragging(true);
+              try {
+                e.dataTransfer.setData("application/x-cinequeue-item", JSON.stringify(item));
+                e.dataTransfer.effectAllowed = "move";
+              } catch {
+                // Ignore dataTransfer errors in restricted environments
+              }
+              onDragStartItem?.(item);
+            }
+          : undefined
+      }
+      onDragEnd={
+        canDrag
+          ? () => {
+              setIsDragging(false);
+              onDragEndItem?.();
+            }
+          : undefined
+      }
+    >
       {/* 1. Poster Area */}
       <button
         className="card-hit"
@@ -103,6 +140,7 @@ export function MediaCard({
               src={posterUrl}
               alt={`Poster for ${item.title}`}
               loading="lazy"
+              draggable={false}
               onError={() => setImageError(true)}
             />
           ) : (
@@ -115,6 +153,11 @@ export function MediaCard({
           {isOwned && (
             <span className="badge-owned" title={formatFormat(ownedFormat)}>
               {formatFormat(ownedFormat)}
+            </span>
+          )}
+          {!isOwned && isToWatch && (
+            <span className="badge-to-watch" title="Tagged To Watch">
+              ▶ To Watch
             </span>
           )}
         </div>
@@ -162,15 +205,43 @@ export function MediaCard({
           />
         </div>
 
-        {/* 6. Restrained Action Area: 1 Primary Button + Compact Overflow Menu */}
+        {/* 6. Quick Action Row: 1-Click To Watch / Queue Toggle + Details + Overflow */}
         <div className="card-actions-row">
-          <button
-            className="pill-button primary action-btn-primary"
-            onClick={() => onOpen(item)}
-            aria-label={`View details for ${item.title}`}
-          >
-            View details
-          </button>
+          {!isOwned && !isToWatch && onMoveToWatch ? (
+            <button
+              type="button"
+              className="pill-button quick-to-watch-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveToWatch(item);
+              }}
+              title="Move directly to To Watch tab (or drag card onto tab)"
+              aria-label={`Move ${item.title} to To Watch`}
+            >
+              ▶ To Watch
+            </button>
+          ) : !isOwned && isToWatch && onMoveToQueue ? (
+            <button
+              type="button"
+              className="pill-button quick-to-watch-btn active"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveToQueue(item);
+              }}
+              title="Move back to My Queue (or drag card onto My Queue tab)"
+              aria-label={`Move ${item.title} back to My Queue`}
+            >
+              ↩ Queue
+            </button>
+          ) : (
+            <button
+              className="pill-button primary action-btn-primary"
+              onClick={() => onOpen(item)}
+              aria-label={`View details for ${item.title}`}
+            >
+              View details
+            </button>
+          )}
 
           {/* Kebab Overflow Menu */}
           <div className="overflow-menu-container" ref={menuRef}>
@@ -186,7 +257,17 @@ export function MediaCard({
 
             {menuOpen && (
               <div className="overflow-dropdown-menu" role="menu">
-                {!isOnQueue && !isFollowing && !isOwned && onAdd && (
+                <button
+                  className="dropdown-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpen(item);
+                  }}
+                >
+                  View details
+                </button>
+                {!isOnQueue && !isToWatch && !isFollowing && !isOwned && onAdd && (
                   <button
                     className="dropdown-item"
                     role="menuitem"
@@ -198,7 +279,19 @@ export function MediaCard({
                     + Add to Queue
                   </button>
                 )}
-                {isOnQueue && onMoveToFollowing && (
+                {!isToWatch && !isOwned && onMoveToWatch && (
+                  <button
+                    className="dropdown-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onMoveToWatch(item);
+                    }}
+                  >
+                    ▶ Move to To Watch
+                  </button>
+                )}
+                {(isOnQueue || isToWatch) && onMoveToFollowing && (
                   <button
                     className="dropdown-item"
                     role="menuitem"
@@ -210,7 +303,7 @@ export function MediaCard({
                     Monitor Alerts
                   </button>
                 )}
-                {isFollowing && onMoveToQueue && (
+                {(isFollowing || isToWatch) && onMoveToQueue && (
                   <button
                     className="dropdown-item"
                     role="menuitem"

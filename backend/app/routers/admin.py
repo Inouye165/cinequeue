@@ -166,7 +166,6 @@ async def admin_logout(
     if session_cookie:
         repo = request.app.state.watchlist_repo
         repo.delete_admin_session(hash_session_token(session_cookie))
-        repo.delete_admin_session(session_cookie)
 
     response.delete_cookie(
         key=ADMIN_SESSION_COOKIE_NAME,

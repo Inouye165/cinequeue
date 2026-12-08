@@ -31,7 +31,7 @@ function parseMovie(value: unknown, ownerId: string): LocalMovie {
   const syncStatus = value.syncStatus;
   if (syncStatus !== "synced" && syncStatus !== "pending_push" && syncStatus !== "conflict") throw error();
   const status = value.status;
-  if (status !== "queue" && status !== "following" && status !== "library" && status !== "watched") throw error();
+  if (status !== "queue" && status !== "to_watch" && status !== "following" && status !== "library" && status !== "watched") throw error();
   // Restore user data, not executable/untrusted API cache structures.
   return {
     id: String(value.id), ownerId, tmdbId: Number(value.tmdbId), mediaType: value.mediaType,

@@ -15,7 +15,7 @@ class MoviePayload(BaseModel):
     title: StrictStr = Field(default="Untitled", max_length=500)
     posterPath: StrictStr | None = Field(default=None, max_length=500)
     releaseDate: StrictStr | None = Field(default=None, max_length=32)
-    status: Literal["queue", "following", "watched", "library"] = "queue"
+    status: Literal["queue", "to_watch", "following", "watched", "library"] = "queue"
     isOwned: StrictBool = False
     ownedFormat: Literal["electronic", "cloud", "hard_copy"] | None = None
     watchFreeStreaming: StrictBool = False

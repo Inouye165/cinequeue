@@ -1,7 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type TabType =
-  | "watchlist" | "sports"
+  | "watchlist" | "to-watch" | "sports"
   | "upcoming"
   | "theatres"
   | "trending"
@@ -15,10 +15,29 @@ interface TabsProps {
   tabsList: { id: TabType; label: string }[];
   activeTab: TabType;
   onChangeTab: (tab: TabType) => void;
+  dropTargetTabs?: TabType[];
+  isDraggingItem?: boolean;
+  onDropOnTab?: (tab: TabType, event: React.DragEvent<HTMLButtonElement>) => void;
+  badgeCounts?: Partial<Record<TabType, number>>;
 }
 
-export function Tabs({ tabsList, activeTab, onChangeTab }: TabsProps) {
+export function Tabs({
+  tabsList,
+  activeTab,
+  onChangeTab,
+  dropTargetTabs = [],
+  isDraggingItem = false,
+  onDropOnTab,
+  badgeCounts,
+}: TabsProps) {
   const activeTabRef = useRef<HTMLButtonElement | HTMLSpanElement | null>(null);
+  const [dragOverTab, setDragOverTab] = useState<TabType | null>(null);
+
+  useEffect(() => {
+    if (!isDraggingItem) {
+      setDragOverTab(null);
+    }
+  }, [isDraggingItem]);
 
   useEffect(() => {
     if (activeTabRef.current) {
@@ -56,6 +75,9 @@ export function Tabs({ tabsList, activeTab, onChangeTab }: TabsProps) {
       <nav className="tabs" aria-label="Navigation Sections" role="tablist">
         {tabsList.map((entry, idx) => {
           const isActive = activeTab === entry.id;
+          const isDropTarget = dropTargetTabs.includes(entry.id);
+          const isDragOver = dragOverTab === entry.id;
+          const count = badgeCounts?.[entry.id];
           return (
             <button
               key={entry.id}
@@ -65,11 +87,49 @@ export function Tabs({ tabsList, activeTab, onChangeTab }: TabsProps) {
               aria-controls={`tabpanel-${entry.id}`}
               aria-selected={isActive}
               tabIndex={isActive ? 0 : -1}
-              className={`tab ${isActive ? "active" : ""}`}
+              className={`tab ${isActive ? "active" : ""} ${
+                isDraggingItem && isDropTarget ? "drop-target-ready" : ""
+              } ${isDragOver ? "drop-target-over" : ""}`}
               onClick={() => handleTabClick(entry.id)}
               onKeyDown={(e) => handleKeyDown(e, idx)}
+              onDragOver={
+                isDropTarget && onDropOnTab
+                  ? (e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dragOverTab !== entry.id) setDragOverTab(entry.id);
+                    }
+                  : undefined
+              }
+              onDragEnter={
+                isDropTarget && onDropOnTab
+                  ? (e) => {
+                      e.preventDefault();
+                      setDragOverTab(entry.id);
+                    }
+                  : undefined
+              }
+              onDragLeave={
+                isDropTarget && onDropOnTab
+                  ? () => {
+                      setDragOverTab((curr) => (curr === entry.id ? null : curr));
+                    }
+                  : undefined
+              }
+              onDrop={
+                isDropTarget && onDropOnTab
+                  ? (e) => {
+                      e.preventDefault();
+                      setDragOverTab(null);
+                      onDropOnTab(entry.id, e);
+                    }
+                  : undefined
+              }
             >
-              {entry.label}
+              <span>{entry.label}</span>
+              {typeof count === "number" && count > 0 ? (
+                <span className="tab-count-badge">{count}</span>
+              ) : null}
             </button>
           );
         })}
