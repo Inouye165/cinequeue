@@ -14,11 +14,13 @@ import { useAuth } from "../context/AuthContext";
 import { StarRating } from "../components/StarRating";
 import { BatchRateModal } from "../components/BatchRateModal";
 import { SportsTab, SportsGameCard, SportsSetupModal } from "../components/SportsTab";
+import { SportsGameDetailModal } from "../components/SportsGameDetailModal";
 import { movieService, normalizePosterPath } from "../services/movieService";
 import { DEFAULT_CATALOG, sportsService } from "../services/sportsService";
 import { syncService } from "../services/syncService";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { buildQueueAvailabilityStatus, sortQueueItems } from "../utils/queueStatusUtils";
+import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
 import type {
   MediaDetails,
   MediaItem,
@@ -40,6 +42,7 @@ const initialSearchFilters: SearchFilterState = {
 
 const TABS: { id: TabType; label: string }[] = [
   { id: "watchlist", label: "My Queue" },
+  { id: "to-watch", label: "To Watch" },
   { id: "sports", label: "Sports" },
   { id: "following", label: "Monitoring" },
   { id: "library", label: "My Library" },
@@ -49,6 +52,8 @@ const TABS: { id: TabType; label: string }[] = [
   { id: "on-air", label: "TV On Air" },
   { id: "trending", label: "Trending" },
 ];
+
+const DROP_TARGET_TABS: TabType[] = ["watchlist", "to-watch", "following"];
 
 export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const { user: cloudUser, firebaseUser, authInitialized, logout, localOwnerId, sessionReady, error: authError, useDeviceWorkspace } = useAuth();
@@ -69,6 +74,11 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const [sportsGames, setSportsGames] = useState<SportsGame[]>(() => sportsService.getInstantSchedule(ownerId));
   const [sportsPrefs, setSportsPrefs] = useState<SportsPreferences>(() => sportsService.getInstantPreferences(ownerId));
   const [sportsLoading, setSportsLoading] = useState(false);
+  const [selectedSportsGameId, setSelectedSportsGameId] = useState<string | null>(null);
+  const [draggedItem, setDraggedItem] = useState<MediaItem | null>(null);
+  const [dragOverDockTab, setDragOverDockTab] = useState<TabType | null>(null);
+  const [statusToast, setStatusToast] = useState<{ message: string; targetTab?: TabType } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const enrichedShows = useRef(new Set<number>());
   const detailRequestIdRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
@@ -82,6 +92,11 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const queueKeys = useMemo(
     () => new Set(watchlist.filter((item) => !item.is_owned && (item.status === "queue" || !item.status)).map((item) => `${item.media_type}:${item.tmdb_id ?? item.id}`)),
 
+    [watchlist],
+  );
+
+  const toWatchKeys = useMemo(
+    () => new Set(watchlist.filter((item) => !item.is_owned && item.status === "to_watch").map((item) => `${item.media_type}:${item.tmdb_id ?? item.id}`)),
     [watchlist],
   );
 
@@ -437,6 +452,51 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     }
   };
 
+  const showStatusToast = useCallback((message: string, targetTab?: TabType) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setStatusToast({ message, targetTab });
+    toastTimerRef.current = window.setTimeout(() => {
+      setStatusToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const moveToWatch = async (item: MediaItem) => {
+    const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
+    try {
+      await movieService.saveMovie(
+        {
+          tmdbId,
+          mediaType: item.media_type,
+          title: item.title,
+          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          releaseDate: item.release_date ?? undefined,
+          overview: item.overview ?? undefined,
+          status: "to_watch",
+          isOwned: false,
+          details: selected?.id === item.id ? selected : undefined,
+        },
+        ownerId
+      );
+      await reloadFromDb();
+      showStatusToast(`Moved "${item.title}" to To Watch`, "to-watch");
+
+      void syncService.triggerSync(ownerId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not move to To Watch");
+    }
+  };
+
   const moveToFollowing = async (item: MediaItem) => {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
     try {
@@ -445,11 +505,16 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId,
           mediaType: item.media_type,
           title: item.title,
+          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          releaseDate: item.release_date ?? undefined,
+          overview: item.overview ?? undefined,
           status: "following",
+          isOwned: false,
         },
         ownerId
       );
       await reloadFromDb();
+      showStatusToast(`Moved "${item.title}" to Monitoring`, "following");
 
       void syncService.triggerSync(ownerId);
     } catch (err) {
@@ -465,17 +530,55 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId,
           mediaType: item.media_type,
           title: item.title,
+          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          releaseDate: item.release_date ?? undefined,
+          overview: item.overview ?? undefined,
           status: "queue",
+          isOwned: false,
         },
         ownerId
       );
       await reloadFromDb();
+      showStatusToast(`Moved "${item.title}" to My Queue`, "watchlist");
 
       void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to queue");
     }
   };
+
+  const handleDropItemOnTab = useCallback(
+    async (targetTab: TabType, event?: React.DragEvent) => {
+      let itemToMove: MediaItem | null = draggedItem;
+      if (!itemToMove && event?.dataTransfer) {
+        const raw = event.dataTransfer.getData("application/x-cinequeue-item");
+        if (raw) {
+          try {
+            itemToMove = JSON.parse(raw) as MediaItem;
+          } catch {
+            itemToMove = null;
+          }
+        }
+      }
+      setDraggedItem(null);
+      setDragOverDockTab(null);
+      if (!itemToMove) return;
+      // Owned titles live in My Library; never strip ownership via drag-and-drop.
+      const dropTmdbId = "tmdb_id" in itemToMove ? (itemToMove as WatchlistItem).tmdb_id : itemToMove.id;
+      if (libraryKeys.has(`${itemToMove.media_type}:${dropTmdbId}`)) {
+        showStatusToast(`"${itemToMove.title}" is owned and stays in My Library`, "library");
+        return;
+      }
+      if (targetTab === "to-watch") {
+        await moveToWatch(itemToMove);
+      } else if (targetTab === "watchlist") {
+        await moveToQueue(itemToMove);
+      } else if (targetTab === "following") {
+        await moveToFollowing(itemToMove);
+      }
+    },
+    [draggedItem, libraryKeys, showStatusToast, moveToWatch, moveToQueue, moveToFollowing]
+  );
 
   const handleUpdateOwned = async (
     item: MediaItem,
@@ -541,10 +644,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
     const itemId = `${item.media_type}_${tmdbId}`;
     const key = `${item.media_type}:${tmdbId}`;
-    const isTracked = queueKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
+    const isTracked = queueKeys.has(key) || toWatchKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
     const existingWatch = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
     const preservedStatus = existingWatch?.is_owned
       ? "library"
+      : existingWatch?.status === "to_watch"
+      ? "to_watch"
       : existingWatch?.status === "following"
       ? "following"
       : "queue";
@@ -589,10 +694,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   const handleEditRatedMovie = async (movie: RatedMovie, rating: number) => {
     const itemId = `${movie.media_type}_${movie.tmdb_id}`;
     const key = `${movie.media_type}:${movie.tmdb_id}`;
-    const isTracked = queueKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
+    const isTracked = queueKeys.has(key) || toWatchKeys.has(key) || followingKeys.has(key) || libraryKeys.has(key);
     const existingWatch = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
     const preservedStatus = existingWatch?.is_owned
       ? "library"
+      : existingWatch?.status === "to_watch"
+      ? "to_watch"
       : existingWatch?.status === "following"
       ? "following"
       : "queue";
@@ -653,6 +760,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         return false;
       });
       return sortQueueItems(queueItems);
+    }
+    if (tab === "to-watch") {
+      const toWatchItems = watchlist.filter(
+        (item) => !item.is_owned && item.status === "to_watch"
+      );
+      return sortQueueItems(toWatchItems);
     }
     if (tab === "following") {
       const followingItems = watchlist.filter(
@@ -721,7 +834,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
     setAgentModalOpen(true);
   };
 
-  const isLocalTab = ["watchlist", "following", "library"].includes(tab);
+  const isLocalTab = ["watchlist", "to-watch", "following", "library"].includes(tab);
   const rawItems = isLocalTab ? localItems : remoteItems;
 
   const items = useMemo(() => {
@@ -826,7 +939,15 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       {error ? <div className="error-banner">{error}</div> : null}
 
       <div className="desktop-only-tabs">
-        <Tabs tabsList={TABS} activeTab={tab} onChangeTab={setTab} />
+        <Tabs
+          tabsList={TABS}
+          activeTab={tab}
+          onChangeTab={setTab}
+          dropTargetTabs={DROP_TARGET_TABS}
+          isDraggingItem={Boolean(draggedItem)}
+          onDropOnTab={(targetTab, e) => void handleDropItemOnTab(targetTab, e)}
+          badgeCounts={{ "to-watch": toWatchKeys.size }}
+        />
       </div>
 
       {user && <AgentModal
@@ -918,6 +1039,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           onSavePreferences={handleSaveSportsPrefs}
           onRefreshSchedule={() => loadSportsData(true)}
           isSetupModalOpen={isSportsSetupModalOpen}
+          onSelectGame={(g) => setSelectedSportsGameId(g.id)}
           onSetSetupModalOpen={setIsSportsSetupModalOpen}
         />
       ) : loading ? (
@@ -927,6 +1049,18 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           <div className="media-grid">
             {ratedMovies.map((movie) => {
               const posterUrl = formatPosterUrl(movie.poster_url || movie.poster_path);
+              const watchMatch = watchlist.find(
+                (i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === `${movie.media_type}:${movie.tmdb_id}`
+              );
+              const playTarget = resolveMediaPlayTarget(
+                {
+                  id: movie.tmdb_id,
+                  media_type: movie.media_type,
+                  title: movie.title,
+                  watch_providers: watchMatch?.watch_providers,
+                },
+                userServicesSet
+              );
               return (
                 <div key={`${movie.media_type}:${movie.tmdb_id}`} className="media-card rated-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                   <div
@@ -955,28 +1089,47 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                         size="md"
                       />
                     </div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "4px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "4px", gap: "8px" }}>
                       <span style={{ fontSize: "0.75rem", color: "rgba(255, 255, 255, 0.5)" }}>
                         Rated {movie.rated_ago || "recently"}
                       </span>
-                      <button
-                        type="button"
-                        title="Remove rating"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleEditRatedMovie(movie, 0);
-                        }}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          color: "rgba(255, 99, 132, 0.8)",
-                          cursor: "pointer",
-                          fontSize: "0.85rem",
-                          padding: "2px 6px",
-                        }}
-                      >
-                        🗑️
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <button
+                          type="button"
+                          className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+                          disabled={!playTarget.playable}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            launchStreamUrl(playTarget.url, playTarget.androidPackage);
+                          }}
+                          title={playTarget.reason}
+                          aria-label={
+                            playTarget.playable
+                              ? `Play ${movie.title} on ${playTarget.serviceName}`
+                              : `${movie.title}: ${playTarget.reason}`
+                          }
+                        >
+                          {playTarget.playable ? `▶ ${playTarget.serviceName}` : "▶ Play"}
+                        </button>
+                        <button
+                          type="button"
+                          title="Remove rating"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleEditRatedMovie(movie, 0);
+                          }}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            color: "rgba(255, 99, 132, 0.8)",
+                            cursor: "pointer",
+                            fontSize: "0.85rem",
+                            padding: "2px 6px",
+                          }}
+                        >
+                          🗑️
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -998,6 +1151,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                 userServices={userServicesSet}
                 trackedTeams={trackedTeamsSet}
                 compactQueueMode={true}
+                onSelectGame={(g) => setSelectedSportsGameId(g.id)}
                 onOpenSportsTab={() => setTab("sports")}
                 onOpenSetupModal={() => setIsSportsSetupModalOpen(true)}
                 onToggleService={(serviceId) => void handleToggleStreamingService(serviceId)}
@@ -1018,6 +1172,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
             const key = `${item.media_type}:${"tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id}`;
             const isOwned = libraryKeys.has(key);
             const isOnQueue = queueKeys.has(key);
+            const isToWatch = toWatchKeys.has(key);
             const isFollowing = followingKeys.has(key);
             const watchItem = watchlist.find((i) => `${i.media_type}:${i.tmdb_id ?? i.id}` === key);
             const ownedFormat = watchItem?.owned_format || null;
@@ -1031,13 +1186,21 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                 onRemove={removeFromWatchlist}
                 onRate={handleUpdateRating}
                 userRating={watchItem?.user_rating}
-                isOnWatchlist={isOnQueue || isFollowing}
+                isOnWatchlist={isOnQueue || isToWatch || isFollowing}
                 isOnQueue={isOnQueue}
+                isToWatch={isToWatch}
                 isFollowing={isFollowing}
                 isOwned={isOwned}
                 ownedFormat={ownedFormat}
+                onMoveToWatch={moveToWatch}
                 onMoveToFollowing={moveToFollowing}
                 onMoveToQueue={moveToQueue}
+                userServices={userServicesSet}
+                onDragStartItem={isOwned ? undefined : (dragItem) => setDraggedItem(dragItem)}
+                onDragEndItem={() => {
+                  setDraggedItem(null);
+                  setDragOverDockTab(null);
+                }}
               />
             );
           })}
@@ -1068,7 +1231,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
               </div>
             </div>
           ) : tab === "watchlist"
-            ? "Your queue is empty. Search for something to add."
+            ? "Your queue is empty. Search for upcoming or anticipated shows and movies to add."
+            : tab === "to-watch"
+            ? "Your To Watch list is empty. Click the To Watch button on any card—or drag a show/movie onto the To Watch tab—to move it here."
             : tab === "following"
             ? "You are not monitoring any shows or movies. Move them from your Queue here to start tracking prices, streaming availability, and alerts."
             : tab === "library"
@@ -1087,6 +1252,27 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         />
       )}
 
+      <SportsGameDetailModal
+        game={sportsGames.find((g) => g.id === selectedSportsGameId) ?? null}
+        onClose={() => setSelectedSportsGameId(null)}
+        userServices={userServicesSet}
+        trackedTeams={trackedTeamsSet}
+        onToggleService={(serviceId) => void handleToggleStreamingService(serviceId)}
+        onToggleTrackTeam={(teamId) => {
+          void handleSaveSportsPrefs((curr) => {
+            const next = new Set(curr.tracked_teams);
+            if (next.has(teamId)) next.delete(teamId);
+            else next.add(teamId);
+            return {
+              tracked_teams: Array.from(next),
+              setup_completed: true,
+            };
+          });
+        }}
+        onRefreshScores={() => loadSportsData(true)}
+        isRefreshing={sportsLoading}
+      />
+
 
       {selected ? (
         (() => {
@@ -1097,6 +1283,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
             <DetailModal
               details={selected}
               isOnQueue={queueKeys.has(watchKey)}
+              isToWatch={toWatchKeys.has(watchKey)}
               isFollowing={followingKeys.has(watchKey)}
               isOwned={libraryKeys.has(watchKey)}
               ownedFormat={watchItem?.owned_format || null}
@@ -1108,13 +1295,71 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
               onRemove={() => void removeFromWatchlist(selected)}
               onRate={(rating) => void handleUpdateRating(selected, rating)}
               onUpdateOwned={handleUpdateOwned}
+              onMoveToWatch={() => void moveToWatch(selected)}
               onMoveToFollowing={() => void moveToFollowing(selected)}
               onMoveToQueue={() => void moveToQueue(selected)}
               onUpdateWatchOptions={handleUpdateWatchOptions}
+              userServices={userServicesSet}
             />
           );
         })()
       ) : null}
+
+      {draggedItem && (
+        <div className="drag-drop-dock" role="region" aria-label="Drop card to change status">
+          <span className="drag-drop-dock-hint">Drop “{draggedItem.title}” into:</span>
+          <div className="drag-drop-dock-targets">
+            {(
+              [
+                { id: "to-watch" as TabType, label: "▶ To Watch" },
+                { id: "watchlist" as TabType, label: "📌 My Queue" },
+                { id: "following" as TabType, label: "🔔 Monitoring" },
+              ]
+            ).map((zone) => (
+              <div
+                key={zone.id}
+                className={`drag-drop-zone ${dragOverDockTab === zone.id ? "over" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverDockTab !== zone.id) setDragOverDockTab(zone.id);
+                }}
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  setDragOverDockTab(zone.id);
+                }}
+                onDragLeave={() => {
+                  setDragOverDockTab((curr) => (curr === zone.id ? null : curr));
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleDropItemOnTab(zone.id, e);
+                }}
+              >
+                {zone.label}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {statusToast && (
+        <div className="status-move-toast" role="status" aria-live="polite">
+          <span>{statusToast.message}</span>
+          {statusToast.targetTab && statusToast.targetTab !== tab && (
+            <button
+              type="button"
+              className="status-move-toast-btn"
+              onClick={() => {
+                setTab(statusToast.targetTab!);
+                setStatusToast(null);
+              }}
+            >
+              Open tab
+            </button>
+          )}
+        </div>
+      )}
 
       <MobileBottomNav activeTab={tab} onChangeTab={setTab} />
     </div>

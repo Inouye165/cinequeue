@@ -9,6 +9,41 @@ from app.services.tmdb import TmdbClient, TmdbUpstreamError, fetch_news
 
 logger = logging.getLogger(__name__)
 
+
+async def _enrich_with_watch_providers(
+    tmdb: TmdbClient,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Concurrently attach cached/TMDB watch_providers so Play buttons work on all cards."""
+    if not items or not hasattr(tmdb, "get_watch_providers"):
+        return items
+
+    sem = asyncio.Semaphore(10)
+
+    async def _attach(item: dict[str, Any]) -> None:
+        if item.get("watch_providers"):
+            return
+        media_type = item.get("media_type")
+        tmdb_id = item.get("id")
+        if media_type not in ("movie", "tv") or not isinstance(tmdb_id, int):
+            return
+        async with sem:
+            try:
+                providers = await tmdb.get_watch_providers(media_type, tmdb_id)
+                if isinstance(providers, dict):
+                    item["watch_providers"] = providers
+            except Exception:
+                pass
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_attach(item) for item in items), return_exceptions=True),
+            timeout=3.5,
+        )
+    except asyncio.TimeoutError:
+        logger.debug("Timed out enriching some list items with watch_providers")
+    return items
+
 def require_tmdb_client(request: Request) -> TmdbClient:
     tmdb = getattr(request.app.state, "tmdb", None)
     if not tmdb:
@@ -86,7 +121,7 @@ async def search(
         else:
             result = await tmdb.search(clean_q or "")
         logger.info(f"Search returned {len(result)} results")
-        return result
+        return await _enrich_with_watch_providers(tmdb, result)
     except TmdbUpstreamError as e:
         logger.error("Search upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -102,7 +137,7 @@ async def upcoming(request: Request) -> list[dict[str, Any]]:
     try:
         result = await tmdb.upcoming_movies()
         logger.info(f"Upcoming returned {len(result)} results")
-        return result
+        return await _enrich_with_watch_providers(tmdb, result)
     except TmdbUpstreamError as e:
         logger.error("Upcoming movies upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -118,7 +153,7 @@ async def now_playing(request: Request) -> list[dict[str, Any]]:
     try:
         result = await tmdb.now_playing()
         logger.info(f"Now playing returned {len(result)} results")
-        return result
+        return await _enrich_with_watch_providers(tmdb, result)
     except TmdbUpstreamError as e:
         logger.error("Now playing upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -134,7 +169,7 @@ async def trending(request: Request) -> list[dict[str, Any]]:
     try:
         result = await tmdb.trending()
         logger.info(f"Trending returned {len(result)} results")
-        return result
+        return await _enrich_with_watch_providers(tmdb, result)
     except TmdbUpstreamError as e:
         logger.error("Trending upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -150,7 +185,7 @@ async def on_air(request: Request) -> list[dict[str, Any]]:
     try:
         result = await tmdb.on_air_tv()
         logger.info(f"On air TV returned {len(result)} results")
-        return result
+        return await _enrich_with_watch_providers(tmdb, result)
     except TmdbUpstreamError as e:
         logger.error("On air TV upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")

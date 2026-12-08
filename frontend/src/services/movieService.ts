@@ -14,6 +14,8 @@ export function watchlistItemToLocalMovie(
   const isOwned = Boolean(item.is_owned);
   const status = isOwned
     ? "library"
+    : item.status === "to_watch"
+    ? "to_watch"
     : item.status === "following"
     ? "following"
     : "queue";
@@ -39,7 +41,7 @@ export function watchlistItemToLocalMovie(
     numberOfSeasons: item.number_of_seasons ?? null,
     nextEpisodeToAir: item.next_episode_to_air ?? null,
     lastEpisodeToAir: item.last_episode_to_air ?? null,
-    showStatus: item.status && !["queue", "following", "library", "watched"].includes(item.status) ? item.status : ((item as any).show_status || (item as any).media_status || null),
+    showStatus: item.status && !["queue", "to_watch", "following", "library", "watched"].includes(item.status) ? item.status : ((item as any).show_status || (item as any).media_status || null),
     releaseInfo: item.release_info ?? null,
     theatricalAvailability: item.theatrical_release_date ?? null,
     createdAt: item.added_at || new Date().toISOString(),

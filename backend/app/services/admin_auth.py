@@ -192,13 +192,11 @@ async def get_current_admin(
         perf["timings"]["admin_lookup_started"] = db_start
 
     repo = request.app.state.watchlist_repo
+    # Only hashed session IDs are stored. Never look up the raw cookie value:
+    # doing so would let anyone who can read the stored hash use it as a cookie.
     hashed_session_id = hash_session_token(session_cookie)
     session = await asyncio.to_thread(repo.get_admin_session, hashed_session_id)
     matched_session_key = hashed_session_id
-    if not session:
-        # Backwards compatibility for directly seeded legacy raw session IDs in tests
-        session = await asyncio.to_thread(repo.get_admin_session, session_cookie)
-        matched_session_key = session_cookie
 
     db_end = time.perf_counter()
     if perf:

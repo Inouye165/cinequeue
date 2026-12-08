@@ -26,6 +26,15 @@ const NAV_ITEMS: NavItemConfig[] = [
     ),
   },
   {
+    id: "to-watch",
+    label: "To Watch",
+    renderIcon: (active) => (
+      <svg viewBox="0 0 24 24" width="22" height="22" fill={active ? "currentColor" : "none"} stroke="currentColor" strokeWidth={active ? "2.2" : "1.8"} strokeLinecap="round" strokeLinejoin="round">
+        <polygon points="5 3 19 12 5 21 5 3" />
+      </svg>
+    ),
+  },
+  {
     id: "sports",
     label: "Sports",
     renderIcon: (active) => (
