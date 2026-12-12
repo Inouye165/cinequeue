@@ -501,6 +501,12 @@ def test_security_headers_csp(client):
     assert "https://www.youtube.com" in csp
     assert "https://www.youtube-nocookie.com" in csp
 
+    # Assert apis.google.com is specifically permitted in connect-src (e.g. gapi gen_204 beacon)
+    directives = [d.strip() for d in csp.split(";")]
+    connect_src = [d for d in directives if d.startswith("connect-src")]
+    assert len(connect_src) == 1
+    assert "https://apis.google.com" in connect_src[0]
+
 
 def test_watchlist_cache_background_refresh(client, app_with_mock):
     """Test that stale watchlist items trigger background updates and return stale values instantly."""

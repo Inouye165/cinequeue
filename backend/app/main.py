@@ -199,7 +199,7 @@ async def add_security_headers(request, call_next):
             "font-src 'self' https://fonts.gstatic.com; "
             "img-src 'self' data: https://image.tmdb.org https://*.tmdb.org https://*.googleusercontent.com https://img.youtube.com https://i.ytimg.com https://a.espncdn.com https://*.espncdn.com; "
             f"frame-src {frame_src_str}; "
-            "connect-src 'self' https://image.tmdb.org https://*.tmdb.org https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com;"
+            "connect-src 'self' https://image.tmdb.org https://*.tmdb.org https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com;"
         )
         response.headers["Content-Security-Policy"] = csp
     else:
