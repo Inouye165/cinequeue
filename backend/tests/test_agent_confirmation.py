@@ -4,8 +4,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.services.agent_service import AiAgentService
-
 
 @pytest.fixture
 def seed_fight_club(client):

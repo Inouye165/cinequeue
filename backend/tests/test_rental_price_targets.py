@@ -1,13 +1,8 @@
 """Regression tests for end-to-end rental price target extraction, validation, storage, and sync."""
 
-from copy import deepcopy
-from functools import wraps
-from unittest.mock import AsyncMock, patch
-
 import pytest
 
 from app.auth import CurrentUser, get_current_user
-from app.firestore_repo import FirestoreWatchlistRepository
 from app.repository import UNSET
 from app.services.agent_service import AiAgentService
 from app.sqlite_repo import SqliteWatchlistRepository

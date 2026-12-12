@@ -815,6 +815,8 @@ class SqliteWatchlistRepository(WatchlistRepository):
     def clear_all(self, user_id: str) -> None:
         with self._connection() as conn:
             conn.execute("DELETE FROM watchlist WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM rated_movies WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM sync_receipts WHERE user_id = ?", (user_id,))
 
     # -- Admin & Auth Methods -------------------------------------------------
 

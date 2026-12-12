@@ -186,4 +186,3 @@ This document tracks all **22 verified findings** across Security, Infrastructur
   - Multi-action confirmations and batch ratings persist via `movieService.applyMovieBatch` inside one Dexie `rw` transaction (folding compatible multi-actions per entity into a single `SyncOperation`), emitting strictly one `cinequeue-local-write` event after commit.
   - `SyncService` owns sync triggering via `cinequeue-local-write`, `online`, `focus`, and manual retry actions; dashboard/modal callers no longer call redundant `syncService.triggerSync` after local writes.
   - `SyncService.runSync` loops when new ready operations arrive during active `/push` or `/pull` (`resyncRequested` + ready-queue check) inside the same lock lease so zero in-flight writes are stranded, and `clearWorkspace` awaits the aborted sync task before acquiring the workspace lock.
-
