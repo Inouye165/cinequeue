@@ -13,8 +13,22 @@ class DuplicateItemError(Exception):
     pass
 
 
+# Sentinel distinguishing an omitted optional update parameter from an explicit None (clear).
+UNSET: Any = object()
+
+
 class WatchlistRepository(ABC):
-    """Abstract base class for watchlist storage backends."""
+    """Abstract base class for watchlist storage backends.
+
+    Dual-store rating invariant:
+    - Standalone ratings in ``rated_movies`` without a ``watchlist`` record are valid.
+    - Whenever a title exists in both ``watchlist`` and ``rated_movies``,
+      ``watchlist.user_rating`` must equal ``rated_movies.rating`` (1..5).
+    - Whenever a title exists in ``watchlist`` with no ``rated_movies`` record,
+      ``watchlist.user_rating`` must be ``0``.
+    - Passing ``user_rating=None`` (omitted) preserves any existing rating across both stores;
+      passing ``user_rating=0`` explicitly clears the rating from both stores.
+    """
 
     @abstractmethod
     def sync_snapshot(self, user_id: str) -> list[dict[str, Any]]:
@@ -51,9 +65,12 @@ class WatchlistRepository(ABC):
         watch_free_streaming: bool = False,
         watch_on_sale_buy: bool = False,
         target_rental_price: float | None = None,
-        user_rating: int = 0,
+        user_rating: int | None = None,
     ) -> dict[str, Any]:
         """Add an item to the watchlist.
+
+        If ``user_rating`` is ``None``, any pre-existing standalone rating in
+        ``rated_movies`` is preserved and synchronized onto the new watchlist item.
 
         Raises:
             DuplicateItemError: If the item already exists.
@@ -341,6 +358,11 @@ class WatchlistRepository(ABC):
     @abstractmethod
     def delete_rated_movie(self, user_id: str, media_type: str, tmdb_id: int) -> bool:
         """Remove user rating for a movie/tv item."""
+        ...
+
+    @abstractmethod
+    def reconcile_ratings(self, user_id: str, dry_run: bool = True) -> dict[str, Any]:
+        """Non-destructively inspect or repair rating drift between watchlist and rated_movies."""
         ...
 
     @abstractmethod

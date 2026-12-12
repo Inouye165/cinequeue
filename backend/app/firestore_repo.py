@@ -184,7 +184,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         watch_free_streaming: bool = False,
         watch_on_sale_buy: bool = False,
         target_rental_price: float | None = None,
-        user_rating: int = 0,
+        user_rating: int | None = None,
     ) -> dict[str, Any]:
         doc_id = _doc_id(media_type, tmdb_id)
         user_ref = self._user_doc(user_id)
@@ -192,8 +192,8 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         rated_ref = user_ref.collection("rated_movies").document(doc_id)
 
         added_at = self.utc_now_iso()
-        normalized_rating = max(0, min(5, int(user_rating))) if user_rating else 0
-        data: dict[str, Any] = {
+        explicit_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        base_data: dict[str, Any] = {
             "media_type": media_type,
             "tmdb_id": tmdb_id,
             "title": title,
@@ -206,33 +206,47 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
             "target_rental_price": target_rental_price,
-            "user_rating": normalized_rating,
         }
 
         @firestore.transactional
         def _create_in_tx(transaction):
             watch_snap = watch_ref.get(transaction=transaction)
-            rated_snap = rated_ref.get(transaction=transaction) if normalized_rating > 0 else None
+            rated_snap = rated_ref.get(transaction=transaction)
             if watch_snap.exists:
                 raise DuplicateItemError(f"Item {media_type}/{tmdb_id} already exists")
-            transaction.set(watch_ref, data)
-            if normalized_rating > 0:
-                rated_data: dict[str, Any] = {
-                    "user_id": user_id,
-                    "media_type": media_type,
-                    "tmdb_id": tmdb_id,
-                    "title": title,
-                    "poster_path": poster_path,
-                    "release_date": release_date,
-                    "rating": normalized_rating,
-                    "updated_at": added_at,
-                }
-                if not (rated_snap and rated_snap.exists):
-                    rated_data["rated_at"] = added_at
-                transaction.set(rated_ref, rated_data, merge=True)
 
-        _create_in_tx(self._db.transaction())
-        return data
+            if explicit_rating is None:
+                rated_val = (rated_snap.to_dict() or {}).get("rating") if rated_snap.exists else None
+                effective_rating = (
+                    int(rated_val)
+                    if isinstance(rated_val, int) and not isinstance(rated_val, bool) and 1 <= rated_val <= 5
+                    else 0
+                )
+            else:
+                effective_rating = explicit_rating
+
+            tx_data = {**base_data, "user_rating": effective_rating}
+            transaction.set(watch_ref, tx_data)
+            if explicit_rating is not None:
+                if explicit_rating > 0:
+                    rated_data: dict[str, Any] = {
+                        "user_id": user_id,
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "title": title,
+                        "poster_path": poster_path,
+                        "release_date": release_date,
+                        "rating": explicit_rating,
+                        "updated_at": added_at,
+                    }
+                    if not rated_snap.exists:
+                        rated_data["rated_at"] = added_at
+                    transaction.set(rated_ref, rated_data, merge=True)
+                elif rated_snap.exists:
+                    transaction.delete(rated_ref)
+            return tx_data
+
+        return _create_in_tx(self._db.transaction())
 
     def update_item(
         self,
@@ -274,13 +288,20 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         @firestore.transactional
         def _update_in_tx(transaction):
             snapshot = watch_ref.get(transaction=transaction)
-            rated_snap = rated_ref.get(transaction=transaction) if normalized_rating is not None else None
+            rated_snap = rated_ref.get(transaction=transaction)
             if not snapshot.exists:
                 return None
-            if data:
-                transaction.update(watch_ref, data)
-            updated = dict(snapshot.to_dict() or {})
-            updated.update(data)
+            existing = dict(snapshot.to_dict() or {})
+            tx_data = dict(data)
+            if normalized_rating is None and rated_snap.exists:
+                rated_val = (rated_snap.to_dict() or {}).get("rating")
+                if isinstance(rated_val, int) and not isinstance(rated_val, bool) and 1 <= rated_val <= 5:
+                    if int(existing.get("user_rating") or 0) != rated_val:
+                        tx_data["user_rating"] = rated_val
+
+            if tx_data:
+                transaction.update(watch_ref, tx_data)
+            updated = {**existing, **tx_data}
             if normalized_rating is not None:
                 if normalized_rating > 0:
                     now = self.utc_now_iso()
@@ -294,10 +315,10 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                         "rating": normalized_rating,
                         "updated_at": now,
                     }
-                    if not (rated_snap and rated_snap.exists):
+                    if not rated_snap.exists:
                         rated_data["rated_at"] = now
                     transaction.set(rated_ref, rated_data, merge=True)
-                elif rated_snap and rated_snap.exists:
+                elif rated_snap.exists:
                     transaction.delete(rated_ref)
             return updated
 
@@ -961,6 +982,93 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             return deleted_rated or modified_watch
 
         return _delete_in_tx(self._db.transaction())
+
+    def reconcile_ratings(self, user_id: str, dry_run: bool = True) -> dict[str, Any]:
+        """Non-destructively inspect or repair rating drift between watchlist and rated_movies."""
+        user_ref = self._user_doc(user_id)
+        watch_col = user_ref.collection(COLLECTION)
+        rated_col = user_ref.collection("rated_movies")
+        now = self.utc_now_iso()
+
+        @firestore.transactional
+        def _reconcile_tx(transaction):
+            watch_docs = [doc.to_dict() or {} for doc in watch_col.stream(transaction=transaction)]
+            rated_docs = [doc.to_dict() or {} for doc in rated_col.stream(transaction=transaction)]
+
+            watch_map = {
+                (d.get("media_type"), d.get("tmdb_id")): d
+                for d in watch_docs
+                if d.get("media_type") in {"movie", "tv"} and isinstance(d.get("tmdb_id"), int)
+            }
+            rated_map = {
+                (d.get("media_type"), d.get("tmdb_id")): d
+                for d in rated_docs
+                if d.get("media_type") in {"movie", "tv"} and isinstance(d.get("tmdb_id"), int)
+            }
+
+            watchlist_updated = 0
+            rated_backfilled = 0
+            details: list[dict[str, Any]] = []
+
+            for key, r_data in rated_map.items():
+                media_type, tmdb_id = key
+                r_val = int(r_data.get("rating") or 0)
+                w_data = watch_map.get(key)
+                if w_data is not None and 1 <= r_val <= 5:
+                    w_val = int(w_data.get("user_rating") or 0)
+                    if w_val != r_val:
+                        watchlist_updated += 1
+                        details.append({
+                            "action": "update_watchlist_user_rating",
+                            "media_type": media_type,
+                            "tmdb_id": tmdb_id,
+                            "from": w_val,
+                            "to": r_val,
+                        })
+                        if not dry_run:
+                            transaction.update(
+                                watch_col.document(_doc_id(media_type, tmdb_id)),
+                                {"user_rating": r_val},
+                            )
+
+            for key, w_data in watch_map.items():
+                media_type, tmdb_id = key
+                w_val = int(w_data.get("user_rating") or 0)
+                if key not in rated_map and 1 <= w_val <= 5:
+                    rated_backfilled += 1
+                    details.append({
+                        "action": "backfill_rated_movies",
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "rating": w_val,
+                    })
+                    if not dry_run:
+                        ts = w_data.get("added_at") or now
+                        transaction.set(
+                            rated_col.document(_doc_id(media_type, tmdb_id)),
+                            {
+                                "user_id": user_id,
+                                "media_type": media_type,
+                                "tmdb_id": tmdb_id,
+                                "title": w_data.get("title") or "Untitled",
+                                "poster_path": w_data.get("poster_path"),
+                                "release_date": w_data.get("release_date"),
+                                "rating": w_val,
+                                "rated_at": ts,
+                                "updated_at": now,
+                            },
+                            merge=True,
+                        )
+
+            return {
+                "user_id": user_id,
+                "dry_run": dry_run,
+                "watchlist_updated": watchlist_updated,
+                "rated_backfilled": rated_backfilled,
+                "details": details,
+            }
+
+        return _reconcile_tx(self._db.transaction())
 
     def add_decision_log(self, log_dict: dict[str, Any]) -> dict[str, Any]:
         from app.decision_models import scrub_secrets

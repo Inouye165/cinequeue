@@ -255,13 +255,13 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
 
     if user_rating is not None:
         if isinstance(user_rating, bool):
-            raise HTTPException(status_code=400, detail="user_rating must be an integer between 1 and 5")
+            raise HTTPException(status_code=400, detail="user_rating must be an integer between 0 and 5")
         try:
             user_rating = int(user_rating)
-            if not (1 <= user_rating <= 5):
+            if not (0 <= user_rating <= 5):
                 raise ValueError()
         except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="user_rating must be an integer between 1 and 5")
+            raise HTTPException(status_code=400, detail="user_rating must be an integer between 0 and 5")
 
     if is_owned and owned_format not in {"electronic", "cloud", "hard_copy"}:
         raise HTTPException(status_code=400, detail="Invalid owned_format. Must be 'electronic', 'cloud', or 'hard_copy'")

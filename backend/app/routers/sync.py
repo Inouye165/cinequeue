@@ -144,7 +144,7 @@ def push_movie_sync(
         if not isinstance(title, str) or len(title) > 500:
           raise ValueError("Invalid title")
 
-        effective_update_rating = user_rating if ("rating" in p and rating is not None) else None
+        effective_rating = user_rating if ("rating" in p and rating is not None) else None
         try:
           repo.add_item(
               user_id=user_id,
@@ -158,7 +158,7 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
-              user_rating=user_rating,
+              user_rating=effective_rating,
           )
         except DuplicateItemError:
           repo.update_item(
@@ -170,7 +170,7 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
-              user_rating=effective_update_rating,
+              user_rating=effective_rating,
           )
 
         processed_ids.append(op.operationId)
