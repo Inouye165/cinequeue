@@ -452,7 +452,7 @@ async def serve_sw():
     file_path = FRONTEND_DIST / "sw.js"
     if file_path.is_file():
         return FileResponse(file_path, headers=_NO_CACHE_HEADERS)
-    return PlainTextResponse("Not Found", status_code=404, headers={"Cache-Control": "no-store"})
+    return PlainTextResponse("Not Found", status_code=404, headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/assets/{asset_path:path}")

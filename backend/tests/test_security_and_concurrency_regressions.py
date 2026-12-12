@@ -725,3 +725,19 @@ def test_spa_and_asset_cache_headers_and_missing_asset_mime_type(client, tmp_pat
     traversal = client.get("/assets/..%2Findex.html")
     assert traversal.status_code == 404
     assert "text/plain" in traversal.headers.get("content-type", "")
+
+
+def test_ci_missing_frontend_dist_sw_and_asset_headers(client, tmp_path, monkeypatch):
+    import app.main as app_main
+
+    monkeypatch.setattr(app_main, "FRONTEND_DIST", tmp_path / "missing-dist")
+
+    sw_res = client.get("/sw.js")
+    assert sw_res.status_code == 404
+    assert sw_res.headers.get("cache-control") == "no-cache, max-age=0, must-revalidate"
+
+    missing_css = client.get("/assets/index-STALEHASH.css")
+    assert missing_css.status_code == 404
+    assert "application/json" not in missing_css.headers.get("content-type", "")
+    assert "text/plain" in missing_css.headers.get("content-type", "")
+    assert missing_css.headers.get("cache-control") == "no-store"
