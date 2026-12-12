@@ -186,3 +186,22 @@ This document tracks all **22 verified findings** across Security, Infrastructur
   - Multi-action confirmations and batch ratings persist via `movieService.applyMovieBatch` inside one Dexie `rw` transaction (folding compatible multi-actions per entity into a single `SyncOperation`), emitting strictly one `cinequeue-local-write` event after commit.
   - `SyncService` owns sync triggering via `cinequeue-local-write`, `online`, `focus`, and manual retry actions; dashboard/modal callers no longer call redundant `syncService.triggerSync` after local writes.
   - `SyncService.runSync` loops when new ready operations arrive during active `/push` or `/pull` (`resyncRequested` + ready-queue check) inside the same lock lease so zero in-flight writes are stranded, and `clearWorkspace` awaits the aborted sync task before acquiring the workspace lock.
+
+### 27. `[MONETARY-3STATE]` Three-State Rental Price Target Preservation Across AI Proposals & Legacy Records (Medium)
+- **Files**: `backend/app/services/agent_service.py`, `frontend/src/components/AgentModal.tsx`, `frontend/src/components/ActionConfirmationModal.tsx`, `frontend/src/services/movieService.ts`, `frontend/src/services/deviceStorage.ts`, `backend/tests/test_rental_price_targets.py`, `frontend/src/components/__tests__/ActionConfirmationModal.test.tsx`, `frontend/src/components/__tests__/AgentSyncIntegration.test.tsx`
+- **Root Cause**: `add_monitoring` omitted price targets as `target_rental_price: null` instead of omitting the key, and frontend mappers/storage coerced `undefined` to `null`, causing unrelated `"Add Dune to my queue."` confirmations to clear an existing `$3` rental target.
+- **Contract**:
+  - **Omitted (`undefined` / absent key)**: Preserve existing target across AI proposals, Dexie writes, backups, and Protocol v2 sync.
+  - **Valid numeric (`$0.01..$999.99`)**: Create or replace target.
+  - **Explicit clear (`clear_target_rental_price: true` / explicit `null`)**: Remove target (labeled with an explicit `"Clear Target"` indicator in `ActionConfirmationModal`).
+
+### 28. `[PRICING-DISCLOSURE]` Honest Rental Pricing Provider Capabilities (Medium)
+- **Files**: `backend/app/services/tmdb.py`, `backend/app/services/agent_service.py`, `frontend/src/components/AgentModal.tsx`, `frontend/src/components/ActionConfirmationModal.tsx`
+- **Audit Result**: TMDB `/watch/providers` supplies provider availability metadata only (hardcoded `"US"` region) without real rental prices; `tmdb.py` buy pricing uses deterministic placeholders, and `BriefingService` only emits `newly_available` release alerts (`CandidateType.PRICE_DROP` has no live price feed). Removed fabricated `"$3.99"` fallback copy in `generate_streaming_recommendation` and updated UI/system prompts so rental price targets are clearly presented as saved user preferences while live price-drop alerts await a pricing data provider.
+
+### 29. `[REPO-CLEAR-CONTRACT]` Standardized `clear_all` Contract & Firestore Lock Ordering (Medium)
+- **Files**: `backend/app/repository.py`, `backend/app/sqlite_repo.py`, `backend/app/firestore_repo.py`, `backend/tests/test_repository.py`, `backend/tests/test_clear_all_parity.py`, `backend/tests/test_firestore_emulator.py`
+- **Contract & Fixes**:
+  - Both `SqliteWatchlistRepository.clear_all` and `FirestoreWatchlistRepository.clear_all` clear strictly `watchlist`, `rated_movies`, and `sync_receipts` for `user_id` while preserving other users and unrelated preferences/chat/sports/admin records.
+  - `FirestoreWatchlistRepository.clear_all` commits bounded `WriteBatch` chunks (`_CLEAR_BATCH_LIMIT = 450`) safely within Firestore's 500-op ceiling and propagates storage errors for idempotent retry.
+  - Fixed AB-BA transaction lock ordering in `FirestoreWatchlistRepository.rate_movie` and `delete_rated_movie` (always reading `watchlist` before `rated_movies`, matching all sibling methods) and added `_run_tx` jittered backoff on `Aborted` retries, verified against the live Cloud Firestore Emulator (`cloud-firestore-emulator-v1.22.0`).
