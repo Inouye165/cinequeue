@@ -2,11 +2,13 @@
 
 import logging
 import hashlib
+import random
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from google.api_core.exceptions import Aborted  # type: ignore[import-untyped]
 from google.cloud import firestore  # type: ignore[import-untyped]
 
 from app.repo_helpers import (
@@ -71,6 +73,16 @@ class FirestoreWatchlistRepository(WatchlistRepository):
     def _user_watchlist_col(self, user_id: str):
         return self._user_doc(user_id).collection(COLLECTION)
 
+    def _run_tx(self, tx_fn):
+        """Run a transactional callable with jittered backoff when contention aborts exhaust SDK retries."""
+        for attempt in range(4):
+            try:
+                return tx_fn(self._db.transaction())
+            except ValueError as exc:
+                if not isinstance(getattr(exc, "__cause__", None), Aborted) or attempt == 3:
+                    raise
+                time.sleep(0.05 * (2**attempt) + random.uniform(0.01, 0.08))
+
     # -- Repository interface --------------------------------------------------
 
     def sync_snapshot(self, user_id: str) -> list[dict[str, Any]]:
@@ -133,7 +145,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             })
             return result
 
-        return apply(self._db.transaction())
+        return self._run_tx(apply)
 
     def list_items(self, user_id: str) -> list[dict[str, Any]]:
         col = self._user_watchlist_col(user_id)
@@ -248,7 +260,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                     transaction.delete(rated_ref)
             return tx_data
 
-        return _create_in_tx(self._db.transaction())
+        return self._run_tx(_create_in_tx)
 
     def update_item(
         self,
@@ -327,7 +339,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                     transaction.delete(rated_ref)
             return updated
 
-        updated = _update_in_tx(self._db.transaction())
+        updated = self._run_tx(_update_in_tx)
         if updated is None:
             return None
         if "is_owned" in updated:
@@ -376,7 +388,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                 transaction.delete(rated_ref)
             return True
 
-        return _remove_in_tx(self._db.transaction())
+        return self._run_tx(_remove_in_tx)
 
     def clear_all(self, user_id: str) -> None:
         user_ref = self._user_doc(user_id)
@@ -934,8 +946,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
         @firestore.transactional
         def _rate_in_tx(transaction):
-            existing = doc_ref.get(transaction=transaction)
+            # Acquire locks in canonical order (watchlist -> rated_movies) to prevent AB-BA deadlocks
             watch_snap = watch_ref.get(transaction=transaction)
+            existing = doc_ref.get(transaction=transaction)
             prev = existing.to_dict() if existing.exists else {}
             data = {
                 "user_id": user_id,
@@ -954,7 +967,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                 transaction.update(watch_ref, {"user_rating": rating})
             return data
 
-        data = _rate_in_tx(self._db.transaction())
+        data = self._run_tx(_rate_in_tx)
 
         from app.models import poster_url
         data["id"] = doc_id
@@ -978,8 +991,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
         @firestore.transactional
         def _delete_in_tx(transaction):
-            doc = doc_ref.get(transaction=transaction)
+            # Acquire locks in canonical order (watchlist -> rated_movies) to prevent AB-BA deadlocks
             watch_snap = watch_ref.get(transaction=transaction)
+            doc = doc_ref.get(transaction=transaction)
             deleted_rated = False
             if doc.exists:
                 transaction.delete(doc_ref)
@@ -996,7 +1010,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
             return deleted_rated or modified_watch
 
-        return _delete_in_tx(self._db.transaction())
+        return self._run_tx(_delete_in_tx)
 
     def reconcile_ratings(self, user_id: str, dry_run: bool = True) -> dict[str, Any]:
         """Non-destructively inspect or repair rating drift between watchlist and rated_movies."""
