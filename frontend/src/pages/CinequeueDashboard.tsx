@@ -213,11 +213,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
   }, [user, ownerId, reloadFromDb]);
 
   // The provider owns cloud startup; local mutations wake the shared worker.
+  const userUid = user?.uid ?? null;
   useEffect(() => {
-    if (user && navigator.onLine) {
+    if (userUid && navigator.onLine) {
       void syncService.triggerSync(ownerId);
     }
-  }, [user, ownerId]);
+  }, [userUid, ownerId]);
 
   useEffect(() => {
     if (!user || tab !== "rated") return;
@@ -478,8 +479,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       setQuery("");
       setTab("watchlist");
       closeDetails();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not add to queue");
     }
@@ -495,8 +494,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       if (selected && (selectedTmdbId === tmdbId || selected.id === item.id)) {
         closeDetails();
       }
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not remove from watchlist");
     }
@@ -540,8 +537,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       );
       await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to To Watch`, "to-watch");
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to To Watch");
     }
@@ -565,8 +560,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       );
       await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to Monitoring`, "following");
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to following");
     }
@@ -590,8 +583,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       );
       await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to My Queue`, "watchlist");
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to queue");
     }
@@ -658,8 +649,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         }
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update library status");
     }
@@ -683,8 +672,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId
       );
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update watch options");
     }
@@ -737,8 +724,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         );
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save rating");
     }
@@ -790,8 +775,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         );
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update rating");
     }
@@ -1018,8 +1001,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         isOpen={agentModalOpen}
         initialTab={agentModalTab}
         onClose={() => setAgentModalOpen(false)}
-        onWatchlistUpdated={() => {
-          void loadWatchlist();
+        onWatchlistUpdated={(source) => {
+          if (source === "server") {
+            void loadWatchlist();
+          } else {
+            void reloadFromDb();
+          }
         }}
       />}
 
@@ -1028,7 +1015,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId={ownerId}
         isOpen={isBatchRateModalOpen}
         onClose={() => setIsBatchRateModalOpen(false)}
-        onRatingsAdded={() => void loadRatedMovies()}
+        onRatingsAdded={() => void reloadFromDb()}
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "12px" }}>

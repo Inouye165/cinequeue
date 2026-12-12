@@ -90,3 +90,23 @@ it("enforces the same byte limit on exported backups and restores without deleti
   await expect(deviceStorage.importBackup(backup, "guest_local")).rejects.toThrow("import limit");
   expect((await db.movies.get(["guest_local", "movie_1"]))?.title).toBe("Guest");
 });
+
+it("preserves, validates, exports, and clears targetRentalPrice across backup and local edits", async () => {
+  await expect(
+    movieService.saveMovie({ tmdbId: 438631, title: "Dune", targetRentalPrice: 3.999 }, "A")
+  ).rejects.toThrow(/rental price/i);
+
+  await movieService.saveMovie({ tmdbId: 438631, title: "Dune", status: "following", targetRentalPrice: 3 }, "A");
+  // Unrelated update omitting targetRentalPrice preserves $3.00
+  await movieService.saveMovie({ tmdbId: 438631, title: "Dune", watchFreeStreaming: true }, "A");
+  expect((await db.movies.get(["A", "movie_438631"]))?.targetRentalPrice).toBe(3);
+
+  const backup = await deviceStorage.exportBackup("A");
+  await movieService.clearLocalData("A");
+  expect(await deviceStorage.importBackup(backup, "A")).toBe(1);
+  expect((await db.movies.get(["A", "movie_438631"]))?.targetRentalPrice).toBe(3);
+
+  // Explicit null clears targetRentalPrice
+  await movieService.saveMovie({ tmdbId: 438631, title: "Dune", targetRentalPrice: null }, "A");
+  expect((await db.movies.get(["A", "movie_438631"]))?.targetRentalPrice).toBeNull();
+});

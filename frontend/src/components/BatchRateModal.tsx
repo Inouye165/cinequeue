@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { api } from "../api";
-import { movieService, normalizePosterPath } from "../services/movieService";
-import { syncService } from "../services/syncService";
+import { db } from "../db/cinequeueDb";
+import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { StarRating } from "./StarRating";
 import type { MediaItem } from "../types";
 
@@ -142,25 +142,31 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
     setError(null);
 
     try {
-      for (const item of draftItems) {
-        if (!item.tmdb_id || item.tmdb_id <= 0) continue;
-        if (!item.rating || item.rating <= 0) continue;
-        const mediaType = item.media_type === "tv" ? "tv" : "movie";
-        await movieService.rateMovie(
-          {
+      const trackedStatuses = ["queue", "to_watch", "following", "library"];
+      const validItems = draftItems.filter(
+        (item) => Boolean(item.tmdb_id && item.tmdb_id > 0 && item.rating && item.rating > 0)
+      );
+      const mutations: MovieBatchMutation[] = [];
+      for (const item of validItems) {
+        const mediaType: "movie" | "tv" = item.media_type === "tv" ? "tv" : "movie";
+        const existing = await db.movies.get([ownerId, `${mediaType}_${item.tmdb_id}`]);
+        const live = existing && !existing.deletedAt ? existing : undefined;
+        const isTracked = Boolean(live && (live.isOwned || trackedStatuses.includes(live.status)));
+        mutations.push({
+          type: "upsert",
+          data: {
             tmdbId: item.tmdb_id,
             mediaType,
             title: item.title,
             posterPath: normalizePosterPath(item.poster_path || item.poster_url),
             releaseDate: item.release_date ?? undefined,
+            status: isTracked ? live!.status : "watched",
+            watchStatus: "watched",
             rating: item.rating,
           },
-          ownerId
-        );
+        });
       }
-      if (ownerId !== "guest_local") {
-        void syncService.triggerSync(ownerId);
-      }
+      await movieService.applyMovieBatch(mutations, ownerId);
 
       onRatingsAdded();
       onClose();

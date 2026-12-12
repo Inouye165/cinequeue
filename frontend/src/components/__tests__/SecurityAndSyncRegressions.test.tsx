@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ActionConfirmationModal, type PendingActionItem } from "../ActionConfirmationModal";
+import { AgentModal } from "../AgentModal";
 import { DetailModal } from "../DetailModal";
 import { SyncStatusBar } from "../SyncStatusBar";
 import { db } from "../../db/cinequeueDb";
@@ -250,5 +251,134 @@ describe("Security, XSS, and Sync Concurrency Regressions", () => {
     expect(result.streaming_services).toEqual(["peacock"]);
     expect(result.tracked_teams).toEqual(["nfl_sf"]);
     expect(saveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("AgentModal sends proposeActions=true, skips writes on Cancel All, and syncs once on Confirm", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.spyOn(api, "agentChatHistory").mockResolvedValue([]);
+    vi.spyOn(api, "agentSettings").mockResolvedValue({
+      personality_preset: "cinephile",
+      custom_prompt: "",
+      location: "",
+      notify_on_login: true,
+      auto_add_mentioned: true,
+      track_price_drops: true,
+      auto_speak_briefing: false,
+    });
+    const batchSpy = vi.spyOn(movieService, "applyMovieBatch").mockResolvedValue([
+      {
+        id: "movie_550",
+        tmdbId: 550,
+        mediaType: "movie",
+        title: "Fight Club",
+        status: "watched",
+        watchStatus: "watched",
+        rating: 5,
+        createdAt: "2026-11-18T12:00:00.000Z",
+        updatedAt: "2026-11-18T12:00:00.000Z",
+        version: 1,
+        syncStatus: "pending_push",
+        ownerId: "user_chat_1",
+        localOnly: false,
+      },
+    ]);
+    const waitIdleSpy = vi.spyOn(syncService, "waitForIdle").mockResolvedValue(true);
+    const onWatchlistUpdated = vi.fn();
+
+    const chatSpy = vi.spyOn(api, "sendAgentChatMessage").mockResolvedValue({
+      message: {
+        id: 2,
+        role: "assistant",
+        content: "Please confirm adding Fight Club.",
+        created_at: "2026-11-18T12:00:00.000Z",
+        actions: [],
+      },
+      actions_taken: [],
+      proposed_actions: [
+        {
+          action: "rate_movie",
+          tmdb_id: 550,
+          media_type: "movie",
+          title: "Fight Club",
+          rating: 5,
+          poster_path: "/fc.jpg",
+          release_date: "1999-10-15",
+        },
+      ],
+    });
+
+    render(
+      <AgentModal
+        ownerId="user_chat_1"
+        isOpen={true}
+        onClose={vi.fn()}
+        onWatchlistUpdated={onWatchlistUpdated}
+      />
+    );
+
+    const input = await screen.findByPlaceholderText(/Ask about movies/i);
+    fireEvent.change(input, { target: { value: "Rate Fight Club 5 stars" } });
+    fireEvent.submit(input.closest("form")!);
+
+    await waitFor(() => expect(chatSpy).toHaveBeenCalledWith("Rate Fight Club 5 stars", true));
+    expect(await screen.findByText(/Confirm Agent Actions/i)).toBeTruthy();
+
+    // Cancel All must leave local/server stores completely untouched
+    fireEvent.click(screen.getByRole("button", { name: "Cancel All" }));
+    expect(batchSpy).not.toHaveBeenCalled();
+    expect(waitIdleSpy).not.toHaveBeenCalled();
+    expect(onWatchlistUpdated).not.toHaveBeenCalled();
+
+    // Re-send and Confirm & Apply -> persists atomically in one batch (SyncService handles trigger via cinequeue-local-write)
+    fireEvent.change(input, { target: { value: "Rate Fight Club 5 stars" } });
+    fireEvent.submit(input.closest("form")!);
+    expect(await screen.findByText(/Confirm Agent Actions/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Apply/i }));
+    await waitFor(() => expect(batchSpy).toHaveBeenCalledTimes(1));
+    expect(waitIdleSpy).toHaveBeenCalledTimes(1);
+    expect(onWatchlistUpdated).toHaveBeenCalledWith("local");
+  });
+
+  it("AgentModal does not open confirmation modal for already-executed actions_taken", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.spyOn(api, "agentChatHistory").mockResolvedValue([]);
+    vi.spyOn(api, "agentSettings").mockResolvedValue({
+      personality_preset: "cinephile",
+      custom_prompt: "",
+      location: "",
+      notify_on_login: true,
+      auto_add_mentioned: true,
+      track_price_drops: true,
+      auto_speak_briefing: false,
+    });
+    const onWatchlistUpdated = vi.fn();
+    vi.spyOn(api, "sendAgentChatMessage").mockResolvedValue({
+      message: {
+        id: 3,
+        role: "assistant",
+        content: "Deleted rating for Fight Club.",
+        created_at: "2026-11-18T12:00:00.000Z",
+        actions: [{ action: "delete_rating", title: "Fight Club" }],
+      },
+      actions_taken: [{ action: "delete_rating", title: "Fight Club" }],
+      proposed_actions: [],
+    });
+
+    render(
+      <AgentModal
+        ownerId="user_chat_1"
+        isOpen={true}
+        onClose={vi.fn()}
+        onWatchlistUpdated={onWatchlistUpdated}
+      />
+    );
+
+    const input = await screen.findByPlaceholderText(/Ask about movies/i);
+    fireEvent.change(input, { target: { value: "Delete rating for Fight Club" } });
+    fireEvent.submit(input.closest("form")!);
+
+    await waitFor(() => expect(onWatchlistUpdated).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/Confirm Agent Actions/i)).toBeNull();
   });
 });

@@ -267,7 +267,7 @@ class TestFirestoreRepository:
         self.mock_collection.document.return_value = mock_doc_ref
 
         assert self.repo.remove_item("user123", "movie", 12345) is True
-        mock_doc_ref.delete.assert_called_once()
+        self.mock_transaction.delete.assert_called_with(mock_doc_ref)
         self.mock_users_collection.document.assert_called_with("user123")
 
     def test_remove_nonexistent(self):
@@ -278,20 +278,29 @@ class TestFirestoreRepository:
         self.mock_collection.document.return_value = mock_doc_ref
 
         assert self.repo.remove_item("user123", "movie", 9999) is False
-        mock_doc_ref.delete.assert_not_called()
+        self.mock_transaction.delete.assert_not_called()
         self.mock_users_collection.document.assert_called_with("user123")
 
     def test_clear_all(self):
         mock_doc1 = self._make_mock_doc({}, "movie_1")
         mock_doc2 = self._make_mock_doc({}, "tv_2")
-        self.mock_collection.stream.return_value = [mock_doc1, mock_doc2]
         mock_batch = MagicMock()
         self.mock_client.batch.return_value = mock_batch
+
+        watch_col = MagicMock()
+        watch_col.stream.return_value = [mock_doc1]
+        rated_col = MagicMock()
+        rated_col.stream.return_value = [mock_doc2]
+        receipts_col = MagicMock()
+        receipts_col.stream.return_value = []
+        subcols = {"watchlist": watch_col, "rated_movies": rated_col, "sync_receipts": receipts_col}
+        self.mock_user_document.collection.side_effect = lambda name: subcols[name]
 
         self.repo.clear_all("user123")
 
         mock_batch.delete.assert_any_call(mock_doc1.reference)
         mock_batch.delete.assert_any_call(mock_doc2.reference)
+        assert mock_batch.delete.call_count == 2
         mock_batch.commit.assert_called_once()
         self.mock_users_collection.document.assert_called_with("user123")
 

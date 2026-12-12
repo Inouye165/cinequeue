@@ -55,7 +55,7 @@ def test_two_device_conflict_and_canonical_options(sync_client):
         "id": "movie_123", "tmdbId": 123, "mediaType": "movie", "title": "Example",
         "posterPath": None, "releaseDate": None, "status": "queue", "isOwned": True,
         "ownedFormat": "hard_copy", "watchFreeStreaming": True, "watchOnSaleBuy": True,
-        "rating": 4, "revision": base, "deletedAt": None,
+        "targetRentalPrice": None, "rating": 4, "revision": base, "deletedAt": None,
     }
     first = push(sync_client, operation("device-a", base, rating=5, status="following")).json()
     second = push(sync_client, operation("device-b", base, rating=1)).json()

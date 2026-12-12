@@ -3,7 +3,6 @@ import { liveQuery } from "dexie";
 import { db, type LocalMovie } from "../db/cinequeueDb";
 import { deviceStorage } from "../services/deviceStorage";
 import { movieService } from "../services/movieService";
-import { syncService } from "../services/syncService";
 import { withSyncLock } from "../services/syncLock";
 
 export function DeviceDataPanel({ ownerId }: { ownerId: string }) {
@@ -81,13 +80,12 @@ export function DeviceDataPanel({ ownerId }: { ownerId: string }) {
       {conflicts.map((movie) => (
         <section key={movie.id} aria-label={`Resolve conflict for ${movie.title}`}>
           <h4>{movie.title}: choose a version</h4>
-          <p>Device: {movie.deletedAt ? "Deleted" : `${movie.status}, rating ${movie.rating ?? 0}/5, ${movie.isOwned ? "owned" : "not owned"}`}</p>
-          <p>Cloud: {movie.remoteConflict?.deletedAt ? "Deleted" : `${movie.remoteConflict?.status}, rating ${movie.remoteConflict?.rating ?? 0}/5, ${movie.remoteConflict?.isOwned ? "owned" : "not owned"}`}</p>
+          <p>Device: {movie.deletedAt ? "Deleted" : `${movie.status}, rating ${movie.rating ?? 0}/5, ${movie.isOwned ? "owned" : "not owned"}${movie.targetRentalPrice ? `, rent <= $${movie.targetRentalPrice.toFixed(2)}` : ""}`}</p>
+          <p>Cloud: {movie.remoteConflict?.deletedAt ? "Deleted" : `${movie.remoteConflict?.status}, rating ${movie.remoteConflict?.rating ?? 0}/5, ${movie.remoteConflict?.isOwned ? "owned" : "not owned"}${movie.remoteConflict?.targetRentalPrice ? `, rent <= $${movie.remoteConflict.targetRentalPrice.toFixed(2)}` : ""}`}</p>
           <p>Both versions will remain in the recovery section of your exported backup.</p>
           {(["device", "cloud"] as const).map((choice) => (
             <button key={choice} type="button" className="pill-button secondary" disabled={busy} onClick={() => void perform(async () => {
               await movieService.resolveConflict(ownerId, movie.id, choice);
-              void syncService.triggerSync(ownerId);
             })}>Keep {choice} version</button>
           ))}
         </section>

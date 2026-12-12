@@ -8,8 +8,9 @@ from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
 
 from app.auth import get_current_user, require_cookie_csrf_and_origin, CurrentUser
 from app.models import days_label, days_until, poster_url
-from app.repository import DuplicateItemError
+from app.repository import UNSET, DuplicateItemError
 from app.services.tmdb import TmdbClient, fetch_news
+from app.sync_protocol import normalize_rental_price
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +247,17 @@ def _validate_optional_str(val: Any, field_name: str, max_len: int) -> str | Non
     return val
 
 
+def _parse_optional_target_rental_price(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        raise HTTPException(status_code=400, detail="target_rental_price must be a number or null")
+    try:
+        return normalize_rental_price(val)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("")
 async def add_to_watchlist(request: Request, body: dict[str, Any], current_user: CurrentUser = Depends(get_current_user)) -> dict[str, Any]:
     media_type = body.get("media_type")
@@ -271,6 +283,8 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
     status = body.get("status", "queue")
     watch_free_streaming = body.get("watch_free_streaming", False)
     watch_on_sale_buy = body.get("watch_on_sale_buy", False)
+    has_target_price = "target_rental_price" in body
+    target_rental_price = _parse_optional_target_rental_price(body.get("target_rental_price")) if has_target_price else None
     user_rating = body.get("user_rating", None)
 
     for b_name, b_val in (
@@ -283,13 +297,13 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
 
     if user_rating is not None:
         if isinstance(user_rating, bool):
-            raise HTTPException(status_code=400, detail="user_rating must be an integer between 1 and 5")
+            raise HTTPException(status_code=400, detail="user_rating must be an integer between 0 and 5")
         try:
             user_rating = int(user_rating)
-            if not (1 <= user_rating <= 5):
+            if not (0 <= user_rating <= 5):
                 raise ValueError()
         except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="user_rating must be an integer between 1 and 5")
+            raise HTTPException(status_code=400, detail="user_rating must be an integer between 0 and 5")
 
     if is_owned and owned_format not in {"electronic", "cloud", "hard_copy"}:
         raise HTTPException(status_code=400, detail="Invalid owned_format. Must be 'electronic', 'cloud', or 'hard_copy'")
@@ -312,18 +326,9 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
                 status=status,
                 watch_free_streaming=watch_free_streaming,
                 watch_on_sale_buy=watch_on_sale_buy,
+                target_rental_price=target_rental_price,
                 user_rating=user_rating,
             )
-            if user_rating and user_rating > 0:
-                repo.rate_movie(
-                    user_id=current_user.uid,
-                    media_type=media_type,
-                    tmdb_id=tmdb_id,
-                    title=title,
-                    poster_path=poster_path,
-                    release_date=release_date,
-                    rating=user_rating,
-                )
 
             days = days_until(release_date)
             logger.info(f"Successfully added to watchlist: {media_type}/{tmdb_id}")
@@ -340,6 +345,7 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
                 "status": added.get("status", "queue"),
                 "watch_free_streaming": added.get("watch_free_streaming", False),
                 "watch_on_sale_buy": added.get("watch_on_sale_buy", False),
+                "target_rental_price": added.get("target_rental_price"),
                 "user_rating": added.get("user_rating"),
             }
         except DuplicateItemError:
@@ -353,19 +359,10 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
                 owned_format=owned_format,
                 watch_free_streaming=watch_free_streaming,
                 watch_on_sale_buy=watch_on_sale_buy,
+                target_rental_price=target_rental_price if has_target_price else UNSET,
                 user_rating=user_rating,
             )
             if updated:
-                if user_rating and user_rating > 0:
-                    repo.rate_movie(
-                        user_id=current_user.uid,
-                        media_type=media_type,
-                        tmdb_id=tmdb_id,
-                        title=updated.get("title") or title,
-                        poster_path=updated.get("poster_path") or poster_path,
-                        release_date=updated.get("release_date") or release_date,
-                        rating=user_rating,
-                    )
                 days = days_until(release_date)
                 return {
                     "media_type": media_type,
@@ -380,6 +377,7 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
                     "status": updated.get("status", "queue"),
                     "watch_free_streaming": updated.get("watch_free_streaming", False),
                     "watch_on_sale_buy": updated.get("watch_on_sale_buy", False),
+                    "target_rental_price": updated.get("target_rental_price"),
                     "user_rating": updated.get("user_rating"),
                 }
             raise HTTPException(status_code=409, detail="Already on watchlist")
@@ -408,6 +406,8 @@ async def update_watchlist_item(
     status = body.get("status")
     watch_free_streaming = body.get("watch_free_streaming")
     watch_on_sale_buy = body.get("watch_on_sale_buy")
+    has_target_price = "target_rental_price" in body
+    target_rental_price = _parse_optional_target_rental_price(body.get("target_rental_price")) if has_target_price else UNSET
     user_rating = body.get("user_rating")
 
     for b_name, b_val in (
@@ -418,7 +418,7 @@ async def update_watchlist_item(
         if b_val is not None and not isinstance(b_val, bool):
             raise HTTPException(status_code=400, detail=f"{b_name} must be a boolean")
 
-    if is_owned is None and status is None and watch_free_streaming is None and watch_on_sale_buy is None and user_rating is None:
+    if is_owned is None and status is None and watch_free_streaming is None and watch_on_sale_buy is None and not has_target_price and user_rating is None:
         raise HTTPException(status_code=400, detail="At least one field to update is required")
 
     if user_rating is not None:
@@ -448,30 +448,12 @@ async def update_watchlist_item(
             status=status,
             watch_free_streaming=watch_free_streaming,
             watch_on_sale_buy=watch_on_sale_buy,
+            target_rental_price=target_rental_price,
             user_rating=user_rating,
         )
         if not updated:
             logger.warning(f"Item not found for update: {media_type}/{tmdb_id}")
             raise HTTPException(status_code=404, detail="Not found")
-
-        if user_rating is not None:
-            if user_rating > 0:
-                repo.rate_movie(
-                    user_id=current_user.uid,
-                    media_type=media_type,
-                    tmdb_id=tmdb_id,
-                    title=updated.get("title") or "Untitled",
-                    poster_path=updated.get("poster_path"),
-                    release_date=updated.get("release_date"),
-                    rating=user_rating,
-                )
-            else:
-                repo.delete_rated_movie(
-                    current_user.uid,
-                    media_type,
-                    tmdb_id,
-                    remove_unowned_watched=False,
-                )
 
         logger.info(f"Successfully updated watchlist item: {media_type}/{tmdb_id}")
         return {
@@ -481,6 +463,7 @@ async def update_watchlist_item(
             "status_value": updated.get("status", "queue"),
             "watch_free_streaming": updated.get("watch_free_streaming", False),
             "watch_on_sale_buy": updated.get("watch_on_sale_buy", False),
+            "target_rental_price": updated.get("target_rental_price"),
             "user_rating": updated.get("user_rating"),
         }
     except HTTPException:
