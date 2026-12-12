@@ -121,7 +121,15 @@ class WatchlistRepository(ABC):
 
     @abstractmethod
     def clear_all(self, user_id: str) -> None:
-        """Remove all items. Used for testing."""
+        """Clear watchlist, rated_movies, and sync_receipts strictly for ``user_id``.
+
+        Contract:
+        - Removes all ``watchlist``, ``rated_movies``, and ``sync_receipts`` entries owned by ``user_id``.
+        - Preserves all other users' records and all unrelated preferences/metadata
+          (agent settings, chat history, query memory, sports preferences, admin/auth records).
+        - Propagates storage errors cleanly; safe to retry idempotently.
+        - Intended for internal/test workspace resets rather than public HTTP deletion.
+        """
         ...
 
     @staticmethod

@@ -24,6 +24,7 @@ from app.sync_protocol import (
 logger = logging.getLogger(__name__)
 
 COLLECTION = "watchlist"
+_CLEAR_BATCH_LIMIT = 450
 
 
 def _safe_firestore_id(raw_id: str, label: str = "document_id") -> str:
@@ -378,9 +379,19 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         return _remove_in_tx(self._db.transaction())
 
     def clear_all(self, user_id: str) -> None:
-        col = self._user_watchlist_col(user_id)
-        for doc in col.stream():
-            doc.reference.delete()
+        user_ref = self._user_doc(user_id)
+        batch = self._db.batch()
+        ops_in_batch = 0
+        for subcol in (COLLECTION, "rated_movies", "sync_receipts"):
+            for doc in user_ref.collection(subcol).stream():
+                batch.delete(doc.reference)
+                ops_in_batch += 1
+                if ops_in_batch >= _CLEAR_BATCH_LIMIT:
+                    batch.commit()
+                    batch = self._db.batch()
+                    ops_in_batch = 0
+        if ops_in_batch > 0:
+            batch.commit()
 
     # -- Admin & Auth Methods -------------------------------------------------
 
@@ -725,9 +736,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             }
 
             @firestore.transactional
-            def _record_in_tx(transaction, ref):
+            def _record_in_tx(transaction, ref, base=base_data):
                 existing = ref.get(transaction=transaction)
-                payload = dict(base_data)
+                payload = dict(base)
                 if existing.exists:
                     prev = existing.to_dict() or {}
                     payload["first_discovered_at"] = prev.get("first_discovered_at", now)
