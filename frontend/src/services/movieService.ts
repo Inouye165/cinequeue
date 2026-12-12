@@ -174,7 +174,7 @@ function buildUpdatedLocalMovie(
     targetRentalPrice:
       movieData.targetRentalPrice !== undefined
         ? normalizeTargetRentalPrice(movieData.targetRentalPrice)
-        : base?.targetRentalPrice ?? null,
+        : base?.targetRentalPrice,
     streamingProviders: movieData.streamingProviders ?? base?.streamingProviders,
     theatricalAvailability: movieData.theatricalAvailability ?? base?.theatricalAvailability,
     availabilityUpdatedAt: movieData.availabilityUpdatedAt ?? base?.availabilityUpdatedAt,
@@ -463,7 +463,10 @@ export const movieService = {
         } else if (!existing || existing.syncStatus === "synced") {
           await db.movies.put({
             ...existing, ...record, ownerId, localOnly: false,
-            targetRentalPrice: record.targetRentalPrice ?? null,
+            targetRentalPrice:
+              record.targetRentalPrice !== undefined
+                ? record.targetRentalPrice
+                : existing?.targetRentalPrice,
             watchStatus: record.rating ? "watched" : "unwatched",
             serverRevision: record.revision, remoteConflict: undefined,
             syncStatus: "synced", version: existing?.version ?? 1,

@@ -480,4 +480,192 @@ describe("Agent Confirmation -> MovieService -> SyncService Real Integration", (
     // Dialog remains open for user visibility
     expect(screen.getByRole("dialog")).toBeTruthy();
   });
+
+  it("Scenario 8 (Issue #1 Reproduction): Add Dune to my queue with target_rental_price=null or omitted preserves existing $3, plus replacement, clear, cancellation, mixed batch & legacy rows", async () => {
+    const serverStore: ServerState = new Map();
+    const { fetchMock } = createSyncFetchMock(serverStore);
+    const capturedPushPayloads: Array<Record<string, unknown>> = [];
+    const wrappedFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/sync/movies/push")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        for (const op of body.operations || []) {
+          capturedPushPayloads.push(op.payload);
+        }
+      }
+      return fetchMock(input, init);
+    });
+    vi.stubGlobal("fetch", wrappedFetch);
+    syncService.setAuthenticatedOwner(OWNER);
+
+    // Seed existing $3.00 rental price target + ownership + sync it to server
+    await movieService.saveMovie(
+      {
+        tmdbId: 438631,
+        mediaType: "movie",
+        title: "Dune",
+        status: "following",
+        targetRentalPrice: 3,
+        isOwned: true,
+        ownedFormat: "hard_copy",
+      },
+      OWNER
+    );
+    await waitFor(() => expect(syncService.getStatus().state).toBe("synced"));
+
+    const chatSpy = vi.spyOn(api, "sendAgentChatMessage");
+
+    // 1) Exact reproduction: backend emits target_rental_price: null on add_monitoring ("Add Dune to my queue") -> MUST preserve $3.00!
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 101, role: "assistant", content: "Confirm adding Dune to queue?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        {
+          action: "add_monitoring",
+          tmdb_id: 438631,
+          media_type: "movie",
+          title: "Dune",
+          status: "queue",
+          target_rental_price: null,
+        },
+      ],
+    });
+
+    render(<AgentModal ownerId={OWNER} isOpen={true} onClose={vi.fn()} />);
+    const input = await screen.findByPlaceholderText(/Ask about movies/i);
+    fireEvent.change(input, { target: { value: "Add Dune to my queue." } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm & Apply \(1\)/i }));
+
+    await waitFor(() => expect((serverStore.get("movie_438631"))?.status).toBe("queue"));
+    let duneLocal = await db.movies.get([OWNER, "movie_438631"]);
+    expect(duneLocal?.targetRentalPrice).toBe(3);
+    expect(duneLocal?.isOwned).toBe(true);
+    expect(duneLocal?.ownedFormat).toBe("hard_copy");
+    expect(serverStore.get("movie_438631")?.targetRentalPrice).toBe(3);
+
+    // 2) Mixed batch (rate + update_status + add_monitoring without price) preserves $3.00 and ownership
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 102, role: "assistant", content: "Confirm mixed updates?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        { action: "rate_movie", tmdb_id: 438631, media_type: "movie", title: "Dune", rating: 5 },
+        { action: "update_status", tmdb_id: 438631, media_type: "movie", title: "Dune", status: "following" },
+        { action: "add_monitoring", tmdb_id: 438631, media_type: "movie", title: "Dune", status: "following" },
+      ],
+    });
+    fireEvent.change(input, { target: { value: "Rate Dune 5 and monitor it" } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm & Apply \(3\)/i }));
+
+    await waitFor(() => expect(serverStore.get("movie_438631")?.rating).toBe(5));
+    duneLocal = await db.movies.get([OWNER, "movie_438631"]);
+    expect(duneLocal?.targetRentalPrice).toBe(3);
+    expect(duneLocal?.status).toBe("following");
+    expect(duneLocal?.isOwned).toBe(true);
+    expect(duneLocal?.ownedFormat).toBe("hard_copy");
+
+    // 3) Cancel explicit replacement/clear -> $3.00 stays intact
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 103, role: "assistant", content: "Confirm clear?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        {
+          action: "update_monitoring",
+          tmdb_id: 438631,
+          media_type: "movie",
+          title: "Dune",
+          target_rental_price: null,
+          clear_target_rental_price: true,
+        },
+      ],
+    });
+    fireEvent.change(input, { target: { value: "Clear rental price target for Dune" } });
+    fireEvent.submit(input.closest("form")!);
+    expect(await screen.findByText("Clear Target")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel All" }));
+    expect((await db.movies.get([OWNER, "movie_438631"]))?.targetRentalPrice).toBe(3);
+
+    // 4) Explicit replacement ($3 -> $2.50), then explicit clear
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 104, role: "assistant", content: "Confirm $2.50?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        {
+          action: "add_monitoring",
+          tmdb_id: 438631,
+          media_type: "movie",
+          title: "Dune",
+          status: "following",
+          target_rental_price: 2.5,
+        },
+      ],
+    });
+    fireEvent.change(input, { target: { value: "Monitor Dune under $2.50" } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm & Apply \(1\)/i }));
+    await waitFor(() => expect(serverStore.get("movie_438631")?.targetRentalPrice).toBe(2.5));
+
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 105, role: "assistant", content: "Confirm clear?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        {
+          action: "update_monitoring",
+          tmdb_id: 438631,
+          media_type: "movie",
+          title: "Dune",
+          target_rental_price: null,
+          clear_target_rental_price: true,
+        },
+      ],
+    });
+    fireEvent.change(input, { target: { value: "Clear rental price target for Dune" } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm & Apply \(1\)/i }));
+    await waitFor(() => expect(serverStore.get("movie_438631")?.targetRentalPrice).toBeNull());
+    expect((await db.movies.get([OWNER, "movie_438631"]))?.targetRentalPrice).toBeNull();
+
+    // 5) Legacy record without targetRentalPrice field omits "targetRentalPrice" from push payload
+    await db.movies.put({
+      id: "movie_999",
+      tmdbId: 999,
+      mediaType: "movie",
+      title: "Legacy Film",
+      status: "following",
+      watchStatus: "unwatched",
+      rating: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      version: 1,
+      syncStatus: "synced",
+      ownerId: OWNER,
+      localOnly: false,
+      serverRevision: "rev_legacy_1",
+    });
+    serverStore.set("movie_999", {
+      id: "movie_999",
+      tmdbId: 999,
+      mediaType: "movie",
+      title: "Legacy Film",
+      posterPath: null,
+      releaseDate: null,
+      status: "following",
+      isOwned: false,
+      ownedFormat: null,
+      watchFreeStreaming: false,
+      watchOnSaleBuy: false,
+      targetRentalPrice: 3,
+      rating: null,
+      revision: "rev_legacy_1",
+      deletedAt: null,
+    });
+    capturedPushPayloads.length = 0;
+    await movieService.saveMovie({ tmdbId: 999, mediaType: "movie", title: "Legacy Film", rating: 4 }, OWNER);
+    let legacyPush: Record<string, unknown> | undefined;
+    await waitFor(() => {
+      legacyPush = capturedPushPayloads.find((p) => p.tmdbId === 999);
+      expect(legacyPush).toBeDefined();
+    });
+    expect(Object.prototype.hasOwnProperty.call(legacyPush, "targetRentalPrice")).toBe(false);
+  });
 });

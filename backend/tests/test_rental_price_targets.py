@@ -234,3 +234,101 @@ def test_protocol_v2_rental_price_sync_conflict_preserve_and_clear(client):
         assert client.get("/api/sync/movies/pull?protocolVersion=2").json()["records"][0]["targetRentalPrice"] is None
     finally:
         app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_agent_add_without_price_and_unrelated_updates_preserve_existing_target(client):
+    from unittest.mock import AsyncMock, patch
+    from app.main import app
+
+    repo = app.state.watchlist_repo
+    uid = "local_test_user"
+    repo.clear_all(uid)
+    repo.add_item(
+        uid,
+        "movie",
+        438631,
+        "Dune",
+        "/dune.jpg",
+        "2021-10-22",
+        status="following",
+        target_rental_price=3.0,
+    )
+    mock_tmdb = AsyncMock()
+    mock_tmdb.search = AsyncMock(return_value=[{
+        "id": 438631,
+        "title": "Dune",
+        "media_type": "movie",
+        "release_date": "2021-10-22",
+        "poster_path": "/dune.jpg",
+    }])
+    app.state.tmdb = mock_tmdb
+
+    # Reproduction: existing $3 target followed by "Add Dune to my queue."
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        res_prop = client.post(
+            "/api/agent/chat",
+            json={"message": "Add Dune to my queue.", "propose_actions": True},
+        )
+    assert res_prop.status_code == 200
+    body = res_prop.json()
+    assert len(body["proposed_actions"]) == 1
+    prop = body["proposed_actions"][0]
+    assert prop["action"] == "add_monitoring"
+    assert "target_rental_price" not in prop
+    assert "clear_target_rental_price" not in prop
+    assert repo.get_item(uid, "movie", 438631)["target_rental_price"] == 3.0
+
+    # Legacy propose_actions=False also preserves $3.00 when price omitted
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        res_legacy = client.post(
+            "/api/agent/chat",
+            json={"message": "Add Dune to my queue.", "propose_actions": False},
+        )
+    assert res_legacy.status_code == 200
+    assert "target_rental_price" not in res_legacy.json()["actions_taken"][0]
+    assert repo.get_item(uid, "movie", 438631)["target_rental_price"] == 3.0
+
+    # Subsequent rating, ownership, and status changes preserve $3.00
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        res_rate = client.post(
+            "/api/agent/chat",
+            json={"message": "Rate Dune 5 stars", "propose_actions": False},
+        )
+        res_own = client.post(
+            "/api/agent/chat",
+            json={"message": "Mark Dune as owned on Blu-ray", "propose_actions": False},
+        )
+    assert res_rate.status_code == 200
+    assert res_own.status_code == 200
+    dune = repo.get_item(uid, "movie", 438631)
+    assert dune["user_rating"] == 5
+    assert dune["is_owned"] is True
+    assert dune["owned_format"] == "hard_copy"
+    assert dune["target_rental_price"] == 3.0
+
+    # Explicit replacement ($3 -> $2.50) and explicit clear
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        client.post(
+            "/api/agent/chat",
+            json={"message": "Monitor Dune when rental drops below $2.50", "propose_actions": False},
+        )
+    assert repo.get_item(uid, "movie", 438631)["target_rental_price"] == 2.5
+
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        res_clear = client.post(
+            "/api/agent/chat",
+            json={"message": "Clear rental price target for Dune", "propose_actions": True},
+        )
+    assert res_clear.status_code == 200
+    clear_prop = res_clear.json()["proposed_actions"][0]
+    assert clear_prop["action"] == "update_monitoring"
+    assert clear_prop["clear_target_rental_price"] is True
+    assert repo.get_item(uid, "movie", 438631)["target_rental_price"] == 2.5
+
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        client.post(
+            "/api/agent/chat",
+            json={"message": "Clear rental price target for Dune", "propose_actions": False},
+        )
+    assert repo.get_item(uid, "movie", 438631)["target_rental_price"] is None

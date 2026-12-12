@@ -44,7 +44,12 @@ function parseMovie(value: unknown, ownerId: string): LocalMovie {
     rating: value.rating === undefined || value.rating === null ? null : Number(value.rating),
     isOwned: value.isOwned === true, watchFreeStreaming: value.watchFreeStreaming === true,
     watchOnSaleBuy: value.watchOnSaleBuy === true,
-    targetRentalPrice: value.targetRentalPrice == null ? null : normalizeTargetRentalPrice(value.targetRentalPrice),
+    targetRentalPrice:
+      value.targetRentalPrice === undefined
+        ? undefined
+        : value.targetRentalPrice === null
+          ? null
+          : normalizeTargetRentalPrice(value.targetRentalPrice),
     ownedFormat: value.ownedFormat === "electronic" || value.ownedFormat === "cloud" || value.ownedFormat === "hard_copy" ? value.ownedFormat : null,
     notes: optionalString(value.notes), priority: value.priority == null ? null : Number(value.priority),
     posterPath: optionalString(value.posterPath), releaseDate: optionalString(value.releaseDate),

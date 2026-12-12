@@ -57,7 +57,7 @@ function describeAction(item: PendingActionItem): string {
       return "Delete User Rating";
     case "update_monitoring":
       if (item.clear_target_rental_price) {
-        return "Clear Rental Price Target";
+        return "Clear Rental Price Target (removes existing target)";
       }
       if (typeof item.target_rental_price === "number") {
         return `Monitor Rental Target: ${formatRentalPrice(item.target_rental_price)}`;
@@ -65,10 +65,13 @@ function describeAction(item: PendingActionItem): string {
       return "Update Monitoring Preferences";
     case "add_monitoring": {
       const dest = item.status === "following" ? "Following / Monitoring" : "Queue";
+      if (item.clear_target_rental_price) {
+        return `Add to ${dest} · Clear Rental Price Target`;
+      }
       if (typeof item.target_rental_price === "number") {
         return `Add to ${dest} · Target ${formatRentalPrice(item.target_rental_price)}`;
       }
-      return `Add to ${dest}`;
+      return `Add to ${dest} (keeps existing price target if set)`;
     }
     case "update_status": {
       const parts: string[] = [];
@@ -174,8 +177,7 @@ export function ActionConfirmationModal({
           item.id === id
             ? {
                 ...item,
-                target_rental_price: null,
-                clear_target_rental_price: item.action_type === "update_monitoring",
+                target_rental_price: item.clear_target_rental_price ? null : undefined,
               }
             : item
         )
@@ -189,7 +191,7 @@ export function ActionConfirmationModal({
           item.id === id
             ? {
                 ...item,
-                target_rental_price: normalized,
+                target_rental_price: normalized ?? undefined,
                 clear_target_rental_price: false,
               }
             : item
@@ -254,15 +256,14 @@ export function ActionConfirmationModal({
         if (!raw) {
           validatedItems.push({
             ...item,
-            target_rental_price: null,
-            clear_target_rental_price: item.action_type === "update_monitoring" ? true : item.clear_target_rental_price,
+            target_rental_price: item.clear_target_rental_price ? null : undefined,
           });
         } else {
           try {
             const normalized = normalizeTargetRentalPrice(raw);
             validatedItems.push({
               ...item,
-              target_rental_price: normalized,
+              target_rental_price: normalized ?? undefined,
               clear_target_rental_price: false,
             });
           } catch (err) {
@@ -491,6 +492,23 @@ export function ActionConfirmationModal({
                             Destructive
                           </span>
                         ) : null}
+                        {item.clear_target_rental_price ? (
+                          <span
+                            style={{
+                              fontSize: "0.7rem",
+                              fontWeight: 700,
+                              textTransform: "uppercase",
+                              letterSpacing: "0.04em",
+                              padding: "2px 6px",
+                              borderRadius: "999px",
+                              background: "rgba(251, 146, 60, 0.2)",
+                              color: "#fdba74",
+                              border: "1px solid rgba(251, 146, 60, 0.45)",
+                            }}
+                          >
+                            Clear Target
+                          </span>
+                        ) : null}
                       </div>
                       <div style={{ fontSize: "0.78rem", color: destructive ? "#fca5a5" : "#9ca3af", marginTop: "3px" }}>
                         {describeAction(item)}
@@ -519,7 +537,7 @@ export function ActionConfirmationModal({
                         inputMode="decimal"
                         aria-label={`Rental price target for ${item.title}`}
                         value={priceInputs[item.id] ?? (typeof item.target_rental_price === "number" ? item.target_rental_price.toFixed(2) : "")}
-                        placeholder="Any"
+                        placeholder="Keep current"
                         disabled={submitting}
                         onChange={(e) => handlePriceInputChange(item.id, e.target.value)}
                         style={{

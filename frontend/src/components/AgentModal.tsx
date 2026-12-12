@@ -216,6 +216,13 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         }
 
         if (item.action_type === "rate_movie") {
+          const existingRecord = await db.movies.get([ownerId, `${mediaType}_${item.tmdb_id}`]);
+          const preserveTrackedStatus =
+            existingRecord &&
+            !existingRecord.deletedAt &&
+            (existingRecord.status === "library" || existingRecord.status === "following" || existingRecord.isOwned)
+              ? existingRecord.status
+              : "watched";
           mutations.push({
             type: "upsert",
             data: {
@@ -225,7 +232,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
               posterPath,
               releaseDate: item.release_date ?? undefined,
               rating: item.rating,
-              status: "watched",
+              status: preserveTrackedStatus,
               watchStatus: "watched",
             },
           });
@@ -247,6 +254,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
             item.status === "following" || item.status === "library" || item.status === "watched"
               ? item.status
               : "queue";
+          const priceUpdate = item.clear_target_rental_price
+            ? { targetRentalPrice: null }
+            : typeof item.target_rental_price === "number"
+              ? { targetRentalPrice: item.target_rental_price }
+              : {};
           mutations.push({
             type: "upsert",
             data: {
@@ -256,10 +268,15 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
               posterPath,
               releaseDate: item.release_date ?? undefined,
               status: itemStatus,
-              ...(item.target_rental_price !== undefined ? { targetRentalPrice: item.target_rental_price } : {}),
+              ...priceUpdate,
             },
           });
         } else if (item.action_type === "update_monitoring") {
+          const priceUpdate = item.clear_target_rental_price
+            ? { targetRentalPrice: null }
+            : typeof item.target_rental_price === "number"
+              ? { targetRentalPrice: item.target_rental_price }
+              : {};
           mutations.push({
             type: "upsert",
             data: {
@@ -268,7 +285,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
               title: item.title,
               posterPath,
               releaseDate: item.release_date ?? undefined,
-              targetRentalPrice: item.clear_target_rental_price ? null : item.target_rental_price,
+              ...priceUpdate,
             },
           });
         } else if (item.action_type === "update_status") {
@@ -284,7 +301,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 ? { status: item.status }
                 : {}),
               ...(typeof item.is_owned === "boolean" ? { isOwned: item.is_owned } : {}),
-              ...(item.owned_format !== undefined ? { ownedFormat: item.owned_format } : {}),
+              ...(typeof item.owned_format === "string"
+                ? { ownedFormat: item.owned_format }
+                : item.is_owned === false
+                  ? { ownedFormat: null }
+                  : {}),
             },
           });
         }
@@ -381,11 +402,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
           release_date: a.release_date ?? undefined,
           rating: a.rating || 5,
           action_type: actionType,
-          status: a.status ?? null,
-          is_owned: typeof a.is_owned === "boolean" ? a.is_owned : null,
-          owned_format: a.owned_format ?? null,
-          target_rental_price: a.target_rental_price ?? null,
-          clear_target_rental_price: Boolean(a.clear_target_rental_price),
+          status: a.status ?? undefined,
+          is_owned: typeof a.is_owned === "boolean" ? a.is_owned : undefined,
+          owned_format: a.owned_format ?? undefined,
+          target_rental_price: typeof a.target_rental_price === "number" ? a.target_rental_price : undefined,
+          clear_target_rental_price: a.clear_target_rental_price === true,
           destructive: Boolean(a.destructive) || actionType === "remove_item" || actionType === "delete_rating",
           checked: true,
         });

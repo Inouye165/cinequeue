@@ -1122,7 +1122,7 @@ class AiAgentService:
                     act_desc = f"Updated status of '{match_i['title']}' to {effective_status or 'updated'}"
                     if is_owned_flag is True:
                         act_desc += " and marked as owned"
-                    action_payload = {
+                    action_payload: dict[str, Any] = {
                         "action": "update_status",
                         "title": match_i["title"],
                         "media_type": match_i.get("media_type", "movie"),
@@ -1130,11 +1130,14 @@ class AiAgentService:
                         "poster_path": p_path,
                         "poster_url": poster_url(p_path) if p_path else None,
                         "release_date": match_i.get("release_date"),
-                        "status": effective_status,
-                        "is_owned": is_owned_flag,
-                        "owned_format": owned_format,
                         "destructive": False,
                     }
+                    if effective_status is not None:
+                        action_payload["status"] = effective_status
+                    if is_owned_flag is not None:
+                        action_payload["is_owned"] = is_owned_flag
+                    if owned_format is not None:
+                        action_payload["owned_format"] = owned_format
                     if propose_actions:
                         proposed_actions.append(action_payload)
                         context_notes.append(f"Proposed Status Update Ready for Confirmation: {act_desc}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
@@ -1180,7 +1183,7 @@ class AiAgentService:
         if not wants_monitoring and rate_title and ext_title and rate_title.lower() in ext_title.lower():
             already_acted = True
         if resolved_prior and not already_acted and not clear_price_title:
-            action_payload = {
+            action_payload: dict[str, Any] = {
                 "action": "add_monitoring",
                 "title": resolved_prior["title"],
                 "media_type": resolved_prior.get("media_type", "movie"),
@@ -1189,8 +1192,9 @@ class AiAgentService:
                 "poster_url": resolved_prior.get("poster_url"),
                 "release_date": resolved_prior.get("release_date"),
                 "status": desired_status,
-                "target_rental_price": target_price,
             }
+            if target_price is not None:
+                action_payload["target_rental_price"] = target_price
             if propose_actions:
                 proposed_actions.append(action_payload)
                 context_notes.append(f"Proposed Monitoring Action Ready for Confirmation: Prepared '{resolved_prior['title']}' for {desired_status}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
@@ -1209,6 +1213,8 @@ class AiAgentService:
                 except DuplicateItemError:
                     if target_price is not None:
                         repo.update_item(user_id, action_payload["media_type"], action_payload["tmdb_id"], status=desired_status, target_rental_price=target_price)
+                    else:
+                        repo.update_item(user_id, action_payload["media_type"], action_payload["tmdb_id"], status=desired_status)
                 actions_taken.append(action_payload)
                 context_notes.append(f"Add Queue Action Executed: Added '{resolved_prior['title']}' to {desired_status}.")
         elif ext_title and tmdb and not already_acted and not clear_price_title:
@@ -1237,7 +1243,7 @@ class AiAgentService:
                             r_date = best.get("release_date")
                             p_path = best.get("poster_path")
                             if t_id and t_name:
-                                action_payload = {
+                                action_payload: dict[str, Any] = {
                                     "action": "add_monitoring",
                                     "title": t_name,
                                     "media_type": m_type,
@@ -1246,8 +1252,9 @@ class AiAgentService:
                                     "poster_url": poster_url(p_path) if p_path else None,
                                     "release_date": r_date,
                                     "status": desired_status,
-                                    "target_rental_price": target_price,
                                 }
+                                if target_price is not None:
+                                    action_payload["target_rental_price"] = target_price
                                 if propose_actions:
                                     proposed_actions.append(action_payload)
                                 else:
@@ -1265,6 +1272,8 @@ class AiAgentService:
                                     except DuplicateItemError:
                                         if target_price is not None:
                                             repo.update_item(user_id, m_type, t_id, status=desired_status, target_rental_price=target_price)
+                                        else:
+                                            repo.update_item(user_id, m_type, t_id, status=desired_status)
                                     actions_taken.append(action_payload)
                                 added_count += 1
                         if added_count > 0:
@@ -1282,7 +1291,7 @@ class AiAgentService:
                         r_date = best.get("release_date")
                         p_path = best.get("poster_path")
 
-                        action_payload = {
+                        action_payload: dict[str, Any] = {
                             "action": "add_monitoring",
                             "title": t_name,
                             "media_type": m_type,
@@ -1291,8 +1300,9 @@ class AiAgentService:
                             "poster_url": poster_url(p_path) if p_path else None,
                             "release_date": r_date,
                             "status": desired_status,
-                            "target_rental_price": target_price,
                         }
+                        if target_price is not None:
+                            action_payload["target_rental_price"] = target_price
                         if propose_actions:
                             proposed_actions.append(action_payload)
                             context_notes.append(f"Proposed Queue Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) for queue/monitoring addition. Ask the user to confirm in the dialog; do NOT claim it has already been added.")
@@ -1311,6 +1321,8 @@ class AiAgentService:
                             except DuplicateItemError:
                                 if target_price is not None:
                                     repo.update_item(user_id, m_type, t_id, status=desired_status, target_rental_price=target_price)
+                                else:
+                                    repo.update_item(user_id, m_type, t_id, status=desired_status)
 
                             actions_taken.append(action_payload)
                             repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
