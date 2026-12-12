@@ -413,8 +413,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       setQuery("");
       setTab("watchlist");
       closeDetails();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not add to queue");
     }
@@ -430,8 +428,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       if (selected && (selectedTmdbId === tmdbId || selected.id === item.id)) {
         closeDetails();
       }
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not remove from watchlist");
     }
@@ -450,8 +446,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId
       );
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to following");
     }
@@ -470,8 +464,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId
       );
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to queue");
     }
@@ -505,8 +497,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         }
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update library status");
     }
@@ -530,8 +520,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId
       );
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update watch options");
     }
@@ -579,8 +567,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         );
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save rating");
     }
@@ -627,8 +613,6 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         );
       }
       await reloadFromDb();
-
-      void syncService.triggerSync(ownerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update rating");
     }
@@ -834,9 +818,12 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         isOpen={agentModalOpen}
         initialTab={agentModalTab}
         onClose={() => setAgentModalOpen(false)}
-        onWatchlistUpdated={() => {
-          void loadWatchlist();
-          void loadRatedMovies();
+        onWatchlistUpdated={(source) => {
+          if (source === "server") {
+            void loadWatchlist();
+          } else {
+            void reloadFromDb();
+          }
         }}
       />}
 
@@ -845,7 +832,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ownerId={ownerId}
         isOpen={isBatchRateModalOpen}
         onClose={() => setIsBatchRateModalOpen(false)}
-        onRatingsAdded={() => void loadRatedMovies()}
+        onRatingsAdded={() => void reloadFromDb()}
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "12px" }}>

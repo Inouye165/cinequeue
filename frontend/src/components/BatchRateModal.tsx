@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { api } from "../api";
-import { movieService, normalizePosterPath } from "../services/movieService";
-import { syncService } from "../services/syncService";
+import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { StarRating } from "./StarRating";
 import type { MediaItem } from "../types";
 
@@ -142,13 +141,13 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
     setError(null);
 
     try {
-      for (const item of draftItems) {
-        if (!item.tmdb_id || item.tmdb_id <= 0) continue;
-        const mediaType = item.media_type === "tv" ? "tv" : "movie";
-        await movieService.saveMovie(
-          {
+      const mutations: MovieBatchMutation[] = draftItems
+        .filter((item) => Boolean(item.tmdb_id && item.tmdb_id > 0))
+        .map((item) => ({
+          type: "upsert",
+          data: {
             tmdbId: item.tmdb_id,
-            mediaType,
+            mediaType: item.media_type === "tv" ? "tv" : "movie",
             title: item.title,
             posterPath: normalizePosterPath(item.poster_path),
             releaseDate: item.release_date ?? undefined,
@@ -156,12 +155,8 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
             watchStatus: "watched",
             rating: item.rating,
           },
-          ownerId
-        );
-      }
-      if (ownerId !== "guest_local") {
-        void syncService.triggerSync(ownerId);
-      }
+        }));
+      await movieService.applyMovieBatch(mutations, ownerId);
 
       onRatingsAdded();
       onClose();

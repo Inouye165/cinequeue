@@ -225,8 +225,24 @@ describe("Security, XSS, and Sync Concurrency Regressions", () => {
       track_price_drops: true,
       auto_speak_briefing: false,
     });
-    const saveSpy = vi.spyOn(movieService, "saveMovie").mockResolvedValue({} as any);
-    const syncSpy = vi.spyOn(syncService, "triggerSync").mockResolvedValue(true);
+    const batchSpy = vi.spyOn(movieService, "applyMovieBatch").mockResolvedValue([
+      {
+        id: "movie_550",
+        tmdbId: 550,
+        mediaType: "movie",
+        title: "Fight Club",
+        status: "watched",
+        watchStatus: "watched",
+        rating: 5,
+        createdAt: "2026-11-18T12:00:00.000Z",
+        updatedAt: "2026-11-18T12:00:00.000Z",
+        version: 1,
+        syncStatus: "pending_push",
+        ownerId: "user_chat_1",
+        localOnly: false,
+      },
+    ]);
+    const waitIdleSpy = vi.spyOn(syncService, "waitForIdle").mockResolvedValue(true);
     const onWatchlistUpdated = vi.fn();
 
     const chatSpy = vi.spyOn(api, "sendAgentChatMessage").mockResolvedValue({
@@ -269,20 +285,19 @@ describe("Security, XSS, and Sync Concurrency Regressions", () => {
 
     // Cancel All must leave local/server stores completely untouched
     fireEvent.click(screen.getByRole("button", { name: "Cancel All" }));
-    expect(saveSpy).not.toHaveBeenCalled();
-    expect(syncSpy).not.toHaveBeenCalled();
+    expect(batchSpy).not.toHaveBeenCalled();
+    expect(waitIdleSpy).not.toHaveBeenCalled();
     expect(onWatchlistUpdated).not.toHaveBeenCalled();
 
-    // Re-send and Confirm & Apply -> saves locally and triggers a single sync
+    // Re-send and Confirm & Apply -> persists atomically in one batch (SyncService handles trigger via cinequeue-local-write)
     fireEvent.change(input, { target: { value: "Rate Fight Club 5 stars" } });
     fireEvent.submit(input.closest("form")!);
     expect(await screen.findByText(/Confirm Agent Actions/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Apply/i }));
-    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
-    expect(syncSpy).toHaveBeenCalledTimes(1);
-    expect(syncSpy).toHaveBeenCalledWith("user_chat_1");
-    expect(onWatchlistUpdated).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(batchSpy).toHaveBeenCalledTimes(1));
+    expect(waitIdleSpy).toHaveBeenCalledTimes(1);
+    expect(onWatchlistUpdated).toHaveBeenCalledWith("local");
   });
 
   it("AgentModal does not open confirmation modal for already-executed actions_taken", async () => {

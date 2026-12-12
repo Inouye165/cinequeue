@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { movieService, normalizePosterPath } from "../services/movieService";
+import { db } from "../db/cinequeueDb";
+import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { cancelSpeech, speakSpeechText } from "../utils/speech";
 import { syncService } from "../services/syncService";
 import { StarRating } from "./StarRating";
@@ -12,7 +13,7 @@ interface AgentModalProps {
   ownerId: string;
   isOpen: boolean;
   onClose: () => void;
-  onWatchlistUpdated?: () => void;
+  onWatchlistUpdated?: (source?: "local" | "server") => void;
   initialTab?: "chat" | "settings" | "logs";
 }
 
@@ -70,8 +71,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
       isOwned?: boolean;
       ownedFormat?: "electronic" | "cloud" | "hard_copy" | null;
       targetRentalPrice?: number | null;
-    },
-    options?: { skipSync?: boolean }
+    }
   ) => {
     if (!params.tmdbId || params.tmdbId <= 0) return;
     await movieService.saveMovie(
@@ -90,9 +90,6 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
       },
       ownerId
     );
-    if (!options?.skipSync && ownerId !== "guest_local") {
-      void syncService.triggerSync(ownerId);
-    }
   };
 
   const handleRateQuizMovie = async (movie: RatedMovie, rating: number) => {
@@ -108,7 +105,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         rating,
         ...(rating === 0 ? { watchStatus: "unwatched" } : { status: "watched", watchStatus: "watched" }),
       });
-      onWatchlistUpdated?.();
+      onWatchlistUpdated?.("local");
     } catch (err) {
       console.error("Failed to save quiz rating:", err);
     }
@@ -193,125 +190,135 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     if (confirmInFlightRef.current) return;
     confirmInFlightRef.current = true;
     try {
-      // Group compatible actions targeting the same entity so multi-intent updates preserve all fields
-      type GroupedOp = {
-        kind: "upsert" | "delete";
-        title: string;
-        mediaType: "movie" | "tv";
-        tmdbId: number;
-        posterPath?: string;
-        releaseDate?: string;
-        status?: "queue" | "following" | "library" | "watched";
-        watchStatus?: "unwatched" | "watching" | "watched";
-        rating?: number | null;
-        isOwned?: boolean;
-        ownedFormat?: "electronic" | "cloud" | "hard_copy" | null;
-        targetRentalPrice?: number | null;
+      // Order mutations deterministically so rating actions never overwrite explicit monitoring/status targets
+      const orderRank = (item: PendingActionItem): number => {
+        if (item.action_type === "rate_movie" || item.action_type === "delete_rating") return 0;
+        if (item.action_type === "remove_item") return 2;
+        return 1;
       };
-      const grouped = new Map<string, GroupedOp>();
+      const ordered = [...confirmedItems].sort((a, b) => orderRank(a) - orderRank(b));
+      const mutations: MovieBatchMutation[] = [];
 
-      for (const item of confirmedItems) {
+      for (const item of ordered) {
         if (!item.tmdb_id || item.tmdb_id <= 0) continue;
         const mediaType: "movie" | "tv" = item.media_type === "tv" ? "tv" : "movie";
-        const entityKey = `${mediaType}:${item.tmdb_id}`;
-        const existing = grouped.get(entityKey);
+        const posterPath = normalizePosterPath(item.poster_path);
 
         if (item.action_type === "remove_item") {
-          grouped.set(entityKey, {
-            kind: "delete",
-            title: item.title,
-            mediaType,
+          mutations.push({
+            type: "delete",
+            id: `${mediaType}_${item.tmdb_id}`,
             tmdbId: item.tmdb_id,
+            mediaType,
+            title: item.title,
           });
           continue;
         }
 
-        const next: GroupedOp = existing && existing.kind === "upsert"
-          ? { ...existing }
-          : {
-              kind: "upsert",
-              title: item.title,
-              mediaType,
-              tmdbId: item.tmdb_id,
-              posterPath: item.poster_path,
-              releaseDate: item.release_date,
-            };
-
         if (item.action_type === "rate_movie") {
-          next.rating = item.rating;
-          if (!next.status) next.status = "watched";
-          if (!next.watchStatus) next.watchStatus = "watched";
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              rating: item.rating,
+              status: "watched",
+              watchStatus: "watched",
+            },
+          });
         } else if (item.action_type === "delete_rating") {
-          next.rating = 0;
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              rating: 0,
+              watchStatus: "unwatched",
+            },
+          });
         } else if (item.action_type === "add_monitoring") {
-          const itemStatus = item.status === "following" || item.status === "library" || item.status === "watched"
-            ? item.status
-            : "queue";
-          if (!next.status || next.status === "watched") {
-            next.status = itemStatus;
-          }
-          if (item.target_rental_price !== undefined) {
-            next.targetRentalPrice = item.target_rental_price;
-          }
+          const itemStatus =
+            item.status === "following" || item.status === "library" || item.status === "watched"
+              ? item.status
+              : "queue";
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              status: itemStatus,
+              ...(item.target_rental_price !== undefined ? { targetRentalPrice: item.target_rental_price } : {}),
+            },
+          });
         } else if (item.action_type === "update_monitoring") {
-          if (item.clear_target_rental_price) {
-            next.targetRentalPrice = null;
-          } else if (item.target_rental_price !== undefined) {
-            next.targetRentalPrice = item.target_rental_price;
-          }
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              targetRentalPrice: item.clear_target_rental_price ? null : item.target_rental_price,
+            },
+          });
         } else if (item.action_type === "update_status") {
-          if (item.status === "queue" || item.status === "following" || item.status === "library" || item.status === "watched") {
-            next.status = item.status;
-          }
-          if (typeof item.is_owned === "boolean") {
-            next.isOwned = item.is_owned;
-          }
-          if (item.owned_format !== undefined) {
-            next.ownedFormat = item.owned_format;
-          }
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              ...(item.status === "queue" || item.status === "following" || item.status === "library" || item.status === "watched"
+                ? { status: item.status }
+                : {}),
+              ...(typeof item.is_owned === "boolean" ? { isOwned: item.is_owned } : {}),
+              ...(item.owned_format !== undefined ? { ownedFormat: item.owned_format } : {}),
+            },
+          });
         }
-        grouped.set(entityKey, next);
       }
 
-      const failedTitles: string[] = [];
-      for (const op of grouped.values()) {
-        try {
-          if (op.kind === "delete") {
-            await movieService.deleteMovie(`${op.mediaType}_${op.tmdbId}`, op.tmdbId, op.mediaType, ownerId);
-          } else {
-            await persistLocalMutation(
-              {
-                tmdbId: op.tmdbId,
-                mediaType: op.mediaType,
-                title: op.title,
-                status: op.status,
-                watchStatus: op.watchStatus,
-                rating: op.rating,
-                isOwned: op.isOwned,
-                ownedFormat: op.ownedFormat,
-                targetRentalPrice: op.targetRentalPrice,
-                posterPath: op.posterPath,
-                releaseDate: op.releaseDate,
-              },
-              { skipSync: true }
+      if (mutations.length === 0) return;
+
+      // Single atomic Dexie write dispatches one cinequeue-local-write handled by SyncService.
+      const saved = await movieService.applyMovieBatch(mutations, ownerId);
+
+      if (ownerId !== "guest_local" && typeof navigator !== "undefined" && navigator.onLine) {
+        const ok = await syncService.waitForIdle();
+        const conflictedTitles: string[] = [];
+        for (const rec of saved) {
+          const latest = await db.movies.get([ownerId, rec.id]);
+          if (latest?.remoteConflict || latest?.syncStatus === "conflict") {
+            conflictedTitles.push(latest.title);
+          }
+        }
+        if (conflictedTitles.length > 0) {
+          throw new Error(
+            `Changes saved locally, but a cloud sync conflict was detected for: ${conflictedTitles.join(", ")}`
+          );
+        }
+        if (!ok) {
+          const syncState = syncService.getStatus();
+          if (syncState.state === "sync_error") {
+            throw new Error(
+              syncState.error || "Changes saved locally, but synchronization failed. Check Sync Status."
             );
           }
-        } catch {
-          failedTitles.push(op.title);
         }
       }
-
-      if (failedTitles.length > 0) {
-        throw new Error(`Could not save changes for: ${failedTitles.join(", ")}`);
-      }
-
-      if (ownerId !== "guest_local") {
-        const synced = await syncService.triggerSync(ownerId);
-        if (synced === false && typeof navigator !== "undefined" && navigator.onLine) {
-          throw new Error("Changes saved locally, but synchronization did not complete cleanly. Check Sync Status.");
-        }
-      }
-      onWatchlistUpdated?.();
+      onWatchlistUpdated?.("local");
     } finally {
       confirmInFlightRef.current = false;
     }
@@ -392,7 +399,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         ["delete_rating", "remove_item", "update_status", "update_monitoring", "rate_movie", "add_monitoring"].includes(a.action)
       );
       if (mutatingExecuted) {
-        onWatchlistUpdated?.();
+        onWatchlistUpdated?.("server");
       }
     } catch (err) {
       console.error("Failed to send chat message:", err);
@@ -580,7 +587,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                   releaseDate: act.release_date,
                                                   status: "queue",
                                                 });
-                                                onWatchlistUpdated?.();
+                                                onWatchlistUpdated?.("local");
                                               }
                                             }}
                                           >
@@ -643,7 +650,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                       posterPath: r.poster_path,
                                                       releaseDate: r.release_date,
                                                     });
-                                                    onWatchlistUpdated?.();
+                                                    onWatchlistUpdated?.("local");
                                                   }}
                                                 >
                                                   ⭐️ Rate 5★
@@ -660,7 +667,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                       posterPath: r.poster_path,
                                                       releaseDate: r.release_date,
                                                     });
-                                                    onWatchlistUpdated?.();
+                                                    onWatchlistUpdated?.("local");
                                                   }}
                                                 >
                                                   ➕ Add to Queue

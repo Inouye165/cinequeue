@@ -3,7 +3,6 @@ import { liveQuery } from "dexie";
 import { db, type LocalMovie } from "../db/cinequeueDb";
 import { deviceStorage } from "../services/deviceStorage";
 import { movieService } from "../services/movieService";
-import { syncService } from "../services/syncService";
 import { withSyncLock } from "../services/syncLock";
 
 export function DeviceDataPanel({ ownerId }: { ownerId: string }) {
@@ -87,7 +86,6 @@ export function DeviceDataPanel({ ownerId }: { ownerId: string }) {
           {(["device", "cloud"] as const).map((choice) => (
             <button key={choice} type="button" className="pill-button secondary" disabled={busy} onClick={() => void perform(async () => {
               await movieService.resolveConflict(ownerId, movie.id, choice);
-              void syncService.triggerSync(ownerId);
             })}>Keep {choice} version</button>
           ))}
         </section>

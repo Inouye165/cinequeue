@@ -312,4 +312,27 @@ describe("account-scoped sync", () => {
     expect(pushedPayload.targetRentalPrice).toBe(3);
     expect((await db.movies.get(["A", "movie_1"]))?.targetRentalPrice).toBe(3);
   });
+
+  it("drains a local mutation arriving while /pull is in flight within the same sync run", async () => {
+    let releasePull!: (res: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((done) => { releasePull = done; }))
+      .mockImplementationOnce(async (_url, options) => {
+        const body = JSON.parse(String(options?.body || "{}"));
+        return applied(body.operations[0].operationId, "r-midpull");
+      })
+      .mockResolvedValueOnce(snapshot([record({ title: "MidPull", rating: 4, revision: "r-midpull" })], "cursor-2"));
+    vi.stubGlobal("fetch", fetchMock);
+    service.setAuthenticatedOwner("A");
+
+    const run = service.triggerSync();
+    await vi.waitFor(() => expect(releasePull).toBeDefined());
+
+    await movieService.saveMovie({ tmdbId: 1, title: "MidPull", rating: 4 }, "A");
+    releasePull(snapshot([], "cursor-1"));
+
+    expect(await run).toBe(true);
+    expect(await db.syncQueue.count()).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(3); // pull-1, push-2, pull-2
+  });
 });
