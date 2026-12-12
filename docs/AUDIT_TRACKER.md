@@ -154,3 +154,36 @@ This document tracks all **22 verified findings** across Security, Infrastructur
 - **Files**: `frontend/src/pages/CinequeueDashboard.tsx`, `frontend/src/components/AgentModal.tsx`, `frontend/src/components/AccountSheet.tsx`, `frontend/src/types.ts`, `frontend/src/utils/releaseUtils.ts`, `backend/tests/test_sports.py`, `backend/tests/test_security_and_concurrency_regressions.py`, `frontend/src/**/*.test.tsx`
 - **Root Cause**: Duplicated rating/speech/badge logic, broken interface overrides (`WatchlistItem`, `MediaDetails`), dead `releaseUtils.ts`, and major test blind spots (zero sports tests, missing CSRF/proxy/XSS/concurrency/sync/logout hygiene tests).
 - **Fix Summary**: Deduplicate frontend helpers, fix `types.ts`, delete dead `releaseUtils.ts`; add comprehensive backend and frontend regression suites covering all fixed vulnerabilities and race conditions.
+
+---
+
+## Second-Pass Remediation (`fix/audit-top-5-security-and-race-conditions`)
+
+### 23. `[AGENT-CONFIRM]` Full AI Proposal Mode Guard, Destructive Confirmation & Accessibility (High)
+- **Files**: `backend/app/services/agent_service.py`, `backend/app/routers/agent.py`, `frontend/src/types.ts`, `frontend/src/components/ActionConfirmationModal.tsx`, `frontend/src/components/AgentModal.tsx`, `backend/tests/test_agent_confirmation.py`, `frontend/src/components/__tests__/ActionConfirmationModal.test.tsx`
+- **Root Cause**: `process_chat` only deferred `rate_movie` and `add_monitoring` when `propose_actions=True`, allowing `delete_rating`, `remove_item`, `update_status`, `dropped`, and `is_owned` to mutate the DB immediately. Combined commands were suppressed or misparsed, and `ActionConfirmationModal` lacked ARIA dialog/keyboard controls, destructive visual cues, monitoring target display/editing, double-submit protection, and error retention.
+- **Fix Summary**: Guard every AI-initiated mutation (`rate_movie`, `add_monitoring`, `update_monitoring`, `update_status`, `delete_rating`, `remove_item`) under `propose_actions=True`; extract `owned_format` and combined multi-intent actions (`Rate X and monitor under $Y`, `Mark X as owned on Blu-ray and rate N`); document `propose_actions=False` legacy default in `routers/agent.py`; upgrade `ActionConfirmationModal` with full dialog ARIA/Escape/focus management, destructive badges, `$X.XX` target validation/editing, synchronous `useRef` submit lock, and `role="alert"` error/conflict retention.
+
+### 24. `[DATA-INVARIANT]` Watchlist & Rating Dual-Store Consistency and Reconciliation (High)
+- **Files**: `backend/app/repository.py`, `backend/app/sqlite_repo.py`, `backend/app/firestore_repo.py`, `backend/app/routers/watchlist.py`, `backend/app/routers/sync.py`, `backend/tests/test_rating_consistency.py`
+- **Invariant Contract**:
+  - `user_rating is None` (`UNSET` / omitted on add or update) preserves an existing standalone `rated_movies` rating (never silently overwriting `4` with `0`).
+  - Explicit `user_rating == 0` (or `null` in rating clear operations) clears both `watchlist.user_rating` and `rated_movies` atomically.
+  - Explicit `user_rating` in `1..5` sets both `watchlist.user_rating` and `rated_movies` atomically.
+  - Firestore transactions execute all reads before writes; repository database errors propagate (never coerced to `False` / `404`).
+  - `reconcile_ratings(user_id, dry_run=True)` inspects and non-destructively aligns drifted `watchlist`/`rated_movies` records without deleting standalone ratings.
+
+### 25. `[MONETARY-CONTRACT]` End-to-End Rental Price Target Preservation & Integer-Cent Validation (Medium)
+- **Files**: `backend/app/sync_protocol.py`, `backend/app/sqlite_repo.py`, `backend/app/firestore_repo.py`, `backend/app/routers/watchlist.py`, `backend/app/routers/sync.py`, `backend/app/services/agent_service.py`, `frontend/src/utils/rentalPrice.ts`, `frontend/src/db/cinequeueDb.ts`, `frontend/src/services/syncProtocol.ts`, `frontend/src/services/movieService.ts`, `frontend/src/services/deviceStorage.ts`, `frontend/src/components/DeviceDataPanel.tsx`, `frontend/src/components/ActionConfirmationModal.tsx`, `backend/tests/test_rental_price_targets.py`
+- **Contract**:
+  - Valid targets are `$0.01` to `$999.99` with at most 2 decimal places (`1..99999` integer cents; booleans, `NaN`, negatives, zero, and excessive precision are rejected on both frontend and backend).
+  - Protocol v2 includes `targetRentalPrice` in `MoviePayload`, `SyncRecord`, and `_record_revision_hash` so conflict detection and revision hashes cover price target edits.
+  - Omitted fields (`undefined` / `UNSET`) preserve existing targets; explicit `null` clears them cleanly across NL commands (`"Clear price alert for Dune"`), confirmation modal editing, Dexie persistence, and Protocol v2 sync.
+
+### 26. `[SYNC-OWNER]` Single-Owner Synchronization Scheduling & Atomic Batch Persistence (Medium)
+- **Files**: `frontend/src/services/movieService.ts`, `frontend/src/services/syncService.ts`, `frontend/src/components/AgentModal.tsx`, `frontend/src/components/BatchRateModal.tsx`, `frontend/src/components/DeviceDataPanel.tsx`, `frontend/src/pages/CinequeueDashboard.tsx`, `frontend/src/components/__tests__/AgentSyncIntegration.test.tsx`, `frontend/src/components/__tests__/DashboardSyncIntegration.test.tsx`
+- **Contract**:
+  - Multi-action confirmations and batch ratings persist via `movieService.applyMovieBatch` inside one Dexie `rw` transaction (folding compatible multi-actions per entity into a single `SyncOperation`), emitting strictly one `cinequeue-local-write` event after commit.
+  - `SyncService` owns sync triggering via `cinequeue-local-write`, `online`, `focus`, and manual retry actions; dashboard/modal callers no longer call redundant `syncService.triggerSync` after local writes.
+  - `SyncService.runSync` loops when new ready operations arrive during active `/push` or `/pull` (`resyncRequested` + ready-queue check) inside the same lock lease so zero in-flight writes are stranded, and `clearWorkspace` awaits the aborted sync task before acquiring the workspace lock.
+
