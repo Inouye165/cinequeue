@@ -5,8 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 from app.auth import get_current_user, require_cookie_csrf_and_origin
-from app.repository import DuplicateItemError, WatchlistRepository
-from app.sync_protocol import validate_operation
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
+from app.sync_protocol import normalize_rental_price, validate_operation
 
 logger = logging.getLogger(__name__)
 router = APIRouter(
@@ -126,11 +126,8 @@ def push_movie_sync(
         continue
 
       if op.operationType == "delete" or p.get("deletedAt") or p.get("deleted_at"):
-        # Tombstone deletion
+        # Tombstone deletion (atomic dual-store removal)
         repo.remove_item(user_id, media_type, tmdb_id_int)
-        repo.delete_rated_movie(
-            user_id, media_type, tmdb_id_int, remove_unowned_watched=False
-        )
         processed_ids.append(op.operationId)
       else:
         status = p.get("status", "queue")
@@ -153,6 +150,14 @@ def push_movie_sync(
         if release_date_val is not None and (not isinstance(release_date_val, str) or len(release_date_val) > 64):
           raise ValueError("Invalid release_date")
 
+        effective_rating = user_rating if ("rating" in p and rating is not None) else None
+        if "targetRentalPrice" in p or "target_rental_price" in p:
+          raw_price = p.get("targetRentalPrice") if "targetRentalPrice" in p else p.get("target_rental_price")
+          if isinstance(raw_price, str):
+            raise ValueError("targetRentalPrice must be a number or null")
+          effective_price = normalize_rental_price(raw_price)
+        else:
+          effective_price = UNSET
         try:
           repo.add_item(
               user_id=user_id,
@@ -166,7 +171,8 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
-              user_rating=user_rating,
+              target_rental_price=None if effective_price is UNSET else effective_price,
+              user_rating=effective_rating,
           )
         except DuplicateItemError:
           repo.update_item(
@@ -178,23 +184,8 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
-              user_rating=user_rating,
-          )
-
-        # Rate movie if rating present; clear rating without removing an upserted item
-        if user_rating > 0:
-          repo.rate_movie(
-              user_id=user_id,
-              media_type=media_type,
-              tmdb_id=tmdb_id_int,
-              title=title,
-              poster_path=poster_path_val,
-              release_date=release_date_val,
-              rating=user_rating,
-          )
-        elif "rating" in p and rating is not None:
-          repo.delete_rated_movie(
-              user_id, media_type, tmdb_id_int, remove_unowned_watched=False
+              target_rental_price=effective_price,
+              user_rating=effective_rating,
           )
 
         processed_ids.append(op.operationId)

@@ -111,7 +111,7 @@ def test_missing_remote_conflict_returns_canonical_tombstone(repo):
         "id": "movie_123", "tmdbId": 123, "mediaType": "movie", "title": "Untitled",
         "posterPath": None, "releaseDate": None, "status": "watched", "isOwned": False,
         "ownedFormat": None, "watchFreeStreaming": False, "watchOnSaleBuy": False,
-        "rating": None, "revision": "absent", "deletedAt": remote["deletedAt"],
+        "targetRentalPrice": None, "rating": None, "revision": "absent", "deletedAt": remote["deletedAt"],
     }
     assert repo.sync_snapshot("u") == []
 

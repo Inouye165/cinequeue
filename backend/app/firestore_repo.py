@@ -2,6 +2,7 @@
 
 import logging
 import hashlib
+import random
 import threading
 import time
 from collections import OrderedDict
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid
 
+from google.api_core.exceptions import Aborted  # type: ignore[import-untyped]
 from google.cloud import firestore  # type: ignore[import-untyped]
 
 from app.repo_helpers import (
@@ -17,15 +19,16 @@ from app.repo_helpers import (
     format_rated_ago,
     normalize_agent_settings,
 )
-from app.repository import DuplicateItemError, WatchlistRepository
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
-    check_receipt, operation_fingerprint, operation_result, sync_record, sync_records,
+    check_receipt, normalize_rental_price, operation_fingerprint, operation_result, sync_record, sync_records,
     validate_operation, write_values,
 )
 
 logger = logging.getLogger(__name__)
 
 COLLECTION = "watchlist"
+_CLEAR_BATCH_LIMIT = 450
 
 
 def _safe_firestore_id(raw_id: str, label: str = "document_id") -> str:
@@ -66,7 +69,8 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         logger.info("Firestore watchlist repository initialised (project=%s)", project)
 
     def _user_doc(self, user_id: str):
-        return self._db.collection("users").document(_safe_firestore_id(user_id, "user_id"))
+        safe_uid = _safe_firestore_id(user_id, "user_id")
+        return self._db.collection("users").document(safe_uid)
 
     def _user_watchlist_col(self, user_id: str):
         return self._user_doc(user_id).collection(COLLECTION)
@@ -77,17 +81,27 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         for doc in docs:
             batch.delete(doc.reference)
             count += 1
-            if count >= 450:
+            if count >= _CLEAR_BATCH_LIMIT:
                 batch.commit()
                 batch = self._db.batch()
                 count = 0
         if count > 0:
             batch.commit()
 
+    def _run_tx(self, tx_fn):
+        """Run a transactional callable with jittered backoff when contention aborts exhaust SDK retries."""
+        for attempt in range(4):
+            try:
+                return tx_fn(self._db.transaction())
+            except ValueError as exc:
+                if not isinstance(getattr(exc, "__cause__", None), Aborted) or attempt == 3:
+                    raise
+                time.sleep(0.05 * (2**attempt) + random.uniform(0.01, 0.08))
+
     # -- Repository interface --------------------------------------------------
 
     def sync_snapshot(self, user_id: str) -> list[dict[str, Any]]:
-        user = self._db.collection("users").document(_safe_firestore_id(user_id, "user_id"))
+        user = self._user_doc(user_id)
 
         @firestore.transactional
         def read(transaction):
@@ -103,7 +117,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         fingerprint = operation_fingerprint(operation)
         p = operation["payload"]
         media, tmdb = p.get("mediaType", "movie"), p["tmdbId"]
-        user = self._db.collection("users").document(user_id)
+        user = self._user_doc(user_id)
         watch_ref = user.collection("watchlist").document(_doc_id(media, tmdb))
         rated_ref = user.collection("rated_movies").document(_doc_id(media, tmdb))
         receipt_ref = user.collection("sync_receipts").document(
@@ -146,7 +160,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             })
             return result
 
-        return apply(self._db.transaction())
+        return self._run_tx(apply)
 
     def list_items(self, user_id: str) -> list[dict[str, Any]]:
         col = self._user_watchlist_col(user_id)
@@ -198,14 +212,17 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         watch_free_streaming: bool = False,
         watch_on_sale_buy: bool = False,
         target_rental_price: float | None = None,
-        user_rating: int = 0,
+        user_rating: int | None = None,
     ) -> dict[str, Any]:
         doc_id = _doc_id(media_type, tmdb_id)
-        col = self._user_watchlist_col(user_id)
-        doc_ref = col.document(doc_id)
+        user_ref = self._user_doc(user_id)
+        watch_ref = user_ref.collection(COLLECTION).document(doc_id)
+        rated_ref = user_ref.collection("rated_movies").document(doc_id)
 
         added_at = self.utc_now_iso()
-        data: dict[str, Any] = {
+        explicit_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = normalize_rental_price(target_rental_price)
+        base_data: dict[str, Any] = {
             "media_type": media_type,
             "tmdb_id": tmdb_id,
             "title": title,
@@ -217,18 +234,48 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             "status": status,
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
-            "target_rental_price": target_rental_price,
-            "user_rating": user_rating,
+            "target_rental_price": normalized_target_price,
         }
 
         @firestore.transactional
-        def _create_in_tx(transaction, ref):
-            if ref.get(transaction=transaction).exists:
+        def _create_in_tx(transaction):
+            watch_snap = watch_ref.get(transaction=transaction)
+            rated_snap = rated_ref.get(transaction=transaction)
+            if watch_snap.exists:
                 raise DuplicateItemError(f"Item {media_type}/{tmdb_id} already exists")
-            transaction.set(ref, data)
 
-        _create_in_tx(self._db.transaction(), doc_ref)
-        return data
+            if explicit_rating is None:
+                rated_val = (rated_snap.to_dict() or {}).get("rating") if rated_snap.exists else None
+                effective_rating = (
+                    int(rated_val)
+                    if isinstance(rated_val, int) and not isinstance(rated_val, bool) and 1 <= rated_val <= 5
+                    else 0
+                )
+            else:
+                effective_rating = explicit_rating
+
+            tx_data = {**base_data, "user_rating": effective_rating}
+            transaction.set(watch_ref, tx_data)
+            if explicit_rating is not None:
+                if explicit_rating > 0:
+                    rated_data: dict[str, Any] = {
+                        "user_id": user_id,
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "title": title,
+                        "poster_path": poster_path,
+                        "release_date": release_date,
+                        "rating": explicit_rating,
+                        "updated_at": added_at,
+                    }
+                    if not rated_snap.exists:
+                        rated_data["rated_at"] = added_at
+                    transaction.set(rated_ref, rated_data, merge=True)
+                elif rated_snap.exists:
+                    transaction.delete(rated_ref)
+            return tx_data
+
+        return self._run_tx(_create_in_tx)
 
     def update_item(
         self,
@@ -240,13 +287,18 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         status: str | None = None,
         watch_free_streaming: bool | None = None,
         watch_on_sale_buy: bool | None = None,
-        target_rental_price: float | None = None,
+        target_rental_price: Any = UNSET,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
         doc_id = _doc_id(media_type, tmdb_id)
-        col = self._user_watchlist_col(user_id)
-        doc_ref = col.document(doc_id)
+        user_ref = self._user_doc(user_id)
+        watch_ref = user_ref.collection(COLLECTION).document(doc_id)
+        rated_ref = user_ref.collection("rated_movies").document(doc_id)
 
+        normalized_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = (
+            UNSET if target_rental_price is UNSET else normalize_rental_price(target_rental_price)
+        )
         data: dict[str, Any] = {}
         if is_owned is not None:
             data["is_owned"] = is_owned
@@ -260,22 +312,49 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             data["watch_free_streaming"] = watch_free_streaming
         if watch_on_sale_buy is not None:
             data["watch_on_sale_buy"] = watch_on_sale_buy
-        if target_rental_price is not None:
-            data["target_rental_price"] = target_rental_price
-        if user_rating is not None:
-            data["user_rating"] = user_rating
+        if normalized_target_price is not UNSET:
+            data["target_rental_price"] = normalized_target_price
+        if normalized_rating is not None:
+            data["user_rating"] = normalized_rating
 
         @firestore.transactional
-        def _update_in_tx(transaction, ref):
-            snapshot = ref.get(transaction=transaction)
+        def _update_in_tx(transaction):
+            snapshot = watch_ref.get(transaction=transaction)
+            rated_snap = rated_ref.get(transaction=transaction)
             if not snapshot.exists:
                 return None
-            transaction.update(ref, data)
-            updated = dict(snapshot.to_dict() or {})
-            updated.update(data)
+            existing = dict(snapshot.to_dict() or {})
+            tx_data = dict(data)
+            if normalized_rating is None and rated_snap.exists:
+                rated_val = (rated_snap.to_dict() or {}).get("rating")
+                if isinstance(rated_val, int) and not isinstance(rated_val, bool) and 1 <= rated_val <= 5:
+                    if int(existing.get("user_rating") or 0) != rated_val:
+                        tx_data["user_rating"] = rated_val
+
+            if tx_data:
+                transaction.update(watch_ref, tx_data)
+            updated = {**existing, **tx_data}
+            if normalized_rating is not None:
+                if normalized_rating > 0:
+                    now = self.utc_now_iso()
+                    rated_data: dict[str, Any] = {
+                        "user_id": user_id,
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "title": updated.get("title") or "Untitled",
+                        "poster_path": updated.get("poster_path"),
+                        "release_date": updated.get("release_date"),
+                        "rating": normalized_rating,
+                        "updated_at": now,
+                    }
+                    if not rated_snap.exists:
+                        rated_data["rated_at"] = now
+                    transaction.set(rated_ref, rated_data, merge=True)
+                elif rated_snap.exists:
+                    transaction.delete(rated_ref)
             return updated
 
-        updated = _update_in_tx(self._db.transaction(), doc_ref)
+        updated = self._run_tx(_update_in_tx)
         if updated is None:
             return None
         if "is_owned" in updated:
@@ -314,18 +393,38 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
     def remove_item(self, user_id: str, media_type: str, tmdb_id: int) -> bool:
         doc_id = _doc_id(media_type, tmdb_id)
-        col = self._user_watchlist_col(user_id)
-        doc_ref = col.document(doc_id)
+        user_ref = self._user_doc(user_id)
+        watch_ref = user_ref.collection(COLLECTION).document(doc_id)
+        rated_ref = user_ref.collection("rated_movies").document(doc_id)
 
-        if not doc_ref.get().exists:
-            return False
+        @firestore.transactional
+        def _remove_in_tx(transaction):
+            watch_snap = watch_ref.get(transaction=transaction)
+            rated_snap = rated_ref.get(transaction=transaction)
+            if not watch_snap.exists and not rated_snap.exists:
+                return False
+            if watch_snap.exists:
+                transaction.delete(watch_ref)
+            if rated_snap.exists:
+                transaction.delete(rated_ref)
+            return True
 
-        doc_ref.delete()
-        return True
+        return self._run_tx(_remove_in_tx)
 
     def clear_all(self, user_id: str) -> None:
-        col = self._user_watchlist_col(user_id)
-        self._delete_docs_in_batches(col.stream())
+        user_ref = self._user_doc(user_id)
+        batch = self._db.batch()
+        ops_in_batch = 0
+        for subcol in (COLLECTION, "rated_movies", "sync_receipts"):
+            for doc in user_ref.collection(subcol).stream():
+                batch.delete(doc.reference)
+                ops_in_batch += 1
+                if ops_in_batch >= _CLEAR_BATCH_LIMIT:
+                    batch.commit()
+                    batch = self._db.batch()
+                    ops_in_batch = 0
+        if ops_in_batch > 0:
+            batch.commit()
 
     # -- Admin & Auth Methods -------------------------------------------------
 
@@ -333,13 +432,13 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         username_normalized = (username or "").strip().lower()
         if not username_normalized:
             return None
-        _safe_firestore_id(username_normalized, "username")
-        doc_ref = self._db.collection("admin_users").document(username_normalized)
+        safe_username = _safe_firestore_id(username_normalized, "username")
+        doc_ref = self._db.collection("admin_users").document(safe_username)
         snapshot = doc_ref.get()
         if snapshot.exists:
             res = snapshot.to_dict()
             if res is not None:
-                res["username"] = username_normalized
+                res["username"] = safe_username
                 return res
         return None
 
@@ -347,8 +446,8 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         username_normalized = (username or "").strip().lower()
         if not username_normalized or not password_hash:
             raise ValueError("Admin username and password_hash must not be empty")
-        _safe_firestore_id(username_normalized, "username")
-        doc_ref = self._db.collection("admin_users").document(username_normalized)
+        safe_username = _safe_firestore_id(username_normalized, "username")
+        doc_ref = self._db.collection("admin_users").document(safe_username)
         doc_ref.set({
             "password_hash": password_hash,
             "salt": salt
@@ -359,7 +458,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         return [doc.id for doc in docs]
 
     def delete_admin_user(self, username: str) -> bool:
-        username_normalized = _safe_firestore_id(username.strip().lower(), "username")
+        username_normalized = _safe_firestore_id((username or "").strip().lower(), "username")
         doc_ref = self._db.collection("admin_users").document(username_normalized)
         if not doc_ref.get().exists:
             return False
@@ -578,7 +677,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         content: str,
         actions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        col = self._db.collection("users").document(user_id).collection("agent_conversations")
+        col = self._user_doc(user_id).collection("agent_conversations")
         now = self.utc_now_iso()
         data = {
             "user_id": user_id,
@@ -631,9 +730,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         return res
 
     def remove_query_memory(self, user_id: str, memory_id: Any) -> bool:
-        safe_mem_id = _safe_firestore_id(str(memory_id), "memory_id")
+        safe_memory_id = _safe_firestore_id(str(memory_id), "memory_id")
         col = self._user_doc(user_id).collection("agent_query_memories")
-        doc_ref = col.document(safe_mem_id)
+        doc_ref = col.document(safe_memory_id)
         doc = doc_ref.get()
         if doc.exists:
             doc_ref.delete()
@@ -668,9 +767,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             }
 
             @firestore.transactional
-            def _record_in_tx(transaction, ref):
+            def _record_in_tx(transaction, ref, base=base_data):
                 existing = ref.get(transaction=transaction)
-                payload = dict(base_data)
+                payload = dict(base)
                 if existing.exists:
                     prev = existing.to_dict() or {}
                     payload["first_discovered_at"] = prev.get("first_discovered_at", now)
@@ -817,7 +916,6 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         briefing_data.setdefault("status", "completed")
         safe_date = _safe_firestore_id(date_str, "date_str")
         doc_ref = self._user_doc(user_id).collection("daily_greetings").document(safe_date)
-
         @firestore.transactional
         def _save_in_tx(transaction, ref):
             if lease_token is not None:
@@ -840,8 +938,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         return _save_in_tx(self._db.transaction(), doc_ref)
 
     def list_rated_movies(self, user_id: str) -> list[dict[str, Any]]:
+        user_ref = self._user_doc(user_id)
         try:
-            col = self._user_doc(user_id).collection("rated_movies")
+            col = user_ref.collection("rated_movies")
             try:
                 docs = list(col.order_by("updated_at", direction=firestore.Query.DESCENDING).stream())
             except Exception as order_err:
@@ -905,8 +1004,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
         @firestore.transactional
         def _rate_in_tx(transaction):
-            existing = doc_ref.get(transaction=transaction)
+            # Acquire locks in canonical order (watchlist -> rated_movies) to prevent AB-BA deadlocks
             watch_snap = watch_ref.get(transaction=transaction)
+            existing = doc_ref.get(transaction=transaction)
             prev = existing.to_dict() if existing.exists else {}
             data = {
                 "user_id": user_id,
@@ -925,7 +1025,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                 transaction.update(watch_ref, {"user_rating": rating})
             return data
 
-        data = _rate_in_tx(self._db.transaction())
+        data = self._run_tx(_rate_in_tx)
 
         from app.models import poster_url
         data["id"] = doc_id
@@ -942,40 +1042,126 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         *,
         remove_unowned_watched: bool = True,
     ) -> bool:
-        try:
-            doc_id = _doc_id(media_type, tmdb_id)
-            user_ref = self._user_doc(user_id)
-            doc_ref = user_ref.collection("rated_movies").document(doc_id)
-            watch_ref = user_ref.collection("watchlist").document(doc_id)
+        doc_id = _doc_id(media_type, tmdb_id)
+        user_ref = self._user_doc(user_id)
+        doc_ref = user_ref.collection("rated_movies").document(doc_id)
+        watch_ref = user_ref.collection("watchlist").document(doc_id)
 
-            @firestore.transactional
-            def _delete_in_tx(transaction):
-                doc = doc_ref.get(transaction=transaction)
-                watch_snap = watch_ref.get(transaction=transaction)
-                deleted_rated = False
-                modified_watch = False
-                if doc.exists:
-                    transaction.delete(doc_ref)
-                    deleted_rated = True
-                if watch_snap.exists:
-                    w_data = watch_snap.to_dict() or {}
-                    if remove_unowned_watched and not bool(w_data.get("is_owned")) and (w_data.get("status") == "watched" or not w_data.get("status")):
-                        transaction.delete(watch_ref)
-                    else:
-                        transaction.update(watch_ref, {"user_rating": 0})
-                    modified_watch = True
-                return deleted_rated or modified_watch
+        @firestore.transactional
+        def _delete_in_tx(transaction):
+            # Acquire locks in canonical order (watchlist -> rated_movies) to prevent AB-BA deadlocks
+            watch_snap = watch_ref.get(transaction=transaction)
+            doc = doc_ref.get(transaction=transaction)
+            deleted_rated = False
+            if doc.exists:
+                transaction.delete(doc_ref)
+                deleted_rated = True
 
-            return _delete_in_tx(self._db.transaction())
-        except Exception as e:
-            logger.error("Error deleting rated movie in Firestore: %s", e, exc_info=True)
-            return False
+            modified_watch = False
+            if watch_snap.exists:
+                w_data = watch_snap.to_dict() or {}
+                if remove_unowned_watched and not bool(w_data.get("is_owned")) and (w_data.get("status") == "watched" or not w_data.get("status")):
+                    transaction.delete(watch_ref)
+                else:
+                    transaction.update(watch_ref, {"user_rating": 0})
+                modified_watch = True
+
+            return deleted_rated or modified_watch
+
+        return self._run_tx(_delete_in_tx)
+
+    def reconcile_ratings(self, user_id: str, dry_run: bool = True) -> dict[str, Any]:
+        """Non-destructively inspect or repair rating drift between watchlist and rated_movies."""
+        user_ref = self._user_doc(user_id)
+        watch_col = user_ref.collection(COLLECTION)
+        rated_col = user_ref.collection("rated_movies")
+        now = self.utc_now_iso()
+
+        @firestore.transactional
+        def _reconcile_tx(transaction):
+            watch_docs = [doc.to_dict() or {} for doc in watch_col.stream(transaction=transaction)]
+            rated_docs = [doc.to_dict() or {} for doc in rated_col.stream(transaction=transaction)]
+
+            watch_map = {
+                (d.get("media_type"), d.get("tmdb_id")): d
+                for d in watch_docs
+                if d.get("media_type") in {"movie", "tv"} and isinstance(d.get("tmdb_id"), int)
+            }
+            rated_map = {
+                (d.get("media_type"), d.get("tmdb_id")): d
+                for d in rated_docs
+                if d.get("media_type") in {"movie", "tv"} and isinstance(d.get("tmdb_id"), int)
+            }
+
+            watchlist_updated = 0
+            rated_backfilled = 0
+            details: list[dict[str, Any]] = []
+
+            for key, r_data in rated_map.items():
+                media_type, tmdb_id = key
+                r_val = int(r_data.get("rating") or 0)
+                w_data = watch_map.get(key)
+                if w_data is not None and 1 <= r_val <= 5:
+                    w_val = int(w_data.get("user_rating") or 0)
+                    if w_val != r_val:
+                        watchlist_updated += 1
+                        details.append({
+                            "action": "update_watchlist_user_rating",
+                            "media_type": media_type,
+                            "tmdb_id": tmdb_id,
+                            "from": w_val,
+                            "to": r_val,
+                        })
+                        if not dry_run:
+                            transaction.update(
+                                watch_col.document(_doc_id(media_type, tmdb_id)),
+                                {"user_rating": r_val},
+                            )
+
+            for key, w_data in watch_map.items():
+                media_type, tmdb_id = key
+                w_val = int(w_data.get("user_rating") or 0)
+                if key not in rated_map and 1 <= w_val <= 5:
+                    rated_backfilled += 1
+                    details.append({
+                        "action": "backfill_rated_movies",
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "rating": w_val,
+                    })
+                    if not dry_run:
+                        ts = w_data.get("added_at") or now
+                        transaction.set(
+                            rated_col.document(_doc_id(media_type, tmdb_id)),
+                            {
+                                "user_id": user_id,
+                                "media_type": media_type,
+                                "tmdb_id": tmdb_id,
+                                "title": w_data.get("title") or "Untitled",
+                                "poster_path": w_data.get("poster_path"),
+                                "release_date": w_data.get("release_date"),
+                                "rating": w_val,
+                                "rated_at": ts,
+                                "updated_at": now,
+                            },
+                            merge=True,
+                        )
+
+            return {
+                "user_id": user_id,
+                "dry_run": dry_run,
+                "watchlist_updated": watchlist_updated,
+                "rated_backfilled": rated_backfilled,
+                "details": details,
+            }
+
+        return _reconcile_tx(self._db.transaction())
 
     def add_decision_log(self, log_dict: dict[str, Any]) -> dict[str, Any]:
         from app.decision_models import scrub_secrets
         clean_dict = scrub_secrets(log_dict)
+        log_id = _safe_firestore_id(str(clean_dict.get("log_id") or f"log_{int(time.time()*1000)}"), "log_id")
         try:
-            log_id = clean_dict.get("log_id") or f"log_{int(time.time()*1000)}"
             doc_ref = self._db.collection("agent_decision_logs").document(log_id)
             data = dict(clean_dict)
             data["log_id"] = log_id
@@ -1164,8 +1350,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
     def is_trivia_presented(self, user_id: str, fact_id: str) -> bool:
         safe_id = hashlib.sha256(fact_id.encode("utf-8")).hexdigest()
         doc = (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("trivia_presentation_history")
             .document(safe_id)
             .get()
@@ -1176,8 +1361,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         safe_id = hashlib.sha256(fact_id.encode("utf-8")).hexdigest()
         now = self.utc_now_iso()
         (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("trivia_presentation_history")
             .document(safe_id)
             .set({"user_id": user_id, "fact_id": fact_id, "presented_at": now}, merge=True)
@@ -1186,8 +1370,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
     def get_news_presentation(self, user_id: str, story_cluster_id: str) -> dict[str, Any] | None:
         safe_id = hashlib.sha256(story_cluster_id.encode("utf-8")).hexdigest()
         doc = (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("news_presentation_history")
             .document(safe_id)
             .get()
@@ -1200,8 +1383,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         safe_id = hashlib.sha256(story_cluster_id.encode("utf-8")).hexdigest()
         now = self.utc_now_iso()
         (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("news_presentation_history")
             .document(safe_id)
             .set(
@@ -1285,8 +1467,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
     def get_sports_preferences(self, user_id: str) -> dict[str, Any]:
         doc = (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("settings")
             .document("sports")
             .get()
@@ -1305,8 +1486,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
     def save_sports_preferences(self, user_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
         doc_ref = (
-            self._db.collection("users")
-            .document(user_id)
+            self._user_doc(user_id)
             .collection("settings")
             .document("sports")
         )

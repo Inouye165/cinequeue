@@ -1,10 +1,51 @@
 """Canonical protocol-v2 state shared by both storage backends."""
 
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
+
+
+MAX_RENTAL_PRICE_CENTS = 99999
+
+
+def normalize_rental_price_cents(value: Any) -> int | None:
+    """Validate and convert a monetary rental price target to integer cents ($0.01..$999.99)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("target_rental_price must be a positive monetary amount")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("target_rental_price must be a finite monetary amount")
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("target_rental_price must be a positive monetary amount")
+    elif isinstance(value, (int, float, Decimal)):
+        raw = str(value).strip()
+    else:
+        raise ValueError("target_rental_price must be a number")
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError("target_rental_price must be a valid monetary amount") from exc
+    if not dec.is_finite():
+        raise ValueError("target_rental_price must be a finite monetary amount")
+    if dec != dec.quantize(Decimal("0.01")):
+        raise ValueError("target_rental_price must have at most 2 decimal places")
+    cents = int(dec * 100)
+    if cents < 1 or cents > MAX_RENTAL_PRICE_CENTS:
+        raise ValueError("target_rental_price must be between $0.01 and $999.99")
+    return cents
+
+
+def normalize_rental_price(value: Any) -> float | None:
+    """Return canonical float rounded to 2 decimal places for validated rental price targets."""
+    cents = normalize_rental_price_cents(value)
+    return round(cents / 100.0, 2) if cents is not None else None
 
 
 class MoviePayload(BaseModel):
@@ -20,8 +61,18 @@ class MoviePayload(BaseModel):
     ownedFormat: Literal["electronic", "cloud", "hard_copy"] | None = None
     watchFreeStreaming: StrictBool = False
     watchOnSaleBuy: StrictBool = False
+    targetRentalPrice: float | int | None = None
     rating: StrictInt | None = Field(default=None, ge=0, le=5)
     deletedAt: StrictStr | None = Field(default=None, max_length=64)
+
+    @field_validator("targetRentalPrice", mode="before")
+    @classmethod
+    def _validate_target_rental_price(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            raise ValueError("targetRentalPrice must be a number or null")
+        return normalize_rental_price(value)
 
 
 def digest(value: Any) -> str:
@@ -77,6 +128,7 @@ def sync_record(
         "ownedFormat": source.get("owned_format") if source.get("is_owned") else None,
         "watchFreeStreaming": bool(source.get("watch_free_streaming")),
         "watchOnSaleBuy": bool(source.get("watch_on_sale_buy")),
+        "targetRentalPrice": normalize_rental_price(watch.get("target_rental_price")) if watch is not None else None,
         "rating": int(rating) if rating else None,
         "deletedAt": deleted_at if watch is None and rated is None else None,
     }
@@ -89,7 +141,7 @@ def sync_record(
         watchlist_present=watch is not None,
         rating_present=rated is not None,
         user_rating=int((watch or {}).get("user_rating") or 0),
-        target_rental_price=(watch or {}).get("target_rental_price"),
+        target_rental_price_cents=normalize_rental_price_cents((watch or {}).get("target_rental_price")),
     )
     record["revision"] = (
         "v2:" + digest(state) if watch is not None or rated is not None else "absent"
@@ -117,6 +169,11 @@ def operation_result(operation: dict, remote: dict) -> dict:
 
 def write_values(payload: dict, existing: dict | None, now: str) -> dict:
     p = MoviePayload.model_validate(payload)
+    target_price = (
+        p.targetRentalPrice
+        if "targetRentalPrice" in payload
+        else (existing or {}).get("target_rental_price")
+    )
     return {
         "media_type": p.mediaType, "tmdb_id": p.tmdbId, "title": p.title,
         "poster_path": p.posterPath, "release_date": p.releaseDate,
@@ -124,7 +181,7 @@ def write_values(payload: dict, existing: dict | None, now: str) -> dict:
         "is_owned": p.isOwned, "owned_format": p.ownedFormat if p.isOwned else None,
         "status": p.status, "watch_free_streaming": p.watchFreeStreaming,
         "watch_on_sale_buy": p.watchOnSaleBuy,
-        "target_rental_price": (existing or {}).get("target_rental_price"),
+        "target_rental_price": target_price,
         "user_rating": p.rating or 0,
     }
 

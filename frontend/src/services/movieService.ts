@@ -1,6 +1,7 @@
 import { db, type LocalMovie, type SyncOperation, type SyncRecord } from "../db/cinequeueDb";
 import type { MediaDetails, RatedMovie, WatchlistItem } from "../types";
 import { formatPosterUrl } from "../utils/mediaUtils";
+import { normalizeTargetRentalPrice } from "../utils/rentalPrice";
 
 export function normalizePosterPath(path?: string | null): string | undefined {
   return path ? path.replace(/^https?:\/\/image\.tmdb\.org\/t\/p\/w\d+/, "") : undefined;
@@ -35,6 +36,7 @@ export function watchlistItemToLocalMovie(
     ownedFormat: item.owned_format,
     watchFreeStreaming: Boolean(item.watch_free_streaming),
     watchOnSaleBuy: Boolean(item.watch_on_sale_buy),
+    targetRentalPrice: item.target_rental_price ?? null,
     next_season: item.next_season ?? null,
     seasons: item.seasons ?? null,
     numberOfEpisodes: item.number_of_episodes ?? null,
@@ -73,6 +75,7 @@ export function localMovieToWatchlistItem(movie: LocalMovie): WatchlistItem {
     owned_format: movie.ownedFormat,
     watch_free_streaming: movie.watchFreeStreaming ?? false,
     watch_on_sale_buy: movie.watchOnSaleBuy ?? false,
+    target_rental_price: movie.targetRentalPrice ?? null,
     user_rating: movie.rating || undefined,
     next_season: movie.next_season ?? undefined,
     seasons: movie.seasons ?? undefined,
@@ -120,6 +123,83 @@ async function refreshOwnerSnapshot(ownerId: string): Promise<void> {
   } catch {
     // Ignore if DB is closing
   }
+}
+
+export type MovieBatchMutation =
+  | {
+      type: "upsert";
+      data: Partial<LocalMovie> & { title: string; tmdbId: number };
+    }
+  | {
+      type: "delete";
+      id?: string;
+      tmdbId: number;
+      mediaType: string;
+      title?: string;
+    };
+
+function buildUpdatedLocalMovie(
+  base: LocalMovie | undefined,
+  movieData: Partial<LocalMovie> & { title: string; tmdbId: number },
+  ownerId: string,
+  nowIso: string,
+  operationType: "upsert" | "delete",
+  dbOriginal?: LocalMovie
+): LocalMovie {
+  const mediaType = movieData.mediaType || base?.mediaType || "movie";
+  const id = movieData.id || base?.id || `${mediaType}_${movieData.tmdbId}`;
+  return {
+    id,
+    tmdbId: movieData.tmdbId,
+    mediaType,
+    title: movieData.title,
+    originalTitle: movieData.originalTitle ?? base?.originalTitle,
+    overview: movieData.overview ?? base?.overview,
+    posterPath: movieData.posterPath ?? base?.posterPath,
+    backdropPath: movieData.backdropPath ?? base?.backdropPath,
+    releaseDate: movieData.releaseDate ?? base?.releaseDate,
+    firstAirDate: movieData.firstAirDate ?? base?.firstAirDate,
+    status: movieData.status ?? base?.status ?? "queue",
+    watchStatus: movieData.watchStatus ?? base?.watchStatus ?? "unwatched",
+    rating:
+      movieData.rating !== undefined
+        ? movieData.rating && movieData.rating > 0
+          ? movieData.rating
+          : null
+        : base?.rating ?? null,
+    notes: movieData.notes ?? base?.notes ?? null,
+    priority: movieData.priority ?? base?.priority ?? null,
+    isOwned: movieData.isOwned ?? base?.isOwned ?? false,
+    ownedFormat: movieData.ownedFormat ?? base?.ownedFormat,
+    watchFreeStreaming: movieData.watchFreeStreaming ?? base?.watchFreeStreaming ?? false,
+    watchOnSaleBuy: movieData.watchOnSaleBuy ?? base?.watchOnSaleBuy ?? false,
+    targetRentalPrice:
+      movieData.targetRentalPrice !== undefined
+        ? normalizeTargetRentalPrice(movieData.targetRentalPrice)
+        : base?.targetRentalPrice,
+    streamingProviders: movieData.streamingProviders ?? base?.streamingProviders,
+    theatricalAvailability: movieData.theatricalAvailability ?? base?.theatricalAvailability,
+    availabilityUpdatedAt: movieData.availabilityUpdatedAt ?? base?.availabilityUpdatedAt,
+    metadataUpdatedAt: movieData.metadataUpdatedAt ?? base?.metadataUpdatedAt,
+    next_season: movieData.next_season ?? base?.next_season ?? null,
+    seasons: movieData.seasons ?? base?.seasons ?? null,
+    numberOfEpisodes: movieData.numberOfEpisodes ?? base?.numberOfEpisodes ?? null,
+    numberOfSeasons: movieData.numberOfSeasons ?? base?.numberOfSeasons ?? null,
+    nextEpisodeToAir: movieData.nextEpisodeToAir ?? base?.nextEpisodeToAir ?? null,
+    lastEpisodeToAir: movieData.lastEpisodeToAir ?? base?.lastEpisodeToAir ?? null,
+    showStatus: movieData.showStatus ?? base?.showStatus ?? null,
+    releaseInfo: movieData.releaseInfo ?? base?.releaseInfo ?? null,
+    details: movieData.details ?? base?.details,
+    createdAt: dbOriginal?.createdAt || base?.createdAt || nowIso,
+    updatedAt: nowIso,
+    deletedAt: operationType === "delete" ? nowIso : undefined,
+    version: ((dbOriginal?.version ?? base?.version) || 0) + 1,
+    syncStatus: (dbOriginal?.remoteConflict ?? base?.remoteConflict) ? "conflict" : "pending_push",
+    ownerId,
+    localOnly: ownerId === "guest_local",
+    serverRevision: dbOriginal?.serverRevision ?? base?.serverRevision,
+    remoteConflict: dbOriginal?.remoteConflict ?? base?.remoteConflict,
+  };
 }
 
 export const movieService = {
@@ -176,93 +256,127 @@ export const movieService = {
       });
   },
 
+  async applyMovieBatch(
+    mutations: MovieBatchMutation[],
+    ownerId: string
+  ): Promise<LocalMovie[]> {
+    if (mutations.length === 0) return [];
+    const nowIso = new Date().toISOString();
+
+    const savedMovies = await db.transaction("rw", db.movies, db.syncQueue, db.localMetadata, async () => {
+      const dbOriginals = new Map<string, LocalMovie | undefined>();
+      const workingRecords = new Map<string, LocalMovie>();
+      const finalOpType = new Map<string, "upsert" | "delete">();
+      const touchedIds: string[] = [];
+
+      for (const mutation of mutations) {
+        const mediaType =
+          (mutation.type === "delete" ? mutation.mediaType : mutation.data.mediaType) || "movie";
+        const tmdbId = mutation.type === "delete" ? mutation.tmdbId : mutation.data.tmdbId;
+        const id =
+          mutation.type === "delete"
+            ? mutation.id ?? `${mediaType}_${tmdbId}`
+            : mutation.data.id ?? `${mediaType}_${tmdbId}`;
+
+        if (!dbOriginals.has(id)) {
+          const existing = await db.movies.get([ownerId, id]);
+          dbOriginals.set(id, existing);
+          if (existing) {
+            workingRecords.set(id, existing);
+          }
+          touchedIds.push(id);
+        }
+
+        const currentRecord = workingRecords.get(id);
+        const dbOriginal = dbOriginals.get(id);
+        const inputData =
+          mutation.type === "delete"
+            ? {
+                id,
+                tmdbId,
+                mediaType,
+                title: mutation.title ?? currentRecord?.title ?? "Deleted",
+              }
+            : { ...mutation.data, id, mediaType };
+
+        const merged = buildUpdatedLocalMovie(
+          currentRecord,
+          inputData,
+          ownerId,
+          nowIso,
+          mutation.type,
+          dbOriginal
+        );
+        workingRecords.set(id, merged);
+        finalOpType.set(id, mutation.type);
+      }
+
+      const output: LocalMovie[] = [];
+      for (const id of touchedIds) {
+        const finalMovie = workingRecords.get(id)!;
+        const operationType = finalOpType.get(id)!;
+        const rejected = await db.syncQueue
+          .where("ownerId")
+          .equals(ownerId)
+          .filter((op) => op.entityId === id && op.status === "failed")
+          .toArray();
+        for (const op of rejected) {
+          await db.localMetadata.put({
+            key: `recovery:${ownerId}:${crypto.randomUUID()}`,
+            value: { rejectedOperation: op },
+            updatedAt: nowIso,
+          });
+          await db.syncQueue.delete(op.operationId);
+        }
+
+        await db.movies.put(finalMovie);
+        if (!finalMovie.localOnly) {
+          const op: SyncOperation = {
+            operationId: crypto.randomUUID(),
+            ownerId,
+            entityType: "movie",
+            entityId: id,
+            operationType,
+            payload: finalMovie,
+            createdAt: nowIso,
+            attemptCount: 0,
+            status: finalMovie.remoteConflict ? "conflict" : "pending",
+            baseRevision: finalMovie.serverRevision ?? "absent",
+          };
+          await db.syncQueue.put(op);
+        }
+        output.push(finalMovie);
+      }
+      return output;
+    });
+
+    await refreshOwnerSnapshot(ownerId);
+    window.dispatchEvent(new CustomEvent("cinequeue-local-write", { detail: { ownerId } }));
+    return savedMovies;
+  },
+
   async saveMovie(
     movieData: Partial<LocalMovie> & { title: string; tmdbId: number },
     ownerId: string,
     operationType: "upsert" | "delete" = "upsert"
   ): Promise<LocalMovie> {
-    const id = `${movieData.mediaType || "movie"}_${movieData.tmdbId}`;
-    const nowIso = new Date().toISOString();
-
-    const movie = await db.transaction("rw", db.movies, db.syncQueue, db.localMetadata, async () => {
-      const existing = await db.movies.get([ownerId, id]);
-      const rejected = await db.syncQueue.where("ownerId").equals(ownerId)
-        .filter((op) => op.entityId === id && op.status === "failed").toArray();
-      for (const op of rejected) {
-        await db.localMetadata.put({
-          key: `recovery:${ownerId}:${crypto.randomUUID()}`, value: { rejectedOperation: op },
-          updatedAt: nowIso,
-        });
-        await db.syncQueue.delete(op.operationId);
-      }
-      const updatedMovie: LocalMovie = {
-        id,
-        tmdbId: movieData.tmdbId,
-        mediaType: movieData.mediaType || "movie",
-        title: movieData.title,
-        originalTitle: movieData.originalTitle ?? existing?.originalTitle,
-        overview: movieData.overview ?? existing?.overview,
-        posterPath: movieData.posterPath ?? existing?.posterPath,
-        backdropPath: movieData.backdropPath ?? existing?.backdropPath,
-        releaseDate: movieData.releaseDate ?? existing?.releaseDate,
-        firstAirDate: movieData.firstAirDate ?? existing?.firstAirDate,
-        status: movieData.status ?? existing?.status ?? "queue",
-        watchStatus: movieData.watchStatus ?? existing?.watchStatus ?? "unwatched",
-        rating:
-          movieData.rating !== undefined
-            ? movieData.rating && movieData.rating > 0
-              ? movieData.rating
-              : null
-            : existing?.rating ?? null,
-        notes: movieData.notes ?? existing?.notes ?? null,
-        priority: movieData.priority ?? existing?.priority ?? null,
-        isOwned: movieData.isOwned ?? existing?.isOwned ?? false,
-        ownedFormat: movieData.ownedFormat ?? existing?.ownedFormat,
-        watchFreeStreaming: movieData.watchFreeStreaming ?? existing?.watchFreeStreaming ?? false,
-        watchOnSaleBuy: movieData.watchOnSaleBuy ?? existing?.watchOnSaleBuy ?? false,
-        streamingProviders: movieData.streamingProviders ?? existing?.streamingProviders,
-        theatricalAvailability: movieData.theatricalAvailability ?? existing?.theatricalAvailability,
-        availabilityUpdatedAt: movieData.availabilityUpdatedAt ?? existing?.availabilityUpdatedAt,
-        metadataUpdatedAt: movieData.metadataUpdatedAt ?? existing?.metadataUpdatedAt,
-        next_season: movieData.next_season ?? existing?.next_season ?? null,
-        seasons: movieData.seasons ?? existing?.seasons ?? null,
-        numberOfEpisodes: movieData.numberOfEpisodes ?? existing?.numberOfEpisodes ?? null,
-        numberOfSeasons: movieData.numberOfSeasons ?? existing?.numberOfSeasons ?? null,
-        nextEpisodeToAir: movieData.nextEpisodeToAir ?? existing?.nextEpisodeToAir ?? null,
-        lastEpisodeToAir: movieData.lastEpisodeToAir ?? existing?.lastEpisodeToAir ?? null,
-        showStatus: movieData.showStatus ?? existing?.showStatus ?? null,
-        releaseInfo: movieData.releaseInfo ?? existing?.releaseInfo ?? null,
-        details: movieData.details ?? existing?.details,
-        createdAt: existing?.createdAt || nowIso,
-        updatedAt: nowIso,
-        deletedAt: operationType === "delete" ? nowIso : undefined,
-        version: (existing?.version || 0) + 1,
-        syncStatus: existing?.remoteConflict ? "conflict" : "pending_push",
-        ownerId,
-        localOnly: ownerId === "guest_local",
-        serverRevision: existing?.serverRevision,
-        remoteConflict: existing?.remoteConflict,
-      };
-      await db.movies.put(updatedMovie);
-
-      const op: SyncOperation = {
-        operationId: `op_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
-        ownerId,
-        entityType: "movie",
-        entityId: id,
-        operationType,
-        payload: updatedMovie,
-        createdAt: nowIso,
-        attemptCount: 0,
-        status: existing?.remoteConflict ? "conflict" : "pending",
-        baseRevision: existing?.serverRevision ?? "absent",
-      };
-
-      if (!updatedMovie.localOnly) await db.syncQueue.put(op);
-      return updatedMovie;
-    });
-    await refreshOwnerSnapshot(ownerId);
-    window.dispatchEvent(new CustomEvent("cinequeue-local-write", { detail: { ownerId } }));
+    const [movie] = await this.applyMovieBatch(
+      [
+        operationType === "delete"
+          ? {
+              type: "delete",
+              id: movieData.id,
+              tmdbId: movieData.tmdbId,
+              mediaType: movieData.mediaType || "movie",
+              title: movieData.title,
+            }
+          : {
+              type: "upsert",
+              data: movieData,
+            },
+      ],
+      ownerId
+    );
     return movie;
   },
 
@@ -291,11 +405,9 @@ export const movieService = {
   },
 
   async deleteMovie(id: string, tmdbId: number, mediaType: string, ownerId: string): Promise<void> {
-    const existing = await db.movies.get([ownerId, id]);
-    await this.saveMovie(
-      { id, tmdbId, mediaType, title: existing?.title ?? "Deleted" },
-      ownerId,
-      "delete"
+    await this.applyMovieBatch(
+      [{ type: "delete", id, tmdbId, mediaType }],
+      ownerId
     );
   },
 
@@ -375,6 +487,10 @@ export const movieService = {
         } else if (!existing || existing.syncStatus === "synced") {
           await db.movies.put({
             ...existing, ...record, ownerId, localOnly: false,
+            targetRentalPrice:
+              record.targetRentalPrice !== undefined
+                ? record.targetRentalPrice
+                : existing?.targetRentalPrice,
             watchStatus: record.rating ? "watched" : "unwatched",
             serverRevision: record.revision, remoteConflict: undefined,
             syncStatus: "synced", version: existing?.version ?? 1,

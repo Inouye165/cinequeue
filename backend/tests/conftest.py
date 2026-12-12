@@ -34,7 +34,9 @@ def setup_database():
 
     reset_admin_login_rate_limits()
     from app.auth import reset_user_login_rate_limits
+    from app.routers.agent import reset_agent_rate_limits
     reset_user_login_rate_limits()
+    reset_agent_rate_limits()
     repo = SqliteWatchlistRepository()
     app.state.watchlist_repo = repo
     repo.clear_all("local_test_user")
@@ -42,6 +44,7 @@ def setup_database():
     reset_admin_login_rate_limits()
     from app.auth import reset_user_login_rate_limits
     reset_user_login_rate_limits()
+    reset_agent_rate_limits()
 
 
 @pytest.fixture
@@ -71,6 +74,7 @@ def reload_all_app_modules():
     importlib.reload(app.routers.admin)
     import app.routers.agent
     importlib.reload(app.routers.agent)
+    app.routers.agent.reset_agent_rate_limits()
     import app.routers.movies
     importlib.reload(app.routers.movies)
     import app.routers.ratings

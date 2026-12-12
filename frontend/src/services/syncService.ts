@@ -30,6 +30,7 @@ export class SyncService {
   private generation = 0;
   private controller: AbortController | null = null;
   private running: Promise<boolean> | null = null;
+  private resyncRequested = false;
   private retryTimer: number | null = null;
   private listeners = new Set<(status: SyncStatusInfo) => void>();
   private statusInfo: SyncStatusInfo = { state: "available_offline", pendingCount: 0, lastSyncTime: null };
@@ -38,8 +39,13 @@ export class SyncService {
     if (automatic) {
       window.addEventListener("online", () => { void this.triggerSync(); });
       window.addEventListener("focus", () => { void this.triggerSync(); });
-      window.addEventListener("cinequeue-local-write", () => {
-        void this.refreshStatus().then(() => this.triggerSync());
+      window.addEventListener("cinequeue-local-write", (event: Event) => {
+        const detailOwner = (event as CustomEvent<{ ownerId?: string }>).detail?.ownerId;
+        if (detailOwner && this.ownerId && detailOwner !== this.ownerId) {
+          return;
+        }
+        void this.refreshStatus();
+        void this.triggerSync(detailOwner ?? this.ownerId ?? undefined);
       });
       window.addEventListener("offline", () => {
         this.controller?.abort();
@@ -62,6 +68,7 @@ export class SyncService {
     this.controller?.abort();
     this.controller = null;
     this.running = null;
+    this.resyncRequested = false;
     if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.generation++;
@@ -108,10 +115,20 @@ export class SyncService {
     }
   }
 
+  public async waitForIdle(): Promise<boolean> {
+    if (!this.running) {
+      return (await this.getPendingCount(this.ownerId)) === 0;
+    }
+    return this.running;
+  }
+
   public triggerSync(requestedOwner?: string): Promise<boolean> {
     const ownerId = this.ownerId;
     if (!ownerId || ownerId === "guest_local" || (requestedOwner && requestedOwner !== ownerId)) return Promise.resolve(false);
-    if (this.running) return this.running;
+    if (this.running) {
+      this.resyncRequested = true;
+      return this.running;
+    }
     if (!navigator.onLine) {
       void this.refreshStatus();
       this.updateStatus({ state: "offline" });
@@ -179,80 +196,91 @@ export class SyncService {
     let batch: SyncOperation[] = [];
     try {
       this.updateStatus({ state: "syncing", error: null });
-      for (let round = 0; round < 10; round++) {
-        await db.syncQueue.where("ownerId").equals(ownerId)
-          .filter((op) => op.payload.ownerId !== ownerId && op.status !== "failed")
-          .modify({ status: "failed", lastError: "Operation payload owner does not match this workspace; upload blocked." });
-        const ops = await db.syncQueue.where("ownerId").equals(ownerId).sortBy("createdAt");
-        const seen = new Set<string>();
-        batch = ops.filter((op) => {
-          if (seen.has(op.entityId)) return false;
-          seen.add(op.entityId);
-          return op.payload.ownerId === ownerId && (op.status === "pending" || op.status === "syncing") &&
-            (!op.nextAttemptAt || Date.parse(op.nextAttemptAt) <= Date.now());
-        }).slice(0, 50);
-        if (!current()) return false;
-        if (!batch.length) break;
-        await db.transaction("rw", db.syncQueue, async () => {
-          for (const op of batch) {
-            op.attemptCount++;
-            op.lastAttemptAt = new Date().toISOString();
-            op.baseRevision ??= "absent";
-            op.status = "syncing";
-            await db.syncQueue.put(op);
-          }
-          if (!current()) throw new Error("Workspace changed before push");
-        });
-        const result = parsePush(await send("/api/sync/movies/push", { protocolVersion: 2, operations: batch }));
-        if (!current()) return false;
-        const batchOpIds = new Set(batch.map((sent) => sent.operationId));
-        const appliedById = new Map(result.applied_operations.map((item) => [item.operationId, item]));
-        const conflictById = new Map(result.conflicts.map((item) => [item.operationId, item]));
-        const failureById = new Map(result.failed_operations.map((item) => [item.operationId, item]));
-        const received = new Set<string>();
-        for (const op of [...result.applied_operations, ...result.conflicts, ...result.failed_operations]) {
-          if (received.has(op.operationId) || !batchOpIds.has(op.operationId)) {
-            throw new Error("Invalid sync acknowledgement operation ID.");
-          }
-          received.add(op.operationId);
-        }
-        if (received.size !== batch.length) throw new Error("Incomplete sync acknowledgement; pending changes retained.");
-        await db.transaction("rw", db.movies, db.syncQueue, async () => {
-          for (const op of batch) {
-            const applied = appliedById.get(op.operationId);
-            const conflict = conflictById.get(op.operationId);
-            const failure = failureById.get(op.operationId);
-            const movie = await db.movies.get([ownerId, op.entityId]);
-            if (applied) {
-              await db.syncQueue.delete(op.operationId);
-              // Only unattempted descendants may be rebased; retries keep the original request.
-              await db.syncQueue.where("ownerId").equals(ownerId)
-                .filter((next) => next.entityId === op.entityId && next.attemptCount === 0)
-                .modify({ baseRevision: applied.revision });
-              const remaining = await db.syncQueue.where("ownerId").equals(ownerId).filter((next) => next.entityId === op.entityId).count();
-              if (movie) await db.movies.update([ownerId, op.entityId], {
-                serverRevision: applied.revision,
-                syncStatus: remaining || movie.version !== op.payload.version ? "pending_push" : "synced",
-              });
-            } else if (conflict) {
-              if (conflict.entityId !== op.entityId || conflict.remote.id !== op.entityId) throw new Error("Conflict belongs to a different title.");
-              if (movie) await db.movies.update([ownerId, op.entityId], { syncStatus: "conflict", remoteConflict: conflict.remote });
-              await db.syncQueue.where("ownerId").equals(ownerId)
-                .filter((next) => next.entityId === op.entityId).modify({ status: "conflict", lastError: "Choose the device or cloud version." });
-            } else if (failure) {
-              await db.syncQueue.update(op.operationId, { status: "failed", lastError: failure.reason });
+      let ops: SyncOperation[] = [];
+      for (let cycle = 0; cycle < 5; cycle++) {
+        this.resyncRequested = false;
+        for (let round = 0; round < 10; round++) {
+          await db.syncQueue.where("ownerId").equals(ownerId)
+            .filter((op) => op.payload.ownerId !== ownerId && op.status !== "failed")
+            .modify({ status: "failed", lastError: "Operation payload owner does not match this workspace; upload blocked." });
+          const queuedOps = await db.syncQueue.where("ownerId").equals(ownerId).sortBy("createdAt");
+          const seen = new Set<string>();
+          batch = queuedOps.filter((op) => {
+            if (seen.has(op.entityId)) return false;
+            seen.add(op.entityId);
+            return op.payload.ownerId === ownerId && (op.status === "pending" || op.status === "syncing") &&
+              (!op.nextAttemptAt || Date.parse(op.nextAttemptAt) <= Date.now());
+          }).slice(0, 50);
+          if (!current()) return false;
+          if (!batch.length) break;
+          await db.transaction("rw", db.syncQueue, async () => {
+            for (const op of batch) {
+              op.attemptCount++;
+              op.lastAttemptAt = new Date().toISOString();
+              op.baseRevision ??= "absent";
+              op.status = "syncing";
+              await db.syncQueue.put(op);
             }
+            if (!current()) throw new Error("Workspace changed before push");
+          });
+          const result = parsePush(await send("/api/sync/movies/push", { protocolVersion: 2, operations: batch }));
+          if (!current()) return false;
+          const batchOpIds = new Set(batch.map((sent) => sent.operationId));
+          const appliedById = new Map(result.applied_operations.map((item) => [item.operationId, item]));
+          const conflictById = new Map(result.conflicts.map((item) => [item.operationId, item]));
+          const failureById = new Map(result.failed_operations.map((item) => [item.operationId, item]));
+          const received = new Set<string>();
+          for (const op of [...result.applied_operations, ...result.conflicts, ...result.failed_operations]) {
+            if (received.has(op.operationId) || !batchOpIds.has(op.operationId)) {
+              throw new Error("Invalid sync acknowledgement operation ID.");
+            }
+            received.add(op.operationId);
           }
-          if (!current()) throw new Error("Workspace changed during acknowledgement");
-        });
-        batch = [];
+          if (received.size !== batch.length) throw new Error("Incomplete sync acknowledgement; pending changes retained.");
+          await db.transaction("rw", db.movies, db.syncQueue, async () => {
+            for (const op of batch) {
+              const applied = appliedById.get(op.operationId);
+              const conflict = conflictById.get(op.operationId);
+              const failure = failureById.get(op.operationId);
+              const movie = await db.movies.get([ownerId, op.entityId]);
+              if (applied) {
+                await db.syncQueue.delete(op.operationId);
+                // Only unattempted descendants may be rebased; retries keep the original request.
+                await db.syncQueue.where("ownerId").equals(ownerId)
+                  .filter((next) => next.entityId === op.entityId && next.attemptCount === 0)
+                  .modify({ baseRevision: applied.revision });
+                const remaining = await db.syncQueue.where("ownerId").equals(ownerId).filter((next) => next.entityId === op.entityId).count();
+                if (movie) await db.movies.update([ownerId, op.entityId], {
+                  serverRevision: applied.revision,
+                  syncStatus: remaining || movie.version !== op.payload.version ? "pending_push" : "synced",
+                });
+              } else if (conflict) {
+                if (conflict.entityId !== op.entityId || conflict.remote.id !== op.entityId) throw new Error("Conflict belongs to a different title.");
+                if (movie) await db.movies.update([ownerId, op.entityId], { syncStatus: "conflict", remoteConflict: conflict.remote });
+                await db.syncQueue.where("ownerId").equals(ownerId)
+                  .filter((next) => next.entityId === op.entityId).modify({ status: "conflict", lastError: "Choose the device or cloud version." });
+              } else if (failure) {
+                await db.syncQueue.update(op.operationId, { status: "failed", lastError: failure.reason });
+              }
+            }
+            if (!current()) throw new Error("Workspace changed during acknowledgement");
+          });
+          batch = [];
+        }
+        const snapshot = parseSnapshot(await send("/api/sync/movies/pull?protocolVersion=2"));
+        if (!current()) return false;
+        await movieService.applySnapshot(snapshot.records, ownerId, snapshot.next_cursor, current);
+        if (!current()) return false;
+        ops = await db.syncQueue.where("ownerId").equals(ownerId).toArray();
+        if (!current()) return false;
+        const hasReadyPending = ops.some(
+          (op) =>
+            (op.status === "pending" || op.status === "syncing") &&
+            (!op.nextAttemptAt || Date.parse(op.nextAttemptAt) <= Date.now())
+        );
+        if (!hasReadyPending) break;
+        if (!this.resyncRequested && cycle >= 4) break;
       }
-      const snapshot = parseSnapshot(await send("/api/sync/movies/pull?protocolVersion=2"));
-      if (!current()) return false;
-      await movieService.applySnapshot(snapshot.records, ownerId, snapshot.next_cursor, current);
-      if (!current()) return false;
-      const ops = await db.syncQueue.where("ownerId").equals(ownerId).toArray();
-      if (!current()) return false;
       const conflicts = await db.movies.where("ownerId").equals(ownerId).filter((movie) => !!movie.remoteConflict).count();
       const failures = ops.filter((op) => op.status === "failed");
       const pending = ops.length;

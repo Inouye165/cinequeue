@@ -20,6 +20,13 @@ _AGENT_CHAT_MAX_PER_MIN = 30
 _AGENT_REFRESH_MAX_PER_MIN = 10
 
 
+def reset_agent_rate_limits() -> None:
+    """Clear in-memory per-user AI rate-limit buckets (used across isolated tests)."""
+    with _AGENT_RATE_LOCK:
+        _AGENT_CHAT_TIMESTAMPS.clear()
+        _AGENT_REFRESH_TIMESTAMPS.clear()
+
+
 def _check_agent_rate_limit(
     bucket: OrderedDict[str, deque[float]],
     user_id: str,
@@ -66,7 +73,10 @@ class AgentSettingsPayload(BaseModel):
 
 
 class ChatMessagePayload(BaseModel):
+    """Chat turn payload. `propose_actions` defaults to False for legacy API callers; the UI sets True."""
+
     message: str = Field(..., min_length=1, max_length=4000)
+    propose_actions: bool = False
 
 
 from app.services.briefing_service import BriefingService
@@ -75,7 +85,12 @@ from app.services.briefing_service import BriefingService
 @router.get("/briefing")
 async def get_agent_briefing(
     request: Request,
-    session_id: str | None = Query(default=None, max_length=128, pattern=r"^[A-Za-z0-9._-]+$"),
+    session_id: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    ),
     force_refresh: bool = False,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -137,7 +152,13 @@ async def send_chat_message(
     _check_agent_rate_limit(_AGENT_CHAT_TIMESTAMPS, current_user.uid, _AGENT_CHAT_MAX_PER_MIN)
     repo = request.app.state.watchlist_repo
     tmdb = getattr(request.app.state, "tmdb", None)
-    return await AiAgentService.process_chat(current_user.uid, payload.message.strip(), repo, tmdb)
+    return await AiAgentService.process_chat(
+        current_user.uid,
+        payload.message.strip(),
+        repo,
+        tmdb,
+        propose_actions=payload.propose_actions,
+    )
 
 
 @router.delete("/chat")

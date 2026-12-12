@@ -408,12 +408,12 @@ async def get_current_user(
         if bearer_token:
             try:
                 decoded_claims = await asyncio.to_thread(
-                    auth.verify_id_token, bearer_token, clock_skew_seconds=60
+                    auth.verify_id_token, bearer_token, check_revoked=True, clock_skew_seconds=60
                 )
                 if not decoded_claims.get("email_verified"):
                     logger.warning("Bearer token email is not verified")
                     raise HTTPException(status_code=401, detail="Email is not verified")
-            except HTTPException:
+            except (HTTPException, auth.RevokedIdTokenError, auth.UserDisabledError):
                 raise
             except Exception as e:  # pylint: disable=broad-exception-caught
                 if session_cookie:
@@ -424,12 +424,11 @@ async def get_current_user(
         if decoded_claims is None and session_cookie:
             used_cookie_auth = True
             try:
-                # Verify the session cookie, checking for revoked or disabled sessions.
-                # Local verification is used (check_revoked=False) to avoid network overhead.
+                # Verify the session cookie, enforcing Firebase revocation checks.
                 decoded_claims = await asyncio.to_thread(
                     auth.verify_session_cookie,
                     session_cookie,
-                    check_revoked=False,
+                    check_revoked=True,
                     clock_skew_seconds=60,
                 )
             except Exception as e:  # pylint: disable=broad-exception-caught
@@ -451,7 +450,10 @@ async def get_current_user(
                     )
                     await asyncio.sleep(sleep_time)
                     decoded_claims = await asyncio.to_thread(
-                        auth.verify_session_cookie, session_cookie, check_revoked=False
+                        auth.verify_session_cookie,
+                        session_cookie,
+                        check_revoked=True,
+                        clock_skew_seconds=60,
                     )
                 else:
                     raise
@@ -528,8 +530,8 @@ async def get_current_user(
         )
     except HTTPException:
         raise
-    except auth.RevokedSessionCookieError as exc:
-        logger.warning("Session cookie has been revoked")
+    except (auth.RevokedSessionCookieError, auth.RevokedIdTokenError) as exc:
+        logger.warning("Session or ID token has been revoked")
         raise HTTPException(status_code=401, detail="Session has been revoked") from exc
     except auth.UserDisabledError as exc:
         logger.warning("User account has been disabled")

@@ -18,9 +18,9 @@ from app.repo_helpers import (
     format_rated_ago,
     normalize_agent_settings,
 )
-from app.repository import DuplicateItemError, WatchlistRepository
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
-    check_receipt, operation_fingerprint, operation_result, sync_record, sync_records,
+    check_receipt, normalize_rental_price, operation_fingerprint, operation_result, sync_record, sync_records,
     validate_operation, write_values,
 )
 
@@ -623,19 +623,52 @@ class SqliteWatchlistRepository(WatchlistRepository):
         watch_free_streaming: bool = False,
         watch_on_sale_buy: bool = False,
         target_rental_price: float | None = None,
-        user_rating: int = 0,
+        user_rating: int | None = None,
     ) -> dict[str, Any]:
         added_at = self.utc_now_iso()
+        explicit_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = normalize_rental_price(target_rental_price)
+        effective_rating = 0
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                rated_row = conn.execute(
+                    "SELECT rating FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                    (user_id, media_type, tmdb_id),
+                ).fetchone()
+                if explicit_rating is None:
+                    existing_r = int(rated_row["rating"]) if rated_row and rated_row["rating"] is not None else 0
+                    effective_rating = existing_r if 1 <= existing_r <= 5 else 0
+                else:
+                    effective_rating = explicit_rating
+
                 conn.execute(
                     """
                     INSERT INTO watchlist (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, is_owned, owned_format, status, watch_free_streaming, watch_on_sale_buy, target_rental_price, user_rating)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, target_rental_price, user_rating),
+                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, normalized_target_price, effective_rating),
                 )
+                if explicit_rating is not None:
+                    if explicit_rating > 0:
+                        conn.execute(
+                            """
+                            INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(user_id, media_type, tmdb_id) DO UPDATE SET
+                                title = excluded.title,
+                                poster_path = COALESCE(excluded.poster_path, rated_movies.poster_path),
+                                release_date = COALESCE(excluded.release_date, rated_movies.release_date),
+                                rating = excluded.rating,
+                                updated_at = excluded.updated_at
+                            """,
+                            (user_id, media_type, tmdb_id, title, poster_path, release_date, explicit_rating, added_at, added_at),
+                        )
+                    elif rated_row is not None:
+                        conn.execute(
+                            "DELETE FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                            (user_id, media_type, tmdb_id),
+                        )
         except sqlite3.IntegrityError as exc:
             raise DuplicateItemError(
                 f"Item {media_type}/{tmdb_id} already exists"
@@ -653,8 +686,8 @@ class SqliteWatchlistRepository(WatchlistRepository):
             "status": status,
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
-            "target_rental_price": target_rental_price,
-            "user_rating": user_rating,
+            "target_rental_price": normalized_target_price,
+            "user_rating": effective_rating,
         }
 
     def update_item(
@@ -667,9 +700,13 @@ class SqliteWatchlistRepository(WatchlistRepository):
         status: str | None = None,
         watch_free_streaming: bool | None = None,
         watch_on_sale_buy: bool | None = None,
-        target_rental_price: float | None = None,
+        target_rental_price: Any = UNSET,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
+        normalized_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = (
+            UNSET if target_rental_price is UNSET else normalize_rental_price(target_rental_price)
+        )
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             # First check if item exists
@@ -680,6 +717,11 @@ class SqliteWatchlistRepository(WatchlistRepository):
             if not row:
                 return None
 
+            rated_row = conn.execute(
+                "SELECT rating FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                (user_id, media_type, tmdb_id),
+            ).fetchone()
+
             current_is_owned = bool(row["is_owned"]) if is_owned is None else is_owned
             current_owned_format = row["owned_format"] if is_owned is None else owned_format
             if current_is_owned is False:
@@ -687,8 +729,14 @@ class SqliteWatchlistRepository(WatchlistRepository):
             current_status = row["status"] if status is None else status
             current_watch_free = bool(row["watch_free_streaming"]) if watch_free_streaming is None else watch_free_streaming
             current_watch_sale = bool(row["watch_on_sale_buy"]) if watch_on_sale_buy is None else watch_on_sale_buy
-            current_target_price = row["target_rental_price"] if target_rental_price is None else target_rental_price
-            current_user_rating = int(row["user_rating"]) if (user_rating is None and "user_rating" in row.keys() and row["user_rating"] is not None) else (user_rating or 0)
+            current_target_price = row["target_rental_price"] if normalized_target_price is UNSET else normalized_target_price
+
+            if normalized_rating is None:
+                row_rating = int(row["user_rating"]) if ("user_rating" in row.keys() and row["user_rating"] is not None) else 0
+                rated_val = int(rated_row["rating"]) if (rated_row and rated_row["rating"] is not None) else 0
+                current_user_rating = rated_val if 1 <= rated_val <= 5 else row_rating
+            else:
+                current_user_rating = normalized_rating
 
             conn.execute(
                 """
@@ -698,7 +746,29 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """,
                 (1 if current_is_owned else 0, current_owned_format, current_status, 1 if current_watch_free else 0, 1 if current_watch_sale else 0, current_target_price, current_user_rating, user_id, media_type, tmdb_id),
             )
-            
+
+            if normalized_rating is not None:
+                if normalized_rating > 0:
+                    now = self.utc_now_iso()
+                    conn.execute(
+                        """
+                        INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, media_type, tmdb_id) DO UPDATE SET
+                            title = excluded.title,
+                            poster_path = COALESCE(excluded.poster_path, rated_movies.poster_path),
+                            release_date = COALESCE(excluded.release_date, rated_movies.release_date),
+                            rating = excluded.rating,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, media_type, tmdb_id, row["title"] or "Untitled", row["poster_path"], row["release_date"], normalized_rating, now, now),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                        (user_id, media_type, tmdb_id),
+                    )
+
             # Fetch updated item
             updated_row = conn.execute(
                 "SELECT * FROM watchlist WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
@@ -739,15 +809,22 @@ class SqliteWatchlistRepository(WatchlistRepository):
 
     def remove_item(self, user_id: str, media_type: str, tmdb_id: int) -> bool:
         with self._connection() as conn:
-            result = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            w_res = conn.execute(
                 "DELETE FROM watchlist WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
                 (user_id, media_type, tmdb_id),
             )
-            return result.rowcount > 0
+            r_res = conn.execute(
+                "DELETE FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                (user_id, media_type, tmdb_id),
+            )
+            return (w_res.rowcount > 0) or (r_res.rowcount > 0)
 
     def clear_all(self, user_id: str) -> None:
         with self._connection() as conn:
             conn.execute("DELETE FROM watchlist WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM rated_movies WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM sync_receipts WHERE user_id = ?", (user_id,))
 
     # -- Admin & Auth Methods -------------------------------------------------
 
@@ -1460,6 +1537,85 @@ class SqliteWatchlistRepository(WatchlistRepository):
                         (user_id, media_type, tmdb_id),
                     )
             return cursor.rowcount > 0 or (row is not None)
+
+    def reconcile_ratings(self, user_id: str, dry_run: bool = True) -> dict[str, Any]:
+        """Non-destructively inspect or repair rating drift between watchlist and rated_movies."""
+        watchlist_updated = 0
+        rated_backfilled = 0
+        details: list[dict[str, Any]] = []
+        now = self.utc_now_iso()
+
+        with self._connection() as conn:
+            if not dry_run:
+                conn.execute("BEGIN IMMEDIATE")
+            watch_rows = {
+                (r["media_type"], r["tmdb_id"]): dict(r)
+                for r in conn.execute("SELECT * FROM watchlist WHERE user_id = ?", (user_id,)).fetchall()
+            }
+            rated_rows = {
+                (r["media_type"], r["tmdb_id"]): dict(r)
+                for r in conn.execute("SELECT * FROM rated_movies WHERE user_id = ?", (user_id,)).fetchall()
+            }
+
+            for key, r_row in rated_rows.items():
+                media_type, tmdb_id = key
+                r_val = int(r_row.get("rating") or 0)
+                w_row = watch_rows.get(key)
+                if w_row is not None and 1 <= r_val <= 5:
+                    w_val = int(w_row.get("user_rating") or 0)
+                    if w_val != r_val:
+                        watchlist_updated += 1
+                        details.append({
+                            "action": "update_watchlist_user_rating",
+                            "media_type": media_type,
+                            "tmdb_id": tmdb_id,
+                            "from": w_val,
+                            "to": r_val,
+                        })
+                        if not dry_run:
+                            conn.execute(
+                                "UPDATE watchlist SET user_rating = ? WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                                (r_val, user_id, media_type, tmdb_id),
+                            )
+
+            for key, w_row in watch_rows.items():
+                media_type, tmdb_id = key
+                w_val = int(w_row.get("user_rating") or 0)
+                if key not in rated_rows and 1 <= w_val <= 5:
+                    rated_backfilled += 1
+                    details.append({
+                        "action": "backfill_rated_movies",
+                        "media_type": media_type,
+                        "tmdb_id": tmdb_id,
+                        "rating": w_val,
+                    })
+                    if not dry_run:
+                        ts = w_row.get("added_at") or now
+                        conn.execute(
+                            """
+                            INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                user_id,
+                                media_type,
+                                tmdb_id,
+                                w_row.get("title") or "Untitled",
+                                w_row.get("poster_path"),
+                                w_row.get("release_date"),
+                                w_val,
+                                ts,
+                                now,
+                            ),
+                        )
+
+        return {
+            "user_id": user_id,
+            "dry_run": dry_run,
+            "watchlist_updated": watchlist_updated,
+            "rated_backfilled": rated_backfilled,
+            "details": details,
+        }
 
     # -- Decision Engine Repository Extensions --------------------------------
 

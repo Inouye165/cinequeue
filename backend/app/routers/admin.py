@@ -103,7 +103,10 @@ async def admin_login(
         raise HTTPException(status_code=401, detail="Invalid admin credentials")
 
     # 2. Check credentials with constant-time / dummy PBKDF2 defense
-    admin_user = repo.get_admin_user(username_normalized)
+    try:
+        admin_user = repo.get_admin_user(username_normalized)
+    except ValueError:
+        admin_user = None
     success = False
     reason = "invalid_credentials"
 

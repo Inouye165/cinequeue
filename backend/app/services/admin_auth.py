@@ -129,7 +129,7 @@ async def get_current_admin(
         try:
             from firebase_admin import auth as firebase_auth
             decoded_token = await asyncio.to_thread(
-                firebase_auth.verify_id_token, token, clock_skew_seconds=60
+                firebase_auth.verify_id_token, token, check_revoked=True, clock_skew_seconds=60
             )
             
             tv_end = time.perf_counter()
@@ -184,6 +184,12 @@ async def get_current_admin(
                 return email_normalized
         except HTTPException:
             raise
+        except firebase_auth.RevokedIdTokenError as e:
+            logger.warning("Admin Bearer ID token has been revoked")
+            raise HTTPException(status_code=401, detail="ID token has been revoked") from e
+        except firebase_auth.UserDisabledError as e:
+            logger.warning("Admin user account has been disabled")
+            raise HTTPException(status_code=401, detail="User account is disabled") from e
         except Exception as e:
             logger.error("Firebase ID token verification failed: %s", e)
             raise HTTPException(status_code=401, detail="Invalid ID token")
@@ -205,7 +211,6 @@ async def get_current_admin(
     # doing so would let anyone who can read the stored hash use it as a cookie.
     hashed_session_id = hash_session_token(session_cookie)
     session = await asyncio.to_thread(repo.get_admin_session, hashed_session_id)
-    matched_session_key = hashed_session_id
 
     db_end = time.perf_counter()
     if perf:
@@ -229,7 +234,7 @@ async def get_current_admin(
         if datetime.now(timezone.utc) > expires_at:
             logger.warning("Admin session has expired")
             # Clean up expired session
-            await asyncio.to_thread(repo.delete_admin_session, matched_session_key)
+            await asyncio.to_thread(repo.delete_admin_session, hashed_session_id)
             raise HTTPException(status_code=401, detail="Admin session expired")
     except ValueError as e:
         logger.error("Failed to parse expires_at ISO string: %s", e)
@@ -241,7 +246,7 @@ async def get_current_admin(
     db_admin_user = await asyncio.to_thread(repo.get_admin_user, username) if username else None
     if not username or not (db_admin_user or is_fallback):
         logger.warning("Admin session belongs to a deleted/revoked administrator: %s", username)
-        await asyncio.to_thread(repo.delete_admin_session, matched_session_key)
+        await asyncio.to_thread(repo.delete_admin_session, hashed_session_id)
         raise HTTPException(status_code=401, detail="Administrator privileges revoked")
 
     if hasattr(request, "state"):

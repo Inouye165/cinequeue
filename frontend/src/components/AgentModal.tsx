@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { movieService, normalizePosterPath } from "../services/movieService";
+import { db } from "../db/cinequeueDb";
+import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { cancelSpeech, speakSpeechText } from "../utils/speech";
 import { syncService } from "../services/syncService";
 import { StarRating } from "./StarRating";
-import { ActionConfirmationModal, type PendingActionItem } from "./ActionConfirmationModal";
-import type { AgentLogsResponse, AgentSettings, ChatMessage, PersonalityPreset, RatedMovie } from "../types";
+import { ActionConfirmationModal, type PendingActionItem, type PendingActionType } from "./ActionConfirmationModal";
+import type { AgentLogsResponse, AgentSettings, ChatAction, ChatMessage, PersonalityPreset, RatedMovie } from "../types";
 
 function toSafeHttpUrl(rawUrl?: string | null): string | null {
   if (!rawUrl || typeof rawUrl !== "string") return null;
@@ -22,7 +23,7 @@ interface AgentModalProps {
   ownerId: string;
   isOpen: boolean;
   onClose: () => void;
-  onWatchlistUpdated?: () => void;
+  onWatchlistUpdated?: (source?: "local" | "server") => void;
   initialTab?: "chat" | "settings" | "logs";
 }
 
@@ -34,12 +35,14 @@ const PRESETS: { id: PersonalityPreset; name: string; icon: string; desc: string
   { id: "custom", name: "Custom Persona", icon: "✍️", desc: "Define your own unique AI system instructions and tone." },
 ];
 
-const SUGGESTIONS = [
+export const RENTAL_PRICE_SUGGESTION = "Save a $4 rental price target for Oppenheimer";
+
+export const AGENT_SUGGESTIONS = [
   "🎲 Quiz me on 5 movies!",
   "⭐️ What movies have I rated?",
   "🎬 Recommend a free movie to stream",
   "What updates do I have on my monitored shows?",
-  "Notify me when Oppenheimer drops under $4 to rent",
+  RENTAL_PRICE_SUGGESTION,
 ];
 
 
@@ -67,16 +70,21 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     copyToClipboard(fullJSON, "all-logs");
   };
 
-  const persistLocalMutation = async (params: {
-    tmdbId: number;
-    mediaType?: string | null;
-    title: string;
-    posterPath?: string | null;
-    releaseDate?: string | null;
-    status?: "queue" | "following" | "library" | "watched";
-    watchStatus?: "unwatched" | "watching" | "watched";
-    rating?: number | null;
-  }) => {
+  const persistLocalMutation = async (
+    params: {
+      tmdbId: number;
+      mediaType?: string | null;
+      title: string;
+      posterPath?: string | null;
+      releaseDate?: string | null;
+      status?: "queue" | "following" | "library" | "watched";
+      watchStatus?: "unwatched" | "watching" | "watched";
+      rating?: number | null;
+      isOwned?: boolean;
+      ownedFormat?: "electronic" | "cloud" | "hard_copy" | null;
+      targetRentalPrice?: number | null;
+    }
+  ) => {
     if (!params.tmdbId || params.tmdbId <= 0) return;
     const base = {
       tmdbId: params.tmdbId,
@@ -87,7 +95,16 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     };
     if (typeof params.rating === "number" && params.rating > 0) {
       // Rating must not move a title out of Queue / To Watch / Monitoring / Library.
-      await movieService.rateMovie({ ...base, rating: params.rating }, ownerId);
+      await movieService.rateMovie(
+        {
+          ...base,
+          rating: params.rating,
+          isOwned: params.isOwned,
+          ownedFormat: params.ownedFormat,
+          targetRentalPrice: params.targetRentalPrice,
+        },
+        ownerId
+      );
     } else {
       await movieService.saveMovie(
         {
@@ -95,12 +112,12 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
           status: params.status,
           watchStatus: params.watchStatus,
           rating: params.rating,
+          isOwned: params.isOwned,
+          ownedFormat: params.ownedFormat,
+          targetRentalPrice: params.targetRentalPrice,
         },
         ownerId
       );
-    }
-    if (ownerId !== "guest_local") {
-      void syncService.triggerSync(ownerId);
     }
   };
 
@@ -117,7 +134,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         rating,
         ...(rating === 0 ? { watchStatus: "unwatched" } : { status: "watched", watchStatus: "watched" }),
       });
-      onWatchlistUpdated?.();
+      onWatchlistUpdated?.("local");
     } catch (err) {
       console.error("Failed to save quiz rating:", err);
     }
@@ -147,7 +164,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         void loadLogs();
       }
     }
-  }, [isOpen, initialTab]);
+  }, [isOpen, initialTab, ownerId]);
 
   useEffect(() => {
     if (isOpen && activeTab === "logs") {
@@ -196,33 +213,165 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
 
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [pendingConfirmItems, setPendingConfirmItems] = useState<PendingActionItem[]>([]);
+  const confirmInFlightRef = useRef(false);
 
   const handleConfirmBatchActions = async (confirmedItems: PendingActionItem[]) => {
-    for (const item of confirmedItems) {
-      if (!item.tmdb_id || item.tmdb_id <= 0) continue;
-      if (item.action_type === "rate_movie") {
-        await persistLocalMutation({
-          tmdbId: item.tmdb_id,
-          mediaType: item.media_type,
-          title: item.title,
-          rating: item.rating,
-          status: "watched",
-          watchStatus: "watched",
-          posterPath: item.poster_path,
-          releaseDate: item.release_date,
-        });
-      } else {
-        await persistLocalMutation({
-          tmdbId: item.tmdb_id,
-          mediaType: item.media_type,
-          title: item.title,
-          status: "queue",
-          posterPath: item.poster_path,
-          releaseDate: item.release_date,
-        });
+    if (confirmInFlightRef.current) return;
+    confirmInFlightRef.current = true;
+    try {
+      // Order mutations deterministically so rating actions never overwrite explicit monitoring/status targets
+      const orderRank = (item: PendingActionItem): number => {
+        if (item.action_type === "rate_movie" || item.action_type === "delete_rating") return 0;
+        if (item.action_type === "remove_item") return 2;
+        return 1;
+      };
+      const ordered = [...confirmedItems].sort((a, b) => orderRank(a) - orderRank(b));
+      const mutations: MovieBatchMutation[] = [];
+
+      for (const item of ordered) {
+        if (!item.tmdb_id || item.tmdb_id <= 0) continue;
+        const mediaType: "movie" | "tv" = item.media_type === "tv" ? "tv" : "movie";
+        const posterPath = normalizePosterPath(item.poster_path);
+
+        if (item.action_type === "remove_item") {
+          mutations.push({
+            type: "delete",
+            id: `${mediaType}_${item.tmdb_id}`,
+            tmdbId: item.tmdb_id,
+            mediaType,
+            title: item.title,
+          });
+          continue;
+        }
+
+        if (item.action_type === "rate_movie") {
+          const existingRecord = await db.movies.get([ownerId, `${mediaType}_${item.tmdb_id}`]);
+          const preserveTrackedStatus =
+            existingRecord &&
+            !existingRecord.deletedAt &&
+            (existingRecord.status === "library" || existingRecord.status === "following" || existingRecord.isOwned)
+              ? existingRecord.status
+              : "watched";
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              rating: item.rating,
+              status: preserveTrackedStatus,
+              watchStatus: "watched",
+            },
+          });
+        } else if (item.action_type === "delete_rating") {
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              rating: 0,
+              watchStatus: "unwatched",
+            },
+          });
+        } else if (item.action_type === "add_monitoring") {
+          const itemStatus =
+            item.status === "following" || item.status === "library" || item.status === "watched"
+              ? item.status
+              : "queue";
+          const priceUpdate = item.clear_target_rental_price
+            ? { targetRentalPrice: null }
+            : typeof item.target_rental_price === "number"
+              ? { targetRentalPrice: item.target_rental_price }
+              : {};
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              status: itemStatus,
+              ...priceUpdate,
+            },
+          });
+        } else if (item.action_type === "update_monitoring") {
+          const priceUpdate = item.clear_target_rental_price
+            ? { targetRentalPrice: null }
+            : typeof item.target_rental_price === "number"
+              ? { targetRentalPrice: item.target_rental_price }
+              : {};
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              ...priceUpdate,
+            },
+          });
+        } else if (item.action_type === "update_status") {
+          mutations.push({
+            type: "upsert",
+            data: {
+              tmdbId: item.tmdb_id,
+              mediaType,
+              title: item.title,
+              posterPath,
+              releaseDate: item.release_date ?? undefined,
+              ...(item.status === "queue" || item.status === "following" || item.status === "library" || item.status === "watched"
+                ? { status: item.status }
+                : {}),
+              ...(typeof item.is_owned === "boolean" ? { isOwned: item.is_owned } : {}),
+              ...(typeof item.owned_format === "string"
+                ? { ownedFormat: item.owned_format }
+                : item.is_owned === false
+                  ? { ownedFormat: null }
+                  : {}),
+            },
+          });
+        }
       }
+
+      if (mutations.length === 0) return;
+
+      // Single atomic Dexie write dispatches one cinequeue-local-write handled by SyncService.
+      const saved = await movieService.applyMovieBatch(mutations, ownerId);
+
+      if (ownerId !== "guest_local" && typeof navigator !== "undefined" && navigator.onLine) {
+        const ok = await syncService.waitForIdle();
+        const conflictedTitles: string[] = [];
+        for (const rec of saved) {
+          const latest = await db.movies.get([ownerId, rec.id]);
+          if (latest?.remoteConflict || latest?.syncStatus === "conflict") {
+            conflictedTitles.push(latest.title);
+          }
+        }
+        if (conflictedTitles.length > 0) {
+          throw new Error(
+            `Changes saved locally, but a cloud sync conflict was detected for: ${conflictedTitles.join(", ")}`
+          );
+        }
+        if (!ok) {
+          const syncState = syncService.getStatus();
+          if (syncState.state === "sync_error") {
+            throw new Error(
+              syncState.error || "Changes saved locally, but synchronization failed. Check Sync Status."
+            );
+          }
+        }
+      }
+      onWatchlistUpdated?.("local");
+    } finally {
+      confirmInFlightRef.current = false;
     }
-    onWatchlistUpdated?.();
   };
 
   const handleSendMessage = async (textToSend?: string) => {
@@ -242,28 +391,65 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     setMessages((prev) => [...prev, tempUserMsg]);
 
     try {
-      const res = await api.sendAgentChatMessage(text);
+      const res = await api.sendAgentChatMessage(text, true);
       setMessages((prev) => [...prev, res.message]);
-      if (res.actions_taken && res.actions_taken.length > 0) {
-        const proposed: PendingActionItem[] = res.actions_taken
-          .filter((a: any) => a.action === "rate_movie" || a.action === "add_monitoring")
-          .map((a: any, idx: number) => ({
-            id: `act_${Date.now()}_${idx}`,
-            tmdb_id: a.tmdb_id,
-            media_type: a.media_type || "movie",
-            title: a.title,
-            poster_path: a.poster_path,
-            release_date: a.release_date,
-            rating: a.rating || 5,
-            action_type: a.action,
-            checked: true,
-          }));
 
-        if (proposed.length > 0) {
-          setPendingConfirmItems(proposed);
-          setShowConfirmModal(true);
-        }
-        onWatchlistUpdated?.();
+      const supportedProposalTypes = new Set<PendingActionType>([
+        "rate_movie",
+        "add_monitoring",
+        "update_monitoring",
+        "update_status",
+        "delete_rating",
+        "remove_item",
+      ]);
+      const seenExactKeys = new Set<string>();
+      const proposed: PendingActionItem[] = [];
+      (res.proposed_actions ?? []).forEach((a: ChatAction, idx: number) => {
+        if (!supportedProposalTypes.has(a.action as PendingActionType)) return;
+        if (!a.tmdb_id || a.tmdb_id <= 0 || !a.title) return;
+        const actionType = a.action as PendingActionType;
+        const mediaType: "movie" | "tv" = a.media_type === "tv" ? "tv" : "movie";
+        const signature = [
+          actionType,
+          mediaType,
+          a.tmdb_id,
+          a.rating ?? "",
+          a.status ?? "",
+          a.is_owned ?? "",
+          a.owned_format ?? "",
+          a.target_rental_price ?? "",
+          Boolean(a.clear_target_rental_price),
+        ].join(":");
+        if (seenExactKeys.has(signature)) return;
+        seenExactKeys.add(signature);
+        proposed.push({
+          id: `act_${Date.now()}_${idx}`,
+          tmdb_id: a.tmdb_id,
+          media_type: mediaType,
+          title: a.title,
+          poster_path: a.poster_path ?? undefined,
+          release_date: a.release_date ?? undefined,
+          rating: a.rating || 5,
+          action_type: actionType,
+          status: a.status ?? undefined,
+          is_owned: typeof a.is_owned === "boolean" ? a.is_owned : undefined,
+          owned_format: a.owned_format ?? undefined,
+          target_rental_price: typeof a.target_rental_price === "number" ? a.target_rental_price : undefined,
+          clear_target_rental_price: a.clear_target_rental_price === true,
+          destructive: Boolean(a.destructive) || actionType === "remove_item" || actionType === "delete_rating",
+          checked: true,
+        });
+      });
+      if (proposed.length > 0) {
+        setPendingConfirmItems(proposed);
+        setShowConfirmModal(true);
+      }
+
+      const mutatingExecuted = (res.actions_taken ?? []).some((a: ChatAction) =>
+        ["delete_rating", "remove_item", "update_status", "update_monitoring", "rate_movie", "add_monitoring"].includes(a.action)
+      );
+      if (mutatingExecuted) {
+        onWatchlistUpdated?.("server");
       }
     } catch (err) {
       console.error("Failed to send chat message:", err);
@@ -294,7 +480,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     setSavingSettings(true);
     try {
       const updated = await api.saveAgentSettings(payload);
-      setSettings(updated);
+      setSettings((prev) => ({ ...prev, ...updated }));
       setSettingsSavedToast(true);
       setTimeout(() => setSettingsSavedToast(false), 3000);
     } catch (err) {
@@ -303,6 +489,10 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
       setSavingSettings(false);
     }
   };
+
+  const visibleSuggestions = settings.track_price_drops
+    ? AGENT_SUGGESTIONS
+    : AGENT_SUGGESTIONS.filter((s) => s !== RENTAL_PRICE_SUGGESTION);
 
   if (!isOpen) return null;
 
@@ -375,10 +565,14 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 ) : messages.length === 0 ? (
                   <div className="agent-empty-chat">
                     <p className="empty-title">👋 Hello! I'm your Cinequeue AI Agent.</p>
-                    <p>I monitor your shows, track price drops, and remember your taste!</p>
+                    <p>
+                      {settings.track_price_drops
+                        ? "I monitor your shows, track upcoming releases, save rental price targets, and remember your taste!"
+                        : "I monitor your shows, track upcoming releases, and remember your taste!"}
+                    </p>
                     <div className="suggestions-prompt">Try asking:</div>
                     <div className="suggestions-list">
-                      {SUGGESTIONS.map((s, idx) => (
+                      {visibleSuggestions.map((s, idx) => (
                         <button key={idx} className="suggestion-chip" onClick={() => void handleSendMessage(s)}>
                           {s}
                         </button>
@@ -453,7 +647,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                   releaseDate: act.release_date,
                                                   status: "queue",
                                                 });
-                                                onWatchlistUpdated?.();
+                                                onWatchlistUpdated?.("local");
                                               }
                                             }}
                                           >
@@ -519,7 +713,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                       posterPath: r.poster_path,
                                                       releaseDate: r.release_date,
                                                     });
-                                                    onWatchlistUpdated?.();
+                                                    onWatchlistUpdated?.("local");
                                                   }}
                                                 >
                                                   ⭐️ Rate 5★
@@ -536,7 +730,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                                       posterPath: r.poster_path,
                                                       releaseDate: r.release_date,
                                                     });
-                                                    onWatchlistUpdated?.();
+                                                    onWatchlistUpdated?.("local");
                                                   }}
                                                 >
                                                   ➕ Add to Queue
@@ -618,7 +812,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 >
                   <input
                     type="text"
-                    placeholder="Ask about movies, add titles to monitoring, or set price targets..."
+                    placeholder={
+                      settings.track_price_drops
+                        ? "Ask about movies, add titles to monitoring, or set price targets..."
+                        : "Ask about movies or add titles to monitoring..."
+                    }
                     value={inputMessage}
                     onChange={(e) => setInputMessage(e.target.value)}
                     disabled={sending}
@@ -725,8 +923,8 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                     onChange={(e) => setSettings((prev) => ({ ...prev, track_price_drops: e.target.checked }))}
                   />
                   <div className="toggle-text">
-                    <span className="toggle-label">🏷️ Rental Price Drop Alerts</span>
-                    <span className="toggle-sub">Detect dollar price targets in chat and notify you when rental prices drop</span>
+                    <span className="toggle-label">🏷️ Save Rental Price Targets</span>
+                    <span className="toggle-sub">Allow the AI agent to detect and save rental price target preferences from chat (existing targets stay saved when off; live rental price-drop alerts are not connected to a pricing feed)</span>
                   </div>
                 </label>
 
@@ -914,6 +1112,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
           onClose={() => setShowConfirmModal(false)}
           proposedItems={pendingConfirmItems}
           onConfirm={handleConfirmBatchActions}
+          trackPriceTargetsEnabled={settings.track_price_drops}
         />
       )}
     </div>
