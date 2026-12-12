@@ -28,14 +28,19 @@ class Reference:
     def document(self, name):
         return Reference(self.db, (*self.path, name))
 
-    def get(self, *, transaction):
-        transaction.read()
-        return Snapshot(transaction.snapshot.get(self.path))
+    def get(self, *, transaction=None):
+        if transaction is not None:
+            transaction.read()
+            return Snapshot(transaction.snapshot.get(self.path))
+        return Snapshot(deepcopy(self.db.documents.get(self.path)))
 
-    def stream(self, *, transaction):
-        transaction.read()
+    def stream(self, *, transaction=None):
+        source = self.db.documents
+        if transaction is not None:
+            transaction.read()
+            source = transaction.snapshot
         result = [
-            Snapshot(value) for key, value in transaction.snapshot.items()
+            Snapshot(value) for key, value in source.items()
             if key[:-1] == self.path
         ]
         if self.db.after_stream:
@@ -280,3 +285,25 @@ def test_firestore_dual_store_mutations_are_transactional(repo):
     with patch.object(repo._db, "transaction", side_effect=RuntimeError("firestore down")):
         with pytest.raises(RuntimeError, match="firestore down"):
             repo.delete_rated_movie("u", "movie", 603)
+
+
+def test_firestore_rental_price_target_preserve_update_and_clear(repo):
+    created = repo.apply_sync_operation("u", op("price-1", status="following", targetRentalPrice=3))
+    rev1 = created["applied"]["revision"]
+    snap1 = repo.sync_snapshot("u")[0]
+    assert snap1["targetRentalPrice"] == 3.0
+
+    # Omitting targetRentalPrice preserves $3.00
+    updated = repo.apply_sync_operation("u", op("price-2", rev1, status="following", watchFreeStreaming=True))
+    rev2 = updated["applied"]["revision"]
+    assert repo.sync_snapshot("u")[0]["targetRentalPrice"] == 3.0
+
+    # Explicit None clears targetRentalPrice
+    repo.apply_sync_operation("u", op("price-3", rev2, status="following", targetRentalPrice=None))
+    assert repo.sync_snapshot("u")[0]["targetRentalPrice"] is None
+
+    # Direct repository update_item preserves when omitted, clears when None
+    repo.update_item("u", "movie", 123, target_rental_price=4.99)
+    assert repo.get_item("u", "movie", 123)["target_rental_price"] == 4.99
+    assert repo.update_item("u", "movie", 123, status="queue")["target_rental_price"] == 4.99
+    assert repo.update_item("u", "movie", 123, target_rental_price=None)["target_rental_price"] is None

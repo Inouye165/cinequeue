@@ -1,4 +1,5 @@
 import type { SyncRecord } from "../db/cinequeueDb";
+import { isValidTargetRentalPrice } from "../utils/rentalPrice";
 
 export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -15,6 +16,8 @@ export function isSyncRecord(value: unknown): value is SyncRecord {
     (value.rating === null || (Number.isInteger(value.rating) && Number(value.rating) >= 0 && Number(value.rating) <= 5)) &&
     typeof value.isOwned === "boolean" &&
     typeof value.watchFreeStreaming === "boolean" && typeof value.watchOnSaleBuy === "boolean" &&
+    (value.targetRentalPrice === undefined || value.targetRentalPrice === null ||
+      (typeof value.targetRentalPrice === "number" && isValidTargetRentalPrice(value.targetRentalPrice))) &&
     (value.ownedFormat === null || value.ownedFormat === "electronic" ||
       value.ownedFormat === "cloud" || value.ownedFormat === "hard_copy") &&
     (value.deletedAt === null || typeof value.deletedAt === "string") &&

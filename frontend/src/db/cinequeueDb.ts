@@ -21,6 +21,7 @@ export interface LocalMovie {
   ownedFormat?: "electronic" | "cloud" | "hard_copy" | null;
   watchFreeStreaming?: boolean;
   watchOnSaleBuy?: boolean;
+  targetRentalPrice?: number | null;
   streamingProviders?: any | null;
   theatricalAvailability?: any | null;
   availabilityUpdatedAt?: string | null;
@@ -57,6 +58,7 @@ export interface SyncRecord {
   ownedFormat: "electronic" | "cloud" | "hard_copy" | null;
   watchFreeStreaming: boolean;
   watchOnSaleBuy: boolean;
+  targetRentalPrice?: number | null;
   rating: number | null;
   revision: string;
   deletedAt: string | null;

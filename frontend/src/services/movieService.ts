@@ -1,6 +1,7 @@
 import { db, type LocalMovie, type SyncOperation, type SyncRecord } from "../db/cinequeueDb";
 import type { MediaDetails, RatedMovie, WatchlistItem } from "../types";
 import { formatPosterUrl } from "../utils/mediaUtils";
+import { normalizeTargetRentalPrice } from "../utils/rentalPrice";
 
 export function normalizePosterPath(path?: string | null): string | undefined {
   return path ? path.replace(/^https?:\/\/image\.tmdb\.org\/t\/p\/w\d+/, "") : undefined;
@@ -33,6 +34,7 @@ export function watchlistItemToLocalMovie(
     ownedFormat: item.owned_format,
     watchFreeStreaming: Boolean(item.watch_free_streaming),
     watchOnSaleBuy: Boolean(item.watch_on_sale_buy),
+    targetRentalPrice: item.target_rental_price ?? null,
     next_season: item.next_season ?? null,
     seasons: item.seasons ?? null,
     numberOfEpisodes: item.number_of_episodes ?? null,
@@ -71,6 +73,7 @@ export function localMovieToWatchlistItem(movie: LocalMovie): WatchlistItem {
     owned_format: movie.ownedFormat,
     watch_free_streaming: movie.watchFreeStreaming ?? false,
     watch_on_sale_buy: movie.watchOnSaleBuy ?? false,
+    target_rental_price: movie.targetRentalPrice ?? null,
     user_rating: movie.rating || undefined,
     next_season: movie.next_season ?? undefined,
     seasons: movie.seasons ?? undefined,
@@ -220,6 +223,10 @@ export const movieService = {
         ownedFormat: movieData.ownedFormat ?? existing?.ownedFormat,
         watchFreeStreaming: movieData.watchFreeStreaming ?? existing?.watchFreeStreaming ?? false,
         watchOnSaleBuy: movieData.watchOnSaleBuy ?? existing?.watchOnSaleBuy ?? false,
+        targetRentalPrice:
+          movieData.targetRentalPrice !== undefined
+            ? normalizeTargetRentalPrice(movieData.targetRentalPrice)
+            : existing?.targetRentalPrice ?? null,
         streamingProviders: movieData.streamingProviders ?? existing?.streamingProviders,
         theatricalAvailability: movieData.theatricalAvailability ?? existing?.theatricalAvailability,
         availabilityUpdatedAt: movieData.availabilityUpdatedAt ?? existing?.availabilityUpdatedAt,
@@ -351,6 +358,7 @@ export const movieService = {
         } else if (!existing || existing.syncStatus === "synced") {
           await db.movies.put({
             ...existing, ...record, ownerId, localOnly: false,
+            targetRentalPrice: record.targetRentalPrice ?? null,
             watchStatus: record.rating ? "watched" : "unwatched",
             serverRevision: record.revision, remoteConflict: undefined,
             syncStatus: "synced", version: existing?.version ?? 1,

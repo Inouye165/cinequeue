@@ -15,9 +15,9 @@ from app.repo_helpers import (
     format_rated_ago,
     normalize_agent_settings,
 )
-from app.repository import DuplicateItemError, WatchlistRepository
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
-    check_receipt, operation_fingerprint, operation_result, sync_record, sync_records,
+    check_receipt, normalize_rental_price, operation_fingerprint, operation_result, sync_record, sync_records,
     validate_operation, write_values,
 )
 
@@ -193,6 +193,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
         added_at = self.utc_now_iso()
         explicit_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = normalize_rental_price(target_rental_price)
         base_data: dict[str, Any] = {
             "media_type": media_type,
             "tmdb_id": tmdb_id,
@@ -205,7 +206,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             "status": status,
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
-            "target_rental_price": target_rental_price,
+            "target_rental_price": normalized_target_price,
         }
 
         @firestore.transactional
@@ -258,7 +259,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         status: str | None = None,
         watch_free_streaming: bool | None = None,
         watch_on_sale_buy: bool | None = None,
-        target_rental_price: float | None = None,
+        target_rental_price: Any = UNSET,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
         doc_id = _doc_id(media_type, tmdb_id)
@@ -267,6 +268,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         rated_ref = user_ref.collection("rated_movies").document(doc_id)
 
         normalized_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = (
+            UNSET if target_rental_price is UNSET else normalize_rental_price(target_rental_price)
+        )
         data: dict[str, Any] = {}
         if is_owned is not None:
             data["is_owned"] = is_owned
@@ -280,8 +284,8 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             data["watch_free_streaming"] = watch_free_streaming
         if watch_on_sale_buy is not None:
             data["watch_on_sale_buy"] = watch_on_sale_buy
-        if target_rental_price is not None:
-            data["target_rental_price"] = target_rental_price
+        if normalized_target_price is not UNSET:
+            data["target_rental_price"] = normalized_target_price
         if normalized_rating is not None:
             data["user_rating"] = normalized_rating
 

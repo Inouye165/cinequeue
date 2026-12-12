@@ -16,9 +16,9 @@ from app.repo_helpers import (
     format_rated_ago,
     normalize_agent_settings,
 )
-from app.repository import DuplicateItemError, WatchlistRepository
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
-    check_receipt, operation_fingerprint, operation_result, sync_record, sync_records,
+    check_receipt, normalize_rental_price, operation_fingerprint, operation_result, sync_record, sync_records,
     validate_operation, write_values,
 )
 
@@ -619,6 +619,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
     ) -> dict[str, Any]:
         added_at = self.utc_now_iso()
         explicit_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = normalize_rental_price(target_rental_price)
         effective_rating = 0
         try:
             with self._connection() as conn:
@@ -638,7 +639,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     INSERT INTO watchlist (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, is_owned, owned_format, status, watch_free_streaming, watch_on_sale_buy, target_rental_price, user_rating)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, target_rental_price, effective_rating),
+                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, normalized_target_price, effective_rating),
                 )
                 if explicit_rating is not None:
                     if explicit_rating > 0:
@@ -677,7 +678,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
             "status": status,
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
-            "target_rental_price": target_rental_price,
+            "target_rental_price": normalized_target_price,
             "user_rating": effective_rating,
         }
 
@@ -691,10 +692,13 @@ class SqliteWatchlistRepository(WatchlistRepository):
         status: str | None = None,
         watch_free_streaming: bool | None = None,
         watch_on_sale_buy: bool | None = None,
-        target_rental_price: float | None = None,
+        target_rental_price: Any = UNSET,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
         normalized_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
+        normalized_target_price = (
+            UNSET if target_rental_price is UNSET else normalize_rental_price(target_rental_price)
+        )
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             # First check if item exists
@@ -717,7 +721,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
             current_status = row["status"] if status is None else status
             current_watch_free = bool(row["watch_free_streaming"]) if watch_free_streaming is None else watch_free_streaming
             current_watch_sale = bool(row["watch_on_sale_buy"]) if watch_on_sale_buy is None else watch_on_sale_buy
-            current_target_price = row["target_rental_price"] if target_rental_price is None else target_rental_price
+            current_target_price = row["target_rental_price"] if normalized_target_price is UNSET else normalized_target_price
 
             if normalized_rating is None:
                 row_rating = int(row["user_rating"]) if ("user_rating" in row.keys() and row["user_rating"] is not None) else 0

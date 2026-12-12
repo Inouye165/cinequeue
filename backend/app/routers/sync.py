@@ -5,8 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 from app.auth import get_current_user, require_cookie_csrf_and_origin
-from app.repository import DuplicateItemError, WatchlistRepository
-from app.sync_protocol import validate_operation
+from app.repository import UNSET, DuplicateItemError, WatchlistRepository
+from app.sync_protocol import normalize_rental_price, validate_operation
 
 logger = logging.getLogger(__name__)
 router = APIRouter(
@@ -145,6 +145,13 @@ def push_movie_sync(
           raise ValueError("Invalid title")
 
         effective_rating = user_rating if ("rating" in p and rating is not None) else None
+        if "targetRentalPrice" in p or "target_rental_price" in p:
+          raw_price = p.get("targetRentalPrice") if "targetRentalPrice" in p else p.get("target_rental_price")
+          if isinstance(raw_price, str):
+            raise ValueError("targetRentalPrice must be a number or null")
+          effective_price = normalize_rental_price(raw_price)
+        else:
+          effective_price = UNSET
         try:
           repo.add_item(
               user_id=user_id,
@@ -158,6 +165,7 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
+              target_rental_price=None if effective_price is UNSET else effective_price,
               user_rating=effective_rating,
           )
         except DuplicateItemError:
@@ -170,6 +178,7 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
+              target_rental_price=effective_price,
               user_rating=effective_rating,
           )
 

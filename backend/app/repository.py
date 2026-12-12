@@ -88,7 +88,7 @@ class WatchlistRepository(ABC):
         status: str | None = None,
         watch_free_streaming: bool | None = None,
         watch_on_sale_buy: bool | None = None,
-        target_rental_price: float | None = None,
+        target_rental_price: Any = UNSET,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
         """Update an item's owned status, format, status, watch alert preferences, or target rental price.

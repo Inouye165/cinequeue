@@ -1,5 +1,6 @@
 import { db, type LocalMovie, type SyncOperation, type LocalMetadataRecord } from "../db/cinequeueDb";
 import { isObject, isSyncRecord } from "./syncProtocol";
+import { isValidTargetRentalPrice, normalizeTargetRentalPrice } from "../utils/rentalPrice";
 
 const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
 const error = () => new Error("Invalid backup. No device data was changed.");
@@ -28,6 +29,8 @@ function parseMovie(value: unknown, ownerId: string): LocalMovie {
   if (value.ownedFormat !== undefined && value.ownedFormat !== null &&
     value.ownedFormat !== "electronic" && value.ownedFormat !== "cloud" && value.ownedFormat !== "hard_copy") throw error();
   if (value.priority !== undefined && value.priority !== null && typeof value.priority !== "number") throw error();
+  if (value.targetRentalPrice !== undefined && value.targetRentalPrice !== null &&
+    (typeof value.targetRentalPrice !== "number" || !isValidTargetRentalPrice(value.targetRentalPrice))) throw error();
   const syncStatus = value.syncStatus;
   if (syncStatus !== "synced" && syncStatus !== "pending_push" && syncStatus !== "conflict") throw error();
   const status = value.status;
@@ -41,6 +44,7 @@ function parseMovie(value: unknown, ownerId: string): LocalMovie {
     rating: value.rating === undefined || value.rating === null ? null : Number(value.rating),
     isOwned: value.isOwned === true, watchFreeStreaming: value.watchFreeStreaming === true,
     watchOnSaleBuy: value.watchOnSaleBuy === true,
+    targetRentalPrice: value.targetRentalPrice == null ? null : normalizeTargetRentalPrice(value.targetRentalPrice),
     ownedFormat: value.ownedFormat === "electronic" || value.ownedFormat === "cloud" || value.ownedFormat === "hard_copy" ? value.ownedFormat : null,
     notes: optionalString(value.notes), priority: value.priority == null ? null : Number(value.priority),
     posterPath: optionalString(value.posterPath), releaseDate: optionalString(value.releaseDate),
