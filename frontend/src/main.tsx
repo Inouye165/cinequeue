@@ -4,8 +4,11 @@ import App from "./App";
 import "./index.css";
 import {
   clearLegacyTmdbImageCache,
+  registerServiceWorkerAutoReload,
   requestServiceWorkerUpdate,
 } from "./utils/pwaCacheMigration";
+
+registerServiceWorkerAutoReload();
 
 // Render the local-first app shell immediately without waiting on async cache or SW tasks
 createRoot(document.getElementById("root")!).render(

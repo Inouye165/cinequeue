@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   clearLegacyTmdbImageCache,
+  registerServiceWorkerAutoReload,
   requestServiceWorkerUpdate,
 } from "../pwaCacheMigration";
 
@@ -10,6 +11,7 @@ describe("pwaCacheMigration", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -177,6 +179,101 @@ describe("pwaCacheMigration", () => {
       expect(updateFailing).toHaveBeenCalledOnce();
       expect(updateSucceeding).toHaveBeenCalledOnce();
       expect(consoleWarnSpy).toHaveBeenCalled();
+    });
+  });
+
+  describe("registerServiceWorkerAutoReload", () => {
+    it("reloads once on controllerchange when an active SW controller was replaced", () => {
+      const listeners = new Map<string, EventListener>();
+      const mockSw = {
+        controller: {} as ServiceWorker,
+        addEventListener: vi.fn((type: string, fn: EventListener) => {
+          listeners.set(type, fn);
+        }),
+        removeEventListener: vi.fn((type: string) => {
+          listeners.delete(type);
+        }),
+      };
+      Object.defineProperty(navigator, "serviceWorker", {
+        writable: true,
+        configurable: true,
+        value: mockSw,
+      });
+
+      const reloadFn = vi.fn();
+      const cleanup = registerServiceWorkerAutoReload(reloadFn);
+
+      listeners.get("controllerchange")?.(new Event("controllerchange"));
+      expect(reloadFn).toHaveBeenCalledTimes(1);
+
+      // Cooldown blocks immediate second reload within 15s
+      listeners.get("controllerchange")?.(new Event("controllerchange"));
+      expect(reloadFn).toHaveBeenCalledTimes(1);
+
+      cleanup();
+      expect(mockSw.removeEventListener).toHaveBeenCalledWith("controllerchange", expect.any(Function));
+    });
+
+    it("does not reload on first-time service worker installation (controller === null)", () => {
+      const listeners = new Map<string, EventListener>();
+      Object.defineProperty(navigator, "serviceWorker", {
+        writable: true,
+        configurable: true,
+        value: {
+          controller: null,
+          addEventListener: vi.fn((type: string, fn: EventListener) => {
+            listeners.set(type, fn);
+          }),
+          removeEventListener: vi.fn(),
+        },
+      });
+
+      const reloadFn = vi.fn();
+      const cleanup = registerServiceWorkerAutoReload(reloadFn);
+
+      listeners.get("controllerchange")?.(new Event("controllerchange"));
+      expect(reloadFn).not.toHaveBeenCalled();
+
+      cleanup();
+    });
+
+    it("updates service worker and reloads once on stale /assets/ stylesheet error, ignoring unrelated elements", async () => {
+      const updateSpy = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "serviceWorker", {
+        writable: true,
+        configurable: true,
+        value: {
+          controller: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          getRegistrations: vi.fn().mockResolvedValue([{ update: updateSpy }]),
+        },
+      });
+
+      const reloadFn = vi.fn();
+      const cleanup = registerServiceWorkerAutoReload(reloadFn);
+
+      // External image error must NOT reload
+      const img = document.createElement("img");
+      img.src = "https://image.tmdb.org/t/p/w500/poster.jpg";
+      document.body.appendChild(img);
+      img.dispatchEvent(new Event("error", { bubbles: false }));
+      expect(reloadFn).not.toHaveBeenCalled();
+
+      // Same-origin /assets/*.css link error MUST request SW update and reload once
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = `${window.location.origin}/assets/index-OLDHASH.css`;
+      document.head.appendChild(link);
+      link.dispatchEvent(new Event("error", { bubbles: false }));
+
+      expect(reloadFn).toHaveBeenCalledTimes(1);
+      await Promise.resolve();
+      expect(updateSpy).toHaveBeenCalledOnce();
+
+      img.remove();
+      link.remove();
+      cleanup();
     });
   });
 });

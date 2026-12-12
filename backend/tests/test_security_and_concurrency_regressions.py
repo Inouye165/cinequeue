@@ -679,3 +679,65 @@ def test_watchlist_delete_clears_rated_movies_and_db_error_returns_503(client):
     with patch.object(repo, "delete_rated_movie", side_effect=RuntimeError("firestore outage")):
         err_res = client.delete("/api/ratings/movie/550")
         assert err_res.status_code == 503
+
+
+def test_index_html_has_no_inline_event_handlers_for_csp():
+    from pathlib import Path
+    import re
+
+    index_path = Path(__file__).resolve().parents[2] / "frontend" / "index.html"
+    html = index_path.read_text(encoding="utf-8")
+    assert not re.search(r"\bon[a-z]+\s*=", html, re.IGNORECASE)
+    assert 'media="print"' not in html
+    assert "fonts.googleapis.com" in html
+
+
+def test_spa_and_asset_cache_headers_and_missing_asset_mime_type(client, tmp_path, monkeypatch):
+    import app.main as app_main
+
+    dist = tmp_path / "dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>CineQueue</body></html>", encoding="utf-8")
+    (dist / "sw.js").write_text("// sw", encoding="utf-8")
+    (dist / "registerSW.js").write_text("// reg", encoding="utf-8")
+    (dist / "manifest.webmanifest").write_text("{}", encoding="utf-8")
+    (assets / "index-VALID123.css").write_text("body { color: #fff; }", encoding="utf-8")
+
+    monkeypatch.setattr(app_main, "FRONTEND_DIST", dist)
+
+    for path in ("/", "/watchlist", "/sw.js", "/registerSW.js", "/manifest.webmanifest"):
+        res = client.get(path)
+        assert res.status_code == 200
+        assert "no-cache" in res.headers.get("cache-control", "")
+
+    valid_css = client.get("/assets/index-VALID123.css")
+    assert valid_css.status_code == 200
+    assert "text/css" in valid_css.headers.get("content-type", "")
+    assert "immutable" in valid_css.headers.get("cache-control", "")
+
+    missing_css = client.get("/assets/index-STALEHASH.css")
+    assert missing_css.status_code == 404
+    assert "application/json" not in missing_css.headers.get("content-type", "")
+    assert "text/plain" in missing_css.headers.get("content-type", "")
+    assert missing_css.headers.get("cache-control") == "no-store"
+
+    traversal = client.get("/assets/..%2Findex.html")
+    assert traversal.status_code == 404
+    assert "text/plain" in traversal.headers.get("content-type", "")
+
+
+def test_ci_missing_frontend_dist_sw_and_asset_headers(client, tmp_path, monkeypatch):
+    import app.main as app_main
+
+    monkeypatch.setattr(app_main, "FRONTEND_DIST", tmp_path / "missing-dist")
+
+    sw_res = client.get("/sw.js")
+    assert sw_res.status_code == 404
+    assert sw_res.headers.get("cache-control") == "no-cache, max-age=0, must-revalidate"
+
+    missing_css = client.get("/assets/index-STALEHASH.css")
+    assert missing_css.status_code == 404
+    assert "application/json" not in missing_css.headers.get("content-type", "")
+    assert "text/plain" in missing_css.headers.get("content-type", "")
+    assert missing_css.headers.get("cache-control") == "no-store"

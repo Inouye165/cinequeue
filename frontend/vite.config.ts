@@ -54,7 +54,7 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         navigateFallback: "/index.html",
-        navigateFallbackDenylist: [/^\/api\//, /^\/__\/auth\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/__\/auth\//, /^\/assets\//],
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
       },
     }),

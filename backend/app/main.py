@@ -9,8 +9,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 import app.config as config
 from app.config import (
@@ -443,31 +442,45 @@ app.include_router(sports.router)
 app.include_router(movies.router)
 
 
+_NO_CACHE_HEADERS = {"Cache-Control": "no-cache, max-age=0, must-revalidate"}
+_IMMUTABLE_ASSET_HEADERS = {"Cache-Control": "public, max-age=31536000, immutable"}
+_NO_CACHE_SPA_FILES = {"index.html", "sw.js", "registerSW.js", "manifest.webmanifest"}
+
+
 @app.get("/sw.js")
 async def serve_sw():
     file_path = FRONTEND_DIST / "sw.js"
-    headers = {"Cache-Control": "no-cache, max-age=0, must-revalidate"}
     if file_path.is_file():
+        return FileResponse(file_path, headers=_NO_CACHE_HEADERS)
+    return PlainTextResponse("Not Found", status_code=404, headers=_NO_CACHE_HEADERS)
+
+
+@app.get("/assets/{asset_path:path}")
+async def serve_asset(asset_path: str):
+    if not asset_path or "\\" in asset_path or ".." in asset_path or any(part.startswith(".") for part in Path(asset_path).parts):
+        return PlainTextResponse("Not Found", status_code=404, headers={"Cache-Control": "no-store"})
+    assets_root = (FRONTEND_DIST / "assets").resolve()
+    file_path = (assets_root / asset_path).resolve()
+    if file_path.is_relative_to(assets_root) and file_path.is_file():
+        return FileResponse(file_path, headers=_IMMUTABLE_ASSET_HEADERS)
+    # Return plain text 404 with no-store so stale HTML asset requests never receive cached JSON errors
+    return PlainTextResponse("Not Found", status_code=404, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/{full_path:path}")
+async def serve_spa(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    if not FRONTEND_DIST.exists():
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    if any(part.startswith(".") for part in Path(full_path).parts):
+        return PlainTextResponse("Not Found", status_code=404)
+    dist_root = FRONTEND_DIST.resolve()
+    file_path = (FRONTEND_DIST / full_path).resolve()
+    if file_path.is_relative_to(dist_root) and file_path.is_file():
+        headers = _NO_CACHE_HEADERS if full_path in _NO_CACHE_SPA_FILES else {}
         return FileResponse(file_path, headers=headers)
-    return Response(status_code=404, headers=headers)
-
-
-if FRONTEND_DIST.exists():
-    if (FRONTEND_DIST / "assets").is_dir():
-        app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
-
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
-        if full_path == "api" or full_path.startswith("api/"):
-            from fastapi.responses import JSONResponse
-            return JSONResponse(status_code=404, content={"detail": "Not found"})
-        if any(part.startswith(".") for part in Path(full_path).parts):
-            return Response(status_code=404)
-        file_path = (FRONTEND_DIST / full_path).resolve()
-        dist_root = FRONTEND_DIST.resolve()
-        if file_path.is_relative_to(dist_root) and file_path.is_file():
-            headers = {}
-            if full_path == "sw.js":
-                headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
-            return FileResponse(file_path, headers=headers)
-        return FileResponse(FRONTEND_DIST / "index.html")
+    index_path = FRONTEND_DIST / "index.html"
+    if not index_path.is_file():
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
