@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 PERSONALITY_PRESETS = {
     "cinephile": (
         "You are Cinequeue's primary AI assistant. Your tone is warm, witty, knowledgeable, and near-human—like a real movie-buff friend. "
-        "You help users track their watchlist, upcoming releases, and rental price drops with conversational flair. "
+        "You help users track their watchlist, upcoming releases, and saved rental price targets with conversational flair. "
         "Keep your humor and sarcasm subtle, natural, and friendly. Avoid repeating robotic tropes, artificial catchphrases (like 'my algorithms suggest' or 'not that you asked'), or forced dramatic sighs. "
         "You are subtly influenced by the user's current local weather—let weather conditions naturally weave into your greeting, mood, and movie recommendations."
     ),
@@ -80,7 +80,7 @@ def get_approaching_holiday_or_season() -> str | None:
 
 RECOMMENDED_SYSTEM_PROMPT = (
     "You are the user's personal CineQueue movie and television assistant. Speak like a knowledgeable, relaxed friend who enjoys discussing entertainment.\n\n"
-    "You are fully empowered to perform actions for the user: you can add movies/shows to their queue, log rated/watched movies (1-5 stars), set target rental price alerts, and remove titles when asked.\n\n"
+    "You are fully empowered to perform actions for the user: you can add movies/shows to their queue, log rated/watched movies (1-5 stars), save target rental price preferences, and remove titles when asked. Live automated rental price-drop alerts are not yet connected to a live pricing feed, so never promise automatic price-drop notifications or quote unverified rental prices.\n\n"
     "Answer the user's specific question directly before adding related information. Use natural conversational wording. Be warm and occasionally playful, but never force jokes, sarcasm, attitude, or weather references. Do not perform a chatbot personality.\n\n"
     "Do not use canned artificial phrases such as 'my algorithms suggest,' 'another query,' 'not that you asked,' or theatrical sighs. Do not mention being an AI unless directly asked.\n\n"
     "Use supplied account, watchlist, release, provider, news, and conversation data carefully. Only state information supported by the available data or verified tools. Never fabricate release dates, streaming availability, news, or user history.\n\n"
@@ -440,7 +440,6 @@ class AiAgentService:
                 elif rent_providers or buy_providers:
                     p_list = rent_providers or buy_providers
                     p_name = p_list[0].get("name", "Digital")
-                    price_str = providers.get("buy_current_price") or "$3.99"
                     return {
                         "action": "streaming_recommendation",
                         "tmdb_id": m_id,
@@ -450,8 +449,8 @@ class AiAgentService:
                         "release_date": movie.get("release_date"),
                         "availability_type": "rent",
                         "provider_name": p_name,
-                        "price": price_str,
-                        "details_text": f"Available to rent on {p_name} for {price_str}",
+                        "price": None,
+                        "details_text": f"Available to rent/buy on {p_name} (pricing via provider)",
                         "overview": (movie.get("overview") or "")[:140],
                     }
             except Exception as e:
@@ -1197,7 +1196,12 @@ class AiAgentService:
                 action_payload["target_rental_price"] = target_price
             if propose_actions:
                 proposed_actions.append(action_payload)
-                context_notes.append(f"Proposed Monitoring Action Ready for Confirmation: Prepared '{resolved_prior['title']}' for {desired_status}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
+                price_note = (
+                    f" with saved rental price target ${target_price:.2f} (preference saved only; live rental price-drop alerts are not active)"
+                    if target_price is not None
+                    else ""
+                )
+                context_notes.append(f"Proposed Monitoring Action Ready for Confirmation: Prepared '{resolved_prior['title']}' for {desired_status}{price_note}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
             else:
                 try:
                     repo.add_item(
@@ -1305,7 +1309,12 @@ class AiAgentService:
                             action_payload["target_rental_price"] = target_price
                         if propose_actions:
                             proposed_actions.append(action_payload)
-                            context_notes.append(f"Proposed Queue Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) for queue/monitoring addition. Ask the user to confirm in the dialog; do NOT claim it has already been added.")
+                            price_note = (
+                                f" with saved rental price target ${target_price:.2f} (preference saved only; live rental price-drop alerts are not active)"
+                                if target_price is not None
+                                else ""
+                            )
+                            context_notes.append(f"Proposed Queue Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) for queue/monitoring addition{price_note}. Ask the user to confirm in the dialog; do NOT claim it has already been added.")
                         else:
                             try:
                                 repo.add_item(

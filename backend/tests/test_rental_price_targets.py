@@ -332,3 +332,62 @@ async def test_agent_add_without_price_and_unrelated_updates_preserve_existing_t
             json={"message": "Clear rental price target for Dune", "propose_actions": False},
         )
     assert repo.get_item(uid, "movie", 438631)["target_rental_price"] is None
+
+
+@pytest.mark.asyncio
+async def test_honest_pricing_capabilities_no_fabricated_rental_prices_or_alerts(client):
+    from unittest.mock import AsyncMock, patch
+    from app.main import app
+    from app.services.agent_service import AiAgentService
+    from app.services.briefing_service import BriefingService
+
+    repo = app.state.watchlist_repo
+    uid = "local_test_user"
+    repo.clear_all(uid)
+    repo.add_item(
+        uid,
+        "movie",
+        438631,
+        "Dune",
+        "/dune.jpg",
+        "2021-10-22",
+        status="following",
+        target_rental_price=3.0,
+    )
+
+    mock_tmdb = AsyncMock()
+    mock_tmdb.trending = AsyncMock(return_value=[{
+        "id": 603,
+        "media_type": "movie",
+        "title": "The Matrix",
+        "release_date": "1999-03-31",
+        "overview": "Sci-fi classic.",
+    }])
+    mock_tmdb.get_watch_providers = AsyncMock(return_value={
+        "link": "https://www.themoviedb.org/movie/438631/watch",
+        "categories": {
+            "streaming": [],
+            "free": [],
+            "rent": [{"name": "Apple TV"}],
+            "buy": [{"name": "Apple TV", "current_price": "$4.99", "original_price": "$14.99", "is_on_sale": True}],
+        },
+        "is_free_streaming": False,
+        "is_on_sale": True,
+        "buy_original_price": "$14.99",
+        "buy_current_price": "$4.99",
+    })
+    mock_tmdb.get_movie_release_info = AsyncMock(return_value={})
+    mock_tmdb.get_recommendations = AsyncMock(return_value=[])
+
+    # Streaming recommendation must NOT invent a "$3.99" rental price or reuse simulated buy price as rental
+    rec = await AiAgentService.generate_streaming_recommendation(uid, repo, mock_tmdb)
+    assert rec is not None
+    assert rec["price"] is None
+    assert "$3.99" not in rec["details_text"]
+    assert "$4.99" not in rec["details_text"]
+
+    # Briefing evaluation must NOT emit fabricated price_drop updates
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        briefing = await BriefingService.evaluate_startup_briefing(uid, repo, mock_tmdb, session_id="pricing_audit_1", force_refresh=True)
+    for upd in briefing.get("updates", []):
+        assert upd.get("type") != "price_drop"

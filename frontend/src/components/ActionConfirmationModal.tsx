@@ -513,6 +513,11 @@ export function ActionConfirmationModal({
                       <div style={{ fontSize: "0.78rem", color: destructive ? "#fca5a5" : "#9ca3af", marginTop: "3px" }}>
                         {describeAction(item)}
                       </div>
+                      {isMonitoring && typeof item.target_rental_price === "number" && !item.clear_target_rental_price ? (
+                        <div style={{ fontSize: "0.72rem", color: "#94a3b8", marginTop: "2px" }}>
+                          Saves target preference (live rental price-drop alerts not yet active)
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 

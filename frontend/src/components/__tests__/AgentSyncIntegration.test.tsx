@@ -365,7 +365,8 @@ describe("Agent Confirmation -> MovieService -> SyncService Real Integration", (
       },
       OWNER
     );
-    await waitFor(() => expect(syncService.getStatus().state).toBe("synced"));
+    await waitFor(() => expect(serverStore.get("movie_438631")?.watchFreeStreaming).toBe(true));
+    await syncService.waitForIdle();
     const finalMovie = await db.movies.get([OWNER, "movie_438631"]);
     expect(finalMovie?.watchFreeStreaming).toBe(true);
     expect(finalMovie?.targetRentalPrice).toBe(3);

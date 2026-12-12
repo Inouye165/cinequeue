@@ -30,7 +30,7 @@ const SUGGESTIONS = [
   "⭐️ What movies have I rated?",
   "🎬 Recommend a free movie to stream",
   "What updates do I have on my monitored shows?",
-  "Notify me when Oppenheimer drops under $4 to rent",
+  "Save a $4 rental price target for Oppenheimer",
 ];
 
 
@@ -532,7 +532,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 ) : messages.length === 0 ? (
                   <div className="agent-empty-chat">
                     <p className="empty-title">👋 Hello! I'm your Cinequeue AI Agent.</p>
-                    <p>I monitor your shows, track price drops, and remember your taste!</p>
+                    <p>I monitor your shows, track upcoming releases, save rental price targets, and remember your taste!</p>
                     <div className="suggestions-prompt">Try asking:</div>
                     <div className="suggestions-list">
                       {SUGGESTIONS.map((s, idx) => (
@@ -876,8 +876,8 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                     onChange={(e) => setSettings((prev) => ({ ...prev, track_price_drops: e.target.checked }))}
                   />
                   <div className="toggle-text">
-                    <span className="toggle-label">🏷️ Rental Price Drop Alerts</span>
-                    <span className="toggle-sub">Detect dollar price targets in chat and notify you when rental prices drop</span>
+                    <span className="toggle-label">🏷️ Save Rental Price Targets</span>
+                    <span className="toggle-sub">Detect dollar price targets in chat and save them as preferences (live rental price-drop alerts are not connected to a pricing feed)</span>
                   </div>
                 </label>
 
