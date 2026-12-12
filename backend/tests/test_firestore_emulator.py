@@ -184,3 +184,46 @@ def test_emulator_sync_receipt_idempotency_conflict_and_batched_clear_all(emu_re
     assert emu_repo.sync_snapshot("emu_big") == []
     assert emu_repo.get_agent_settings("emu_big")["location"] == "Boston"
     assert len(emu_repo.list_chat_messages("emu_big")) == 1
+
+
+@pytest.mark.asyncio
+async def test_emulator_agent_settings_track_price_drops_isolation_and_enforcement(emu_repo):
+    from unittest.mock import AsyncMock, patch
+    from app.services.agent_service import AiAgentService
+
+    emu_repo.save_agent_settings("emu_u1", {"track_price_drops": False})
+    emu_repo.save_agent_settings("emu_u2", {"track_price_drops": True})
+    emu_repo.add_item("emu_u1", "movie", 438631, "Dune", None, None, status="following", target_rental_price=3.0)
+
+    assert emu_repo.get_agent_settings("emu_u1")["track_price_drops"] is False
+    assert emu_repo.get_agent_settings("emu_u2")["track_price_drops"] is True
+
+    mock_tmdb = AsyncMock()
+    mock_tmdb.search = AsyncMock(return_value=[{
+        "id": 872585,
+        "title": "Oppenheimer",
+        "media_type": "movie",
+        "release_date": "2023-07-19",
+        "poster_path": "/opp.jpg",
+    }])
+
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        disabled_prop = await AiAgentService.process_chat(
+            "emu_u1", "Save a $4 rental price target for Oppenheimer", emu_repo, mock_tmdb, propose_actions=True
+        )
+        disabled_legacy = await AiAgentService.process_chat(
+            "emu_u1", "Set a rental price target for Oppenheimer to $4", emu_repo, mock_tmdb, propose_actions=False
+        )
+        enabled_prop = await AiAgentService.process_chat(
+            "emu_u2", "Save a $4 rental price target for Oppenheimer", emu_repo, mock_tmdb, propose_actions=True
+        )
+
+    assert disabled_prop["proposed_actions"] == []
+    assert disabled_legacy["actions_taken"] == []
+    assert "disabled" in disabled_prop["message"]["content"].lower()
+    assert emu_repo.get_item("emu_u1", "movie", 872585) is None
+    assert emu_repo.get_item("emu_u1", "movie", 438631)["target_rental_price"] == 3.0
+
+    assert len(enabled_prop["proposed_actions"]) == 1
+    assert enabled_prop["proposed_actions"][0]["title"] == "Oppenheimer"
+    assert enabled_prop["proposed_actions"][0]["target_rental_price"] == 4.0

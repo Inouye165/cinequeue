@@ -319,6 +319,68 @@ def _is_valid_briefing_text(text: str | None) -> bool:
     return True
 
 
+@dataclass
+class MonitoringIntent:
+    """Structured result from parsing queue/monitoring and rental price target intents."""
+
+    title: str | None = None
+    target_price: float | None = None
+    has_price_request: bool = False
+    invalid_price_raw: str | None = None
+    wants_monitoring: bool = False
+    is_price_only_request: bool = False
+    wants_queue_explicit: bool = False
+
+
+_IGNORED_MONITORING_TITLES = {
+    "a",
+    "an",
+    "the",
+    "for",
+    "to",
+    "on",
+    "in",
+    "of",
+    "at",
+    "under",
+    "below",
+    "my shows",
+    "my queue",
+    "monitored shows",
+    "my monitored shows",
+    "updates",
+    "watchlist",
+    "queue",
+    "list",
+    "rental",
+    "rental price",
+    "the rental price",
+    "rental target",
+    "rental price target",
+    "price",
+    "price target",
+    "target",
+    "alert",
+    "it",
+    "this",
+    "that",
+    "them",
+    "those",
+    "these",
+    "movie",
+    "show",
+    "film",
+    "title",
+    "the movie",
+    "the show",
+    "the film",
+    "a movie",
+    "a show",
+    "someone",
+    "something",
+}
+
+
 class AiAgentService:
     @staticmethod
     async def generate_movie_quiz(
@@ -705,12 +767,18 @@ class AiAgentService:
         history = repo.list_chat_messages(user_id, limit=20)
         repo.add_chat_message(user_id, "user", user_message)
         allow_implicit_add = bool(settings.get("auto_add_mentioned", True))
+        allow_price_targets = bool(settings.get("track_price_drops", True))
 
         actions_taken = []
         proposed_actions: list[dict[str, Any]] = []
         context_notes: list[str] = []
         msg_lower = user_message.lower().strip()
         user_items = repo.list_items(user_id)
+        rated_summary_list: list[dict[str, Any]] | None = None
+        monitored_summary_list: list[dict[str, Any]] | None = None
+        price_targets_disabled_notice = False
+        invalid_price_notice: str | None = None
+        price_missing_title_notice = False
 
         # Handle 5-movie quiz request
         if any(phrase in msg_lower for phrase in [
@@ -729,6 +797,7 @@ class AiAgentService:
             "list my ratings", "movies i rated", "rated movies", "my rated movies"
         ]):
             rated_list = repo.list_rated_movies(user_id)
+            rated_summary_list = rated_list
             if rated_list:
                 r_summary = "; ".join([f"{m['title']} ({m['rating']}/5 stars)" for m in rated_list[:5]])
                 context_notes.append(f"User Ratings List Action: User has rated {len(rated_list)} titles: {r_summary}. Summarize these ratings conversationally.")
@@ -749,7 +818,35 @@ class AiAgentService:
 
         # Extract intent titles first to check for explicit movie/series names
         rate_title, rating_val = AiAgentService._extract_rating_action(user_message)
-        ext_title, target_price = AiAgentService._extract_title_and_price(user_message, allow_implicit=allow_implicit_add)
+        monitoring_intent = AiAgentService._parse_monitoring_and_price_intent(
+            user_message,
+            allow_implicit=allow_implicit_add,
+        )
+        ext_title = monitoring_intent.title
+        target_price = monitoring_intent.target_price
+        if monitoring_intent.has_price_request and not allow_price_targets:
+            price_targets_disabled_notice = True
+            target_price = None
+            if monitoring_intent.is_price_only_request:
+                ext_title = None
+            context_notes.append(
+                "Rental Price Target Setting Disabled: The user's 'Save Rental Price Targets' preference (track_price_drops) is currently disabled. "
+                "Do NOT create, propose, or save any rental price target, and do NOT substitute an unpriced watchlist addition. "
+                "Explain plainly that saving rental price targets is disabled and can be enabled in AI Agent Settings under 'Save Rental Price Targets'. "
+                "Do NOT imply live rental price-drop alerts are active."
+            )
+        elif monitoring_intent.invalid_price_raw is not None:
+            invalid_price_notice = monitoring_intent.invalid_price_raw
+            target_price = None
+            if monitoring_intent.is_price_only_request:
+                ext_title = None
+            context_notes.append(
+                f"Invalid Rental Price Target ('{invalid_price_notice}'): Rental price targets must be a valid dollar amount between $0.01 and $999.99 with at most 2 decimal places. "
+                "Do NOT create, propose, or save this item without a valid target."
+            )
+        elif monitoring_intent.has_price_request and not ext_title:
+            price_missing_title_notice = True
+
         explicit_title_raw = rate_title or ext_title
         parsed_title, start_idx, end_idx, is_range = AiAgentService._parse_ordinal_range(explicit_title_raw) if explicit_title_raw else (None, None, None, False)
 
@@ -760,7 +857,11 @@ class AiAgentService:
         # 0. Intent Recognition: Conversational Context / Pronoun Action (ONLY if NO explicit title is named)
         has_pronoun_phrase = bool(re.search(r"\b(?:those|them|these|it|that|this|the remaining ones|those movies|the movies|all of them)\b", msg_lower))
         is_short_confirm = bool(re.search(r"^\s*(?:yes(?:\s+(?:add|rate))?|sure|do\s+it)\s*[.!]?\s*$", msg_lower))
-        is_pronoun_ref = not has_explicit_title and (has_pronoun_phrase or is_short_confirm)
+        suppress_pronoun_for_price = bool(
+            (price_targets_disabled_notice or invalid_price_notice or price_missing_title_notice)
+            and monitoring_intent.is_price_only_request
+        )
+        is_pronoun_ref = not has_explicit_title and not suppress_pronoun_for_price and (has_pronoun_phrase or is_short_confirm)
         if is_pronoun_ref and history:
             recent_titles = AiAgentService._extract_titles_from_recent_history(history)
             if recent_titles:
@@ -1154,17 +1255,31 @@ class AiAgentService:
                         context_notes.append(f"Status Update Action Executed: {act_desc}.")
 
         # 4. Intent Recognition: Auto-Monitoring / Add to Queue Execution
-        ext_title, target_price = AiAgentService._extract_title_and_price(user_message, allow_implicit=allow_implicit_add)
-        wants_monitoring = target_price is not None or bool(
-            re.search(r"\b(?:monitor(?:ing)?|track|follow|notify|alert|let\s+me\s+know)\b", msg_lower)
+        block_price_only_fallback = (
+            (price_targets_disabled_notice or invalid_price_notice is not None)
+            and monitoring_intent.is_price_only_request
         )
-        wants_queue_explicit = bool(re.search(r"\b(?:to|in|into|on)\s+(?:my\s+)?(?:queue|watchlist)\b", msg_lower))
-        desired_status = "following" if (target_price is not None or (wants_monitoring and not wants_queue_explicit)) else "queue"
-        prior_single = [
-            a for a in (actions_taken + proposed_actions)
-            if a.get("action") in {"rate_movie", "update_status"} and a.get("tmdb_id") and a.get("title")
-        ]
-        resolved_prior = prior_single[0] if (wants_monitoring and not ext_title and len(prior_single) == 1) else None
+        suppress_price_for_prior = price_targets_disabled_notice or invalid_price_notice is not None
+        wants_explicit_queue_add = monitoring_intent.wants_queue_explicit or bool(
+            re.search(r"\b(?:to|in|into|on)\s+(?:my\s+)?(?:queue|watchlist)\b", msg_lower)
+        )
+        if block_price_only_fallback:
+            wants_monitoring = False
+            desired_status = "queue"
+            resolved_prior = None
+            ext_title = None
+            target_price = None
+        else:
+            wants_monitoring = target_price is not None or (
+                not suppress_price_for_prior
+                and bool(re.search(r"\b(?:monitor(?:ing)?|track|follow|notify|alert|let\s+me\s+know)\b", msg_lower))
+            )
+            desired_status = "following" if (target_price is not None or (wants_monitoring and not wants_explicit_queue_add)) else "queue"
+            prior_single = [
+                a for a in (actions_taken + proposed_actions)
+                if a.get("action") in {"rate_movie", "update_status"} and a.get("tmdb_id") and a.get("title")
+            ]
+            resolved_prior = prior_single[0] if (wants_monitoring and not ext_title and len(prior_single) == 1) else None
         target_match_title = (ext_title or (resolved_prior.get("title") if resolved_prior else "") or "").lower()
         blocking_types = (
             {"add_monitoring", "update_monitoring", "remove_item"}
@@ -1444,20 +1559,38 @@ class AiAgentService:
                 days = days_until(rel_date) if rel_date else None
                 days_desc = f" (Releasing in {days} days on {rel_date})" if days and days > 0 else (f" (Released {abs(days)} days ago on {rel_date})" if days and days < 0 else (f" (Releasing TODAY {rel_date})" if days == 0 else f" (Release date: {rel_date})"))
                 context_notes.append(f"Title Information: User asked about '{t_title}'. Item IS in user's queue. Status: {status_str}{days_desc}.")
-            elif tmdb:
-                try:
-                    res = await tmdb.search(title_query)
-                    if res:
-                        best = res[0]
-                        t_title = best.get("title") or best.get("name")
-                        rel_date = best.get("release_date")
-                        media_type = best.get("media_type", "movie")
-                        rel_str = f" ({rel_date})" if rel_date else ""
-                        context_notes.append(f"Title Information: User asked about '{t_title}'. Found on TMDB: '{t_title}' ({media_type}{rel_str}). It is NOT currently in user's queue.")
-                    else:
-                        context_notes.append(f"Title Information: User asked about '{title_query}'. No matching show/movie found in user's queue or TMDB.")
-                except Exception as e:
-                    logger.warning(f"Error resolving title search for LLM context: {e}")
+            else:
+                matching_action = next(
+                    (
+                        a for a in (proposed_actions + actions_taken)
+                        if a.get("title")
+                        and (
+                            title_query.lower() in str(a.get("title", "")).lower()
+                            or str(a.get("title", "")).lower() in title_query.lower()
+                        )
+                    ),
+                    None,
+                )
+                if matching_action:
+                    t_title = matching_action.get("title")
+                    rel_date = matching_action.get("release_date")
+                    media_type = matching_action.get("media_type", "movie")
+                    rel_str = f" ({rel_date})" if rel_date else ""
+                    context_notes.append(f"Title Information: User asked about '{t_title}'. Found on TMDB: '{t_title}' ({media_type}{rel_str}). It is pending confirmation / NOT yet persisted in user's queue.")
+                elif tmdb:
+                    try:
+                        res = await tmdb.search(title_query)
+                        if res:
+                            best = res[0]
+                            t_title = best.get("title") or best.get("name")
+                            rel_date = best.get("release_date")
+                            media_type = best.get("media_type", "movie")
+                            rel_str = f" ({rel_date})" if rel_date else ""
+                            context_notes.append(f"Title Information: User asked about '{t_title}'. Found on TMDB: '{t_title}' ({media_type}{rel_str}). It is NOT currently in user's queue.")
+                        else:
+                            context_notes.append(f"Title Information: User asked about '{title_query}'. No matching show/movie found in user's queue or TMDB.")
+                    except Exception as e:
+                        logger.warning(f"Error resolving title search for LLM context: {e}")
 
         # Recommendation request context lookup
         recommend_keywords = ["recommend", "suggest", "what to watch", "what should i watch", "movie idea", "show idea", "something like"]
@@ -1471,6 +1604,7 @@ class AiAgentService:
         # Queue summary context lookup
         queue_summary_keywords = ["my queue", "my list", "all updates", "monitored shows", "what updates", "show list", "monitoring", "upcoming"]
         if any(k in msg_lower for k in queue_summary_keywords):
+            monitored_summary_list = monitored
             if monitored:
                 m_titles = [f"{i['title']} ({i.get('status', 'queue')})" for i in monitored[:10]]
                 context_notes.append(f"Monitored Queue Items:\n" + "\n".join([f"- {t}" for t in m_titles]))
@@ -1531,6 +1665,11 @@ class AiAgentService:
                 actions=actions_taken,
                 title_query=title_query,
                 proposed_actions=proposed_actions,
+                price_targets_disabled=price_targets_disabled_notice,
+                invalid_price_raw=invalid_price_notice,
+                price_missing_title=price_missing_title_notice,
+                rated_list=rated_summary_list,
+                monitored_items=monitored_summary_list,
             )
 
         # Save assistant message
@@ -1667,6 +1806,13 @@ class AiAgentService:
         if any(k in msg_lower for k in ["remove", "delete", "unrate", "clear"]) or any(q in msg_lower for q in ["show my", "list my", "what movies have i", "my ratings"]):
             return None, None
 
+        # Price-target commands using "log" (e.g. "Log a $4 rental price target for Oppenheimer") without rating words are NOT ratings
+        if (
+            any(k in msg_lower for k in ["rental", "price target", "target", "$", "dollar"])
+            and not any(k in msg_lower for k in ["star", "stars", "rate", "rated", "rating", "watched", "seen"])
+        ):
+            return None, None
+
         has_rate_intent = any(k in msg_lower for k in [
             "watched", "rating", "rated", "rate", "stars", "star", "seen", "log"
         ])
@@ -1689,14 +1835,25 @@ class AiAgentService:
                     break
 
         if rating is None:
-            if any(p in msg_lower for p in ["watched list", "rated movies", "log rating", "rate movie", "rated list", "list of rated", "watched"]):
+            if any(p in msg_lower for p in [
+                "watched list",
+                "movies ive watched",
+                "movies i've watched",
+                "rated movies",
+                "log rating",
+                "rate movie",
+                "rated list",
+                "list of rated",
+            ]):
                 rating = 5
+            else:
+                return None, None
 
         if rating is not None:
             rating = max(1, min(5, rating))
 
         title_str = re.sub(
-            r"\s+and\s+(?:monitor|track|follow|add\s+(?:it|them|this|that)\s+to|notify|alert|let\s+me\s+know|mark|set\s+status|change\s+status)\b.*$",
+            r"\s+and\s+(?:monitor|track|follow|add\s+(?:it|them|this|that)\s+to|notify|alert|let\s+me\s+know|mark|set\s+status|change\s+status|save\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:\$|\d|rental|price|target)|set\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:\$|\d|rental|price|target)|update\s+(?:the\s+)?(?:rental|price|target))\b.*$",
             "",
             clean_text,
             flags=re.IGNORECASE,
@@ -1839,6 +1996,51 @@ class AiAgentService:
 
 
     @staticmethod
+    def _clean_extracted_title(raw: str | None) -> str | None:
+        """Normalize an extracted movie/show title while keeping title numbers, subtitles, and abbreviations."""
+        if not raw:
+            return None
+        cleaned = raw.strip()
+        cleaned = cleaned.strip('"\'“”‘’')
+        cleaned = re.sub(r"[!?,;]+$", "", cleaned).strip()
+        # Preserve abbreviation periods like "E.T." while trimming sentence-ending periods like "Oppenheimer."
+        if cleaned.endswith(".") and not re.search(r"(?:^|[\s.])(?:[A-Za-z]\.){2,}$", cleaned):
+            cleaned = cleaned.rstrip(".").strip()
+        cleaned = cleaned.strip('"\'“”‘’')
+        cleaned = re.sub(
+            r"\s+(?:to|for|under|below|at|of|on|in|drops|and)$",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned = re.sub(r"^(?:the\s+movie|the\s+show|the\s+film)\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if not cleaned or len(cleaned) <= 1:
+            return None
+        if not re.search(r"[A-Za-z0-9]", cleaned):
+            return None
+        # Reject bare monetary strings, never valid numeric titles like "1917" or "300"
+        if re.match(r"^-?\$\s*-?\d+(?:\.\d+)?$", cleaned) or re.match(r"^-?\d+(?:\.\d+)?\s*dollars?$", cleaned, re.IGNORECASE):
+            return None
+        if cleaned.lower() in _IGNORED_MONITORING_TITLES:
+            return None
+        return cleaned
+
+    @staticmethod
+    def _parse_price_token(raw_money: str) -> tuple[float | None, str | None]:
+        """Parse and validate a dollar expression against canonical cent bounds ($0.01..$999.99)."""
+        from app.sync_protocol import normalize_rental_price
+
+        cleaned = raw_money.strip()
+        cleaned = re.sub(r"\bdollars?\b", "", cleaned, flags=re.IGNORECASE).strip()
+        num_str = cleaned.replace("$", "").replace(" ", "")
+        if num_str.startswith("--"):
+            num_str = num_str[2:]
+        try:
+            return normalize_rental_price(num_str), None
+        except ValueError:
+            return None, num_str or raw_money.strip()
+
+    @staticmethod
     def _extract_clear_price_target(text: str) -> str | None:
         """Extract movie title when user requests clearing/removing a rental price target or alert."""
         clean_text = text.strip()
@@ -1848,60 +2050,200 @@ class AiAgentService:
         if not any(k in msg_lower for k in ["price", "alert", "target"]):
             return None
         patterns = [
-            r"^(?:please\s+)?(?:clear|remove|delete|stop|disable|cancel|turn\s+off)\s+(?:the\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert|monitoring)\s+(?:for|on|of)\s+['\"]?([^'.\"$\n]+?)['\"]?$",
-            r"^(?:please\s+)?(?:clear|remove|delete|stop|disable|cancel)\s+['\"]?([^'.\"$\n]+?)['\"]?(?:'s)?\s+(?:rental\s+)?(?:price\s+)?(?:target|alert)$",
+            r"^(?:please\s+)?(?:clear|remove|delete|stop|disable|cancel|turn\s+off)\s+(?:the\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert|monitoring)\s+(?:for|on|of)\s+['\"]?([^$\n]+?)['\"]?$",
+            r"^(?:please\s+)?(?:clear|remove|delete|stop|disable|cancel)\s+['\"]?([^$\n]+?)['\"]?(?:'s|’s)?\s+(?:rental\s+)?(?:price\s+)?(?:target|alert)[.!?]?$",
         ]
         for pat in patterns:
             m = re.search(pat, clean_text, re.IGNORECASE)
             if m:
-                extracted = m.group(1).strip(' ,.-"\'')
-                if extracted and len(extracted) > 1:
+                extracted = AiAgentService._clean_extracted_title(m.group(1))
+                if extracted:
                     return extracted
         return None
 
     @staticmethod
+    def _parse_monitoring_and_price_intent(text: str, allow_implicit: bool = True) -> MonitoringIntent:
+        """Parse explicit queue/monitoring requests and structured rental price targets cleanly."""
+        clean_text = text.strip()
+        money_pat = r"(?:-\s*\$\s*-?\d+(?:\.\d+)?|\$\s*-?\d+(?:\.\d+)?|-?\d+(?:\.\d+)?\s*dollars?)(?!\s*(?:million|billion|thousand|[kmb]\b))"
+        money_or_num_pat = rf"(?:{money_pat}|-?\d+(?:\.\d+)?(?!\s*(?:million|billion|thousand|[kmb]\b)))"
+
+        price_patterns: list[tuple[str, bool]] = [
+            # 1) "Save a $4 rental price target for Oppenheimer" / "Save a $2.50 rental target for Dune: Part Two"
+            (
+                rf"\b(?:save|set|update|add|create|keep|record|log|put|track)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?P<price>{money_pat})\s+(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold|goal|preference)\s+(?:for|on|of)\s+(?P<title>[^$\n]+?)\s*$",
+                False,
+            ),
+            # 2) "Save a rental price target of $4 for Oppenheimer."
+            (
+                rf"\b(?:save|set|update|add|create|keep|record|log|put|track)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold|goal|preference)\s+(?:of|at|to|under|below|for)\s+(?P<price>{money_pat})\s+(?:for|on|of)\s+(?P<title>[^$\n]+?)\s*$",
+                False,
+            ),
+            # 3) "Set a rental price target for Oppenheimer to $4" / "Set a rental target for 2001: A Space Odyssey at $4.50"
+            (
+                rf"\b(?:save|set|update|add|create|keep|record|log|put|track)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold|goal|preference)\s+(?:for|on|of)\s+(?P<title>[^$\n]+?)\s+(?:to|at|under|below|of)\s+(?P<price>{money_or_num_pat})\s*[.!?]?\s*$",
+                False,
+            ),
+            # 4) "Update Dr. Strangelove's rental price target to $3.00"
+            (
+                rf"\b(?:save|set|update|change)\s+(?P<title>[^$\n]+?)(?:'s|’s)\s+(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold)\s+(?:to|at|under|below)\s+(?P<price>{money_or_num_pat})\s*[.!?]?\s*$",
+                False,
+            ),
+            # 5) "Monitor Dune for under $3" / "Monitor The Godfather: Part II when rental price drops below 3.25"
+            (
+                rf"\b(?:add|track|monitor|follow|watch|enter|put|insert|save|log)\s+(?:the\s+(?:movie|show|film)\s+)?(?P<title>[^$\n]+?)\s+(?:(?:and\s+)?(?:let\s+me\s+know|notify\s+me|alert\s+me|tell\s+me)\s+(?:when|if)\s+(?:the\s+)?(?:rental\s+)?(?:price\s+)?(?:drops|falls|goes|is)|(?:when|if)\s+(?:the\s+)?(?:rental\s+)?(?:price\s+)?(?:drops|falls|goes|is)|(?:when|if)\s+it\s+(?:drops|falls|goes|rents|is)|(?:for\s+)?(?:under|below|less\s+than|at\s+or\s+below)|for\s+(?={money_pat}))\s*(?:below|under|to|at|for|less\s+than|at\s+or\s+below)?\s*(?P<price>{money_or_num_pat})\b",
+                False,
+            ),
+            # 6) "Notify me when Beetlejuice Beetlejuice drops under $3 to rent"
+            (
+                rf"\b(?:notify|alert|tell|let)\s+me\s+(?:know\s+)?(?:when|if)\s+(?:the\s+(?:movie|show|film)\s+)?(?P<title>[^$\n]+?)\s+(?:(?:rental\s+)?(?:price\s+)?)?(?:drops|falls|goes|is|rents|becomes\s+available|to\s+rent)\s+(?:to\s+rent\s+)?(?:for\s+)?(?:below|under|to|at|less\s+than|at\s+or\s+below)?\s*(?P<price>{money_or_num_pat})\b",
+                False,
+            ),
+        ]
+
+        captured_price: float | None = None
+        captured_invalid_price: str | None = None
+        captured_price_request = False
+
+        for pat, _ in price_patterns:
+            m = re.search(pat, clean_text, re.IGNORECASE)
+            if not m:
+                continue
+            raw_title = m.group("title")
+            queue_suffix = re.search(
+                r"\s+(?:to|into|in|on)\s+(?:my\s+)?(?:monitor\s+|watch\s*)?(?:list|queue|monitoring|watchlist)\s*$",
+                raw_title,
+                re.IGNORECASE,
+            )
+            wants_queue_explicit = bool(queue_suffix)
+            if queue_suffix:
+                raw_title = raw_title[: queue_suffix.start()]
+            parsed_price, invalid_raw = AiAgentService._parse_price_token(m.group("price"))
+            captured_price_request = True
+            captured_price = parsed_price
+            captured_invalid_price = invalid_raw
+            cleaned_title = AiAgentService._clean_extracted_title(raw_title)
+            if cleaned_title:
+                return MonitoringIntent(
+                    title=cleaned_title,
+                    target_price=parsed_price,
+                    has_price_request=True,
+                    invalid_price_raw=invalid_raw,
+                    wants_monitoring=True,
+                    is_price_only_request=not wants_queue_explicit,
+                    wants_queue_explicit=wants_queue_explicit,
+                )
+
+        # Standalone price-target request missing a title (or trailing clause alongside an explicit queue add)
+        if not captured_price_request:
+            clause_patterns = [
+                rf"\b(?:save|set|update|add|create|keep|record|log|put|track)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?P<price>{money_pat})\s+(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold|goal|preference)\b",
+                rf"\b(?:save|set|update|add|create|keep|record|log|put|track)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert|cap|limit|threshold|goal|preference)(?:\s+(?:of|at|to|under|below)\s+(?P<price>{money_or_num_pat}))?(?:\s+(?:for|on|of)\b)?",
+            ]
+            for cp in clause_patterns:
+                cm = re.search(cp, clean_text, re.IGNORECASE)
+                if cm:
+                    captured_price_request = True
+                    p_txt = cm.groupdict().get("price")
+                    if p_txt:
+                        captured_price, captured_invalid_price = AiAgentService._parse_price_token(p_txt)
+                    break
+
+        # Non-price explicit queue / monitoring additions
+        queue_match = re.search(
+            r"\b(?:add|track|monitor|follow|enter|put|insert|save|log)\s+(?:the\s+(?:movie|show|film)\s+)?(?P<title>[^$\n]+?)\s+(?:to|into|in|on)\s+(?:my\s+)?(?:monitor\s+|watch\s*)?(?:list|queue|monitoring|watchlist)\b",
+            clean_text,
+            re.IGNORECASE,
+        )
+        if queue_match:
+            q_title = AiAgentService._clean_extracted_title(queue_match.group("title"))
+            if q_title:
+                return MonitoringIntent(
+                    title=q_title,
+                    target_price=captured_price,
+                    has_price_request=captured_price_request,
+                    invalid_price_raw=captured_invalid_price,
+                    wants_monitoring=captured_price_request or bool(
+                        re.search(r"\b(?:monitor|track|follow|notify|alert)\b", clean_text, re.IGNORECASE)
+                    ),
+                    is_price_only_request=False,
+                    wants_queue_explicit=True,
+                )
+
+        if not captured_price_request:
+            notify_no_price = re.search(
+                r"\b(?:notify|alert|tell)\s+me\s+when\s+(?:the\s+(?:movie|show|film)\s+)?(?P<title>[^$\n]+?)\s*(?:drops|is|available|releases|comes\s+out|$)",
+                clean_text,
+                re.IGNORECASE,
+            )
+            if notify_no_price:
+                n_title = AiAgentService._clean_extracted_title(notify_no_price.group("title"))
+                if n_title:
+                    return MonitoringIntent(
+                        title=n_title,
+                        wants_monitoring=True,
+                        is_price_only_request=False,
+                    )
+
+            looks_like_price_phrase = bool(
+                re.search(r"\b(?:rental|price|target|alert|dollars?)\b|\$", clean_text, re.IGNORECASE)
+            )
+            if not looks_like_price_phrase:
+                bare_match = re.search(
+                    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(?:add|track|monitor|follow|enter|put|insert|save|log)\s+(?:the\s+(?:movie|show|film)\s+)?(?P<title>[^$\n]+?)$",
+                    clean_text,
+                    re.IGNORECASE,
+                )
+                if bare_match:
+                    b_title = AiAgentService._clean_extracted_title(bare_match.group("title"))
+                    if b_title:
+                        return MonitoringIntent(
+                            title=b_title,
+                            wants_monitoring=bool(
+                                re.search(r"\b(?:monitor|track|follow)\b", clean_text, re.IGNORECASE)
+                            ),
+                            is_price_only_request=False,
+                        )
+
+        if allow_implicit:
+            implicit_patterns = [
+                rf"\b(?:waiting|wait|looking)\s+for\s+(?:the\s+movie\s+|the\s+show\s+)?(?P<title>[^$\n]+?)\s*(?:to\s+(?:come\s+out|come|air|drop|rent|release)|(?:under|below)\s+(?P<price>{money_or_num_pat})|$)",
+                r"\b(?:waiting\s+for)\s+(?P<title>[^$\n]+?)$",
+                rf"\b(?:can't|cant)\s+wait\s+for\s+(?P<title>[^$\n]+?)\s*(?:to\s+drop|to\s+rent|(?:under|below)\s+(?P<price>{money_or_num_pat})|$)",
+            ]
+            for ip in implicit_patterns:
+                im = re.search(ip, clean_text, re.IGNORECASE)
+                if not im:
+                    continue
+                raw_p = im.groupdict().get("price")
+                if raw_p:
+                    captured_price_request = True
+                    captured_price, captured_invalid_price = AiAgentService._parse_price_token(raw_p)
+                i_title = AiAgentService._clean_extracted_title(im.group("title"))
+                if i_title:
+                    return MonitoringIntent(
+                        title=i_title,
+                        target_price=captured_price,
+                        has_price_request=captured_price_request,
+                        invalid_price_raw=captured_invalid_price,
+                        wants_monitoring=True,
+                        is_price_only_request=captured_price_request,
+                    )
+
+        return MonitoringIntent(
+            title=None,
+            target_price=captured_price,
+            has_price_request=captured_price_request,
+            invalid_price_raw=captured_invalid_price,
+            wants_monitoring=captured_price_request,
+            is_price_only_request=captured_price_request,
+        )
+
+    @staticmethod
     def _extract_title_and_price(text: str, allow_implicit: bool = True) -> tuple[str | None, float | None]:
         """Extract title and optional target price from user prompt."""
-        from app.sync_protocol import normalize_rental_price
-
-        price_match = re.search(
-            r'(?:\$|(?:\b(?:below|under|less\s+than|at\s+or\s+below|drops\s+to|to\s+rent\s+(?:for|under))\s+\$?))(\d+(?:\.\d{1,4})?)',
-            text,
-            re.IGNORECASE,
-        ) or re.search(r'\b(\d+(?:\.\d{1,2})?)\s*dollars?\b', text, re.IGNORECASE)
-        target_price: float | None = None
-        if price_match:
-            try:
-                target_price = normalize_rental_price(price_match.group(1))
-            except ValueError:
-                target_price = None
-
-        explicit_patterns = [
-            r"(?:set|update)\s+(?:a\s+)?(?:rental\s+)?(?:price\s+)?(?:target|alert)\s+(?:for|on)\s+['\"]?([^'.\"$\n]+?)['\"]?\s+(?:to|at|under|below)\b",
-            r"(?:add|track|monitor|follow|enter|put|insert|save|log)\s+['\"]?([^'.\"$\n]+?)['\"]?\s+(?:to|into|in|on)\s+(?:my\s+)?(?:monitor\s+|watch\s*)?(?:list|queue|monitoring|watchlist)",
-            r"(?:add|track|monitor|follow|enter|put|insert|save|log)\s+['\"]?([^'.\"$\n]+?)['\"]?\s+(?:and\s+(?:let\s+me\s+know|notify\s+me|alert\s+me|tell\s+me)|when\s+(?:the\s+)?(?:rental\s+)?price|when\s+it\s+drops|if\s+it\s+drops|for\s+under|under\s+\$|below\s+\$)",
-            r"(?:notify|alert|tell)\s+me\s+when\s+(?:the\s+movie\s+|the\s+show\s+)?['\"]?([^'.\"$\n]+?)['\"]?\s*(?:drops|is|available|to\s+rent|under|below|\$|$)",
-            r"(?:add|track|monitor|enter|put|insert|save|log)\s+['\"]?([^'.\"$\n]+?)['\"]?$",
-        ]
-        implicit_patterns = [
-            r"(?:waiting|wait|looking)\s+for\s+(?:the\s+movie\s+|the\s+show\s+)?['\"]?([^'.\"$\n]+?)['\"]?\s*(?:to\s+(?:come|air|drop|rent|release)|under|below|\$|$)",
-            r"(?:waiting\s+for)\s+['\"]?([^'.\"$\n]+?)['\"]?$",
-            r"(?:can't|cant)\s+wait\s+for\s+['\"]?([^'.\"$\n]+?)['\"]?\s*(?:to\s+drop|to\s+rent|under|below|\$|$)",
-        ]
-        patterns = explicit_patterns + (implicit_patterns if allow_implicit else [])
-        for p in patterns:
-            m = re.search(p, text.strip(), re.IGNORECASE)
-            if m:
-                extracted = m.group(1).strip()
-                extracted = re.sub(r'\s+(?:to|for|under|below|on|in|drops|and)$', '', extracted, flags=re.IGNORECASE).strip()
-                if (
-                    extracted
-                    and len(extracted) > 1
-                    and extracted.lower() not in {"my shows", "my queue", "monitored shows", "updates", "watchlist", "list", "rental price", "the rental price", "price", "it", "this", "that", "them", "the movie", "the show"}
-                ):
-                    return extracted, target_price
-
-        return None, target_price
+        intent = AiAgentService._parse_monitoring_and_price_intent(text, allow_implicit=allow_implicit)
+        return intent.title, intent.target_price
 
     @staticmethod
     def _extract_search_action(text: str) -> str | None:
@@ -1943,7 +2285,7 @@ class AiAgentService:
         is_owned = True if any(k in msg_lower for k in ["owned", "purchased", "bought", "have it on disc", "blu-ray", "dvd"]) else None
 
         title_str = re.sub(
-            r"\s+and\s+(?:rate|rating|give|monitor|track|follow|notify|alert|let\s+me\s+know)\b.*$",
+            r"\s+and\s+(?:rate|rating|give|monitor|track|follow|notify|alert|let\s+me\s+know|save\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:\$|\d|rental|price|target)|set\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:\$|\d|rental|price|target)|update\s+(?:the\s+)?(?:rental|price|target))\b.*$",
             "",
             clean_text,
             flags=re.IGNORECASE,
@@ -2580,31 +2922,83 @@ class AiAgentService:
         actions: list[dict[str, Any]],
         title_query: str | None = None,
         proposed_actions: list[dict[str, Any]] | None = None,
+        *,
+        price_targets_disabled: bool = False,
+        invalid_price_raw: str | None = None,
+        price_missing_title: bool = False,
+        rated_list: list[dict[str, Any]] | None = None,
+        monitored_items: list[dict[str, Any]] | None = None,
     ) -> str:
         """Generate brief, factual fallback response without fake jokes or artificial catchphrases."""
+        disabled_note = (
+            "Saving rental price targets is currently disabled. "
+            "Enable 'Save Rental Price Targets' in AI Agent Settings to save dollar target preferences "
+            "(live automated price-drop notifications are not yet active)."
+        )
+        invalid_price_note = (
+            f"Rental price target '{invalid_price_raw}' is not valid. "
+            "Please use a monetary value between $0.01 and $999.99 with at most two decimal places."
+            if invalid_price_raw is not None
+            else ""
+        )
+        missing_title_note = (
+            "Please include a movie or TV show title for that rental price target (for example: \"Save a $4 rental price target for Oppenheimer\")."
+        )
+
+        extra_notes: list[str] = []
+        if price_targets_disabled:
+            extra_notes.append(disabled_note)
+        elif invalid_price_raw is not None:
+            extra_notes.append(invalid_price_note)
+        elif price_missing_title and not proposed_actions and not actions:
+            extra_notes.append(missing_title_note)
+
         if not actions and proposed_actions:
             titles = [str(p.get("title") or "title") for p in proposed_actions[:3]]
             more = f" (+{len(proposed_actions) - 3} more)" if len(proposed_actions) > 3 else ""
-            return f"I found {', '.join(titles)}{more}. Please review and confirm in the dialog to save these changes."
+            base = f"I found {', '.join(titles)}{more}. Please review and confirm in the dialog to save these changes."
+            return f"{base} {' '.join(extra_notes)}".strip()
         if actions:
             t = actions[0].get("title", "the requested item")
             act = actions[0].get("action")
             if act == "rate_movie":
-                return f"I've logged your rating for '{t}'. The conversational service was unavailable, but your rating was saved."
+                base = f"I've logged your rating for '{t}'. The conversational service was unavailable, but your rating was saved."
             elif act == "add_monitoring":
-                return f"I added '{t}' to your queue. The conversational service was unavailable, but the queue update succeeded."
+                base = f"I added '{t}' to your queue. The conversational service was unavailable, but the queue update succeeded."
             elif act == "update_monitoring":
-                return f"I updated monitoring settings for '{t}'. The conversational service was unavailable, but the update succeeded."
+                base = f"I updated monitoring settings for '{t}'. The conversational service was unavailable, but the update succeeded."
             elif act == "remove_item":
-                return f"I removed '{t}' from your queue. The conversational service was unavailable, but the queue update succeeded."
+                base = f"I removed '{t}' from your queue. The conversational service was unavailable, but the queue update succeeded."
             elif act == "delete_rating":
-                return f"I deleted your rating for '{t}'. The conversational service was unavailable, but the update succeeded."
+                base = f"I deleted your rating for '{t}'. The conversational service was unavailable, but the update succeeded."
             elif act == "update_status":
-                return f"I updated the status for '{t}'. The conversational service was unavailable, but the update succeeded."
+                base = f"I updated the status for '{t}'. The conversational service was unavailable, but the update succeeded."
             elif act == "movie_search":
                 q = actions[0].get("query", "movies")
-                return f"I searched TMDB for '{q}'. The conversational service was unavailable, but your search results are displayed below."
-            return f"Action completed for '{t}'. The conversational service was unavailable."
+                base = f"I searched TMDB for '{q}'. The conversational service was unavailable, but your search results are displayed below."
+            elif act == "movie_quiz":
+                movies = actions[0].get("movies") or []
+                base = f"Here is your {len(movies)}-movie quiz! Rate any titles you've seen below."
+            elif act == "streaming_recommendation":
+                base = f"Recommended pick: '{t}' ({actions[0].get('details_text', 'streaming details')})."
+            else:
+                base = f"Action completed for '{t}'. The conversational service was unavailable."
+            return f"{base} {' '.join(extra_notes)}".strip()
+
+        if extra_notes:
+            return " ".join(extra_notes)
+
+        if rated_list is not None:
+            if rated_list:
+                summary = ", ".join(f"{m['title']} ({m.get('rating', 0)}/5)" for m in rated_list[:5])
+                return f"You have rated {len(rated_list)} title(s): {summary}."
+            return "You haven't logged ratings for any movies yet. You can rate movies from 1 to 5 stars to track your favorites!"
+
+        if monitored_items is not None:
+            if monitored_items:
+                summary = ", ".join(str(m.get("title") or "Untitled") for m in monitored_items[:8])
+                return f"You currently have {len(monitored_items)} monitored title(s) in your queue: {summary}."
+            return "You don't have any monitored titles in your queue right now."
 
         if title_query:
             return f"I checked for '{title_query}', but I couldn't reach the conversational service just now. Please check your queue or try again."
