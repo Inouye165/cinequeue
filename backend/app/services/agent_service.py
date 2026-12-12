@@ -835,6 +835,7 @@ class AiAgentService:
                                 "poster_path": p_path,
                                 "poster_url": poster_url(p_path) if p_path else None,
                                 "release_date": r_date,
+                                "status": "queue",
                             }
                             if propose_actions:
                                 proposed_actions.append(action_payload)
@@ -946,7 +947,8 @@ class AiAgentService:
                             except Exception as e:
                                 logger.warning(f"Error saving series rating for '{c_title}': {e}")
                 if rated_count > 0:
-                    repo.add_query_memory(user_id, user_message, title=rate_title)
+                    if not propose_actions:
+                        repo.add_query_memory(user_id, user_message, title=rate_title)
                     if propose_actions:
                         context_notes.append(f"Proposed Rating Actions Ready for Confirmation: Prepared {rated_count} movies in the '{search_title}' series at {rating_val or 5}/5 stars. Ask the user to confirm in the dialog; do NOT claim they have already been saved.")
                     else:
@@ -965,7 +967,6 @@ class AiAgentService:
                 }
                 if propose_actions:
                     proposed_actions.append(action_payload)
-                    repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
                     context_notes.append(f"Proposed Rating Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) at {rating_val or 5}/5 stars. Ask the user to confirm in the dialog; do NOT claim it has already been saved.")
                 else:
                     try:
@@ -1041,59 +1042,114 @@ class AiAgentService:
         # 2. Intent Recognition: Deletion Action (Remove rating or item)
         del_title, del_target = (None, None) if clear_price_title else AiAgentService._extract_delete_action(user_message)
         if del_title:
+            from app.models import poster_url
             if del_target == "rating":
                 rated = repo.list_rated_movies(user_id)
                 match_r = next((r for r in rated if del_title.lower() in (r.get("title") or "").lower()), None)
                 if match_r:
-                    repo.delete_rated_movie(user_id, match_r.get("media_type", "movie"), match_r["tmdb_id"])
-                    actions_taken.append({
+                    p_path = match_r.get("poster_path")
+                    action_payload = {
                         "action": "delete_rating",
                         "title": match_r["title"],
-                    })
-                    context_notes.append(f"Delete Action Executed: Deleted user rating for '{match_r['title']}'.")
+                        "media_type": match_r.get("media_type", "movie"),
+                        "tmdb_id": match_r["tmdb_id"],
+                        "poster_path": p_path,
+                        "poster_url": poster_url(p_path) if p_path else None,
+                        "release_date": match_r.get("release_date"),
+                        "destructive": True,
+                    }
+                    if propose_actions:
+                        proposed_actions.append(action_payload)
+                        context_notes.append(f"Proposed Delete Action Ready for Confirmation: Prepared to delete user rating for '{match_r['title']}'. Ask the user to confirm in the dialog; do NOT claim it has been deleted yet.")
+                    else:
+                        repo.delete_rated_movie(user_id, match_r.get("media_type", "movie"), match_r["tmdb_id"])
+                        actions_taken.append(action_payload)
+                        context_notes.append(f"Delete Action Executed: Deleted user rating for '{match_r['title']}'.")
             else:
                 items = repo.list_items(user_id)
                 match_i = next((i for i in items if del_title.lower() in (i.get("title") or "").lower()), None)
                 if match_i:
-                    repo.remove_item(user_id, match_i.get("media_type", "movie"), match_i["tmdb_id"])
-                    actions_taken.append({
+                    p_path = match_i.get("poster_path")
+                    action_payload = {
                         "action": "remove_item",
                         "title": match_i["title"],
-                    })
-                    context_notes.append(f"Remove Action Executed: Removed '{match_i['title']}' from queue.")
+                        "media_type": match_i.get("media_type", "movie"),
+                        "tmdb_id": match_i["tmdb_id"],
+                        "poster_path": p_path,
+                        "poster_url": poster_url(p_path) if p_path else None,
+                        "release_date": match_i.get("release_date"),
+                        "destructive": True,
+                    }
+                    if propose_actions:
+                        proposed_actions.append(action_payload)
+                        context_notes.append(f"Proposed Remove Action Ready for Confirmation: Prepared to remove '{match_i['title']}' from queue. Ask the user to confirm in the dialog; do NOT claim it has been removed yet.")
+                    else:
+                        repo.remove_item(user_id, match_i.get("media_type", "movie"), match_i["tmdb_id"])
+                        actions_taken.append(action_payload)
+                        context_notes.append(f"Remove Action Executed: Removed '{match_i['title']}' from queue.")
 
         # 3. Intent Recognition: Status & Ownership Update Action
         status_title, new_status, is_owned_flag = AiAgentService._extract_status_action(user_message)
-        if status_title and not any(a.get("action") == "rate_movie" for a in (actions_taken + proposed_actions)):
+        has_rate_action = any(a.get("action") == "rate_movie" for a in (actions_taken + proposed_actions))
+        allow_status_alongside_rate = is_owned_flag is not None or (new_status is not None and new_status != "watched")
+        if status_title and (not has_rate_action or allow_status_alongside_rate):
             items = repo.list_items(user_id)
             match_i = next((i for i in items if status_title.lower() in (i.get("title") or "").lower()), None)
             if match_i:
+                from app.models import poster_url
+                p_path = match_i.get("poster_path")
                 if new_status == "dropped":
-                    repo.remove_item(user_id, match_i["media_type"], match_i["tmdb_id"])
-                    actions_taken.append({
+                    action_payload = {
                         "action": "remove_item",
                         "title": match_i["title"],
-                    })
-                    context_notes.append(f"Remove Action Executed: Removed '{match_i['title']}' from queue.")
+                        "media_type": match_i.get("media_type", "movie"),
+                        "tmdb_id": match_i["tmdb_id"],
+                        "poster_path": p_path,
+                        "poster_url": poster_url(p_path) if p_path else None,
+                        "release_date": match_i.get("release_date"),
+                        "destructive": True,
+                    }
+                    if propose_actions:
+                        proposed_actions.append(action_payload)
+                        context_notes.append(f"Proposed Remove Action Ready for Confirmation: Prepared to remove '{match_i['title']}' from queue. Ask the user to confirm in the dialog; do NOT claim it has been removed yet.")
+                    else:
+                        repo.remove_item(user_id, match_i["media_type"], match_i["tmdb_id"])
+                        actions_taken.append(action_payload)
+                        context_notes.append(f"Remove Action Executed: Removed '{match_i['title']}' from queue.")
                 else:
-                    effective_status = "following" if new_status == "watching" else new_status
-                    repo.update_item(
-                        user_id,
-                        match_i["media_type"],
-                        match_i["tmdb_id"],
-                        status=effective_status,
-                        is_owned=is_owned_flag,
-                    )
+                    owned_format = AiAgentService._extract_owned_format(user_message) if is_owned_flag else None
+                    effective_status = "following" if new_status == "watching" else (new_status or ("library" if is_owned_flag else None))
                     act_desc = f"Updated status of '{match_i['title']}' to {effective_status or 'updated'}"
                     if is_owned_flag is True:
                         act_desc += " and marked as owned"
-                    actions_taken.append({
+                    action_payload = {
                         "action": "update_status",
                         "title": match_i["title"],
+                        "media_type": match_i.get("media_type", "movie"),
+                        "tmdb_id": match_i["tmdb_id"],
+                        "poster_path": p_path,
+                        "poster_url": poster_url(p_path) if p_path else None,
+                        "release_date": match_i.get("release_date"),
                         "status": effective_status,
                         "is_owned": is_owned_flag,
-                    })
-                    context_notes.append(f"Status Update Action Executed: {act_desc}.")
+                        "owned_format": owned_format,
+                        "destructive": False,
+                    }
+                    if propose_actions:
+                        proposed_actions.append(action_payload)
+                        context_notes.append(f"Proposed Status Update Ready for Confirmation: {act_desc}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
+                    else:
+                        update_kwargs: dict[str, Any] = {"status": effective_status, "is_owned": is_owned_flag}
+                        if owned_format is not None:
+                            update_kwargs["owned_format"] = owned_format
+                        repo.update_item(
+                            user_id,
+                            match_i["media_type"],
+                            match_i["tmdb_id"],
+                            **update_kwargs,
+                        )
+                        actions_taken.append(action_payload)
+                        context_notes.append(f"Status Update Action Executed: {act_desc}.")
 
         # 4. Intent Recognition: Auto-Monitoring / Add to Queue Execution
         ext_title, target_price = AiAgentService._extract_title_and_price(user_message, allow_implicit=allow_implicit_add)
@@ -1102,11 +1158,60 @@ class AiAgentService:
         )
         wants_queue_explicit = bool(re.search(r"\b(?:to|in|into|on)\s+(?:my\s+)?(?:queue|watchlist)\b", msg_lower))
         desired_status = "following" if (target_price is not None or (wants_monitoring and not wants_queue_explicit)) else "queue"
-        already_acted = any(
-            (a.get("title") or "").lower() in (ext_title or "").lower() or (ext_title or "").lower() in (a.get("title") or "").lower()
+        prior_single = [
+            a for a in (actions_taken + proposed_actions)
+            if a.get("action") in {"rate_movie", "update_status"} and a.get("tmdb_id") and a.get("title")
+        ]
+        resolved_prior = prior_single[0] if (wants_monitoring and not ext_title and len(prior_single) == 1) else None
+        target_match_title = (ext_title or (resolved_prior.get("title") if resolved_prior else "") or "").lower()
+        blocking_types = (
+            {"add_monitoring", "update_monitoring", "remove_item"}
+            if wants_monitoring
+            else {"rate_movie", "add_monitoring", "update_monitoring", "update_status", "delete_rating", "remove_item"}
+        )
+        already_acted = bool(target_match_title) and any(
+            a.get("action") in blocking_types
+            and (
+                (a.get("title") or "").lower() in target_match_title
+                or target_match_title in (a.get("title") or "").lower()
+            )
             for a in (actions_taken + proposed_actions)
-        ) or (rate_title and ext_title and rate_title.lower() in ext_title.lower())
-        if ext_title and tmdb and not already_acted and not clear_price_title:
+        )
+        if not wants_monitoring and rate_title and ext_title and rate_title.lower() in ext_title.lower():
+            already_acted = True
+        if resolved_prior and not already_acted and not clear_price_title:
+            action_payload = {
+                "action": "add_monitoring",
+                "title": resolved_prior["title"],
+                "media_type": resolved_prior.get("media_type", "movie"),
+                "tmdb_id": resolved_prior["tmdb_id"],
+                "poster_path": resolved_prior.get("poster_path"),
+                "poster_url": resolved_prior.get("poster_url"),
+                "release_date": resolved_prior.get("release_date"),
+                "status": desired_status,
+                "target_rental_price": target_price,
+            }
+            if propose_actions:
+                proposed_actions.append(action_payload)
+                context_notes.append(f"Proposed Monitoring Action Ready for Confirmation: Prepared '{resolved_prior['title']}' for {desired_status}. Ask the user to confirm in the dialog; do NOT claim it has been saved yet.")
+            else:
+                try:
+                    repo.add_item(
+                        user_id=user_id,
+                        media_type=action_payload["media_type"],
+                        tmdb_id=action_payload["tmdb_id"],
+                        title=action_payload["title"],
+                        poster_path=action_payload["poster_path"],
+                        release_date=action_payload["release_date"],
+                        status=desired_status,
+                        target_rental_price=target_price,
+                    )
+                except DuplicateItemError:
+                    if target_price is not None:
+                        repo.update_item(user_id, action_payload["media_type"], action_payload["tmdb_id"], status=desired_status, target_rental_price=target_price)
+                actions_taken.append(action_payload)
+                context_notes.append(f"Add Queue Action Executed: Added '{resolved_prior['title']}' to {desired_status}.")
+        elif ext_title and tmdb and not already_acted and not clear_price_title:
             try:
                 search_queue_title, q_start_idx, q_end_idx, q_is_range = AiAgentService._parse_ordinal_range(ext_title)
                 if not search_queue_title:
@@ -1163,7 +1268,8 @@ class AiAgentService:
                                     actions_taken.append(action_payload)
                                 added_count += 1
                         if added_count > 0:
-                            repo.add_query_memory(user_id, user_message, title=search_queue_title)
+                            if not propose_actions:
+                                repo.add_query_memory(user_id, user_message, title=search_queue_title)
                             if propose_actions:
                                 context_notes.append(f"Proposed Queue Actions Ready for Confirmation: Prepared {added_count} titles in the '{search_queue_title}' series. Ask the user to confirm in the dialog; do NOT claim they have already been added.")
                             else:
@@ -1189,7 +1295,6 @@ class AiAgentService:
                         }
                         if propose_actions:
                             proposed_actions.append(action_payload)
-                            repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
                             context_notes.append(f"Proposed Queue Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) for queue/monitoring addition. Ask the user to confirm in the dialog; do NOT claim it has already been added.")
                         else:
                             try:
@@ -1569,10 +1674,16 @@ class AiAgentService:
         if rating is not None:
             rating = max(1, min(5, rating))
 
-        title_str = clean_text
+        title_str = re.sub(
+            r"\s+and\s+(?:monitor|track|follow|add\s+(?:it|them|this|that)\s+to|notify|alert|let\s+me\s+know|mark|set\s+status|change\s+status)\b.*$",
+            "",
+            clean_text,
+            flags=re.IGNORECASE,
+        ).strip()
 
         # Strip leading verbs/intent phrases including polite expressions (e.g., "please add", "can you rate")
         prefix_patterns = [
+            r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)*(?:mark|set\s+status\s+of|change\s+status\s+of)\s+(?:a|an|the|my)?\s*",
             r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)*(?:add|put|log|insert|record|rate|give|set)\s+(?:a|an|the|my)?\s*(?:\d\s*(?:-\s*)?stars?\s+)?(?:rating\s+for\s+)?",
             r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)*(?:i\s+(?:have\s+)?(?:watched|seen))\s+",
             r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)*(?:rate)\s+",
@@ -1580,6 +1691,14 @@ class AiAgentService:
         ]
         for p in prefix_patterns:
             title_str = re.sub(p, "", title_str, flags=re.IGNORECASE).strip()
+
+        # Strip status/ownership clauses when combined with a rating
+        title_str = re.sub(
+            r"\bas\s+(?:owned|purchased|watching|watched|queue|dropped)(?:\s+on\s+(?:blu-?ray|bluray|dvd|4k|uhd|physical\s+disc|disc|digital|cloud|electronic))?\b",
+            "",
+            title_str,
+            flags=re.IGNORECASE,
+        ).strip()
 
         # Remove destination clauses (including typos like "to the lis", "to list", "watched list")
         dest_patterns = [
@@ -1757,7 +1876,7 @@ class AiAgentService:
                 if (
                     extracted
                     and len(extracted) > 1
-                    and extracted.lower() not in {"my shows", "my queue", "monitored shows", "updates", "watchlist", "list", "rental price", "the rental price", "price"}
+                    and extracted.lower() not in {"my shows", "my queue", "monitored shows", "updates", "watchlist", "list", "rental price", "the rental price", "price", "it", "this", "that", "them", "the movie", "the show"}
                 ):
                     return extracted, target_price
 
@@ -1802,7 +1921,12 @@ class AiAgentService:
 
         is_owned = True if any(k in msg_lower for k in ["owned", "purchased", "bought", "have it on disc", "blu-ray", "dvd"]) else None
 
-        title_str = clean_text
+        title_str = re.sub(
+            r"\s+and\s+(?:rate|rating|give|monitor|track|follow|notify|alert|let\s+me\s+know)\b.*$",
+            "",
+            clean_text,
+            flags=re.IGNORECASE,
+        ).strip()
         prefix_patterns = [
             r"^(?:mark|set\s+status\s+of|change\s+status\s+of|set|change)\s+(?:a|an|the|my)?\s*",
         ]
@@ -1810,6 +1934,7 @@ class AiAgentService:
             title_str = re.sub(p, "", title_str, flags=re.IGNORECASE).strip()
 
         suffix_patterns = [
+            r"\bon\s+(?:blu-?ray|bluray|dvd|4k|uhd|physical\s+disc|disc|digital|cloud|electronic)\b",
             r"\bas\s+(?:watched|watching|dropped|queue|owned|purchased)\b",
             r"\bto\s+(?:watched|watching|dropped|queue|owned|purchased)\b",
         ]
@@ -1823,6 +1948,18 @@ class AiAgentService:
             return title_str, new_status, is_owned
 
         return None, None, None
+
+    @staticmethod
+    def _extract_owned_format(text: str) -> str | None:
+        """Extract canonical owned_format ('hard_copy', 'cloud', 'electronic') when mentioned."""
+        msg_lower = text.lower()
+        if any(k in msg_lower for k in ["blu-ray", "bluray", "dvd", "4k", "uhd", "physical", "disc"]):
+            return "hard_copy"
+        if any(k in msg_lower for k in ["cloud", "movies anywhere", "vudu", "apple tv"]):
+            return "cloud"
+        if any(k in msg_lower for k in ["digital", "electronic"]):
+            return "electronic"
+        return None
 
     @staticmethod
     def _emit_gemini_log(
@@ -2435,6 +2572,8 @@ class AiAgentService:
                 return f"I've logged your rating for '{t}'. The conversational service was unavailable, but your rating was saved."
             elif act == "add_monitoring":
                 return f"I added '{t}' to your queue. The conversational service was unavailable, but the queue update succeeded."
+            elif act == "update_monitoring":
+                return f"I updated monitoring settings for '{t}'. The conversational service was unavailable, but the update succeeded."
             elif act == "remove_item":
                 return f"I removed '{t}' from your queue. The conversational service was unavailable, but the queue update succeeded."
             elif act == "delete_rating":

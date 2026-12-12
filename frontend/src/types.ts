@@ -159,7 +159,10 @@ export interface ChatAction {
   rating?: number;
   status?: string;
   is_owned?: boolean;
+  owned_format?: "electronic" | "cloud" | "hard_copy" | null;
   target_rental_price?: number | null;
+  clear_target_rental_price?: boolean;
+  destructive?: boolean;
   movies?: RatedMovie[];
   query?: string;
   results?: RatedMovie[];

@@ -29,6 +29,8 @@ class AgentSettingsPayload(BaseModel):
 
 
 class ChatMessagePayload(BaseModel):
+    """Chat turn payload. `propose_actions` defaults to False for legacy API callers; the UI sets True."""
+
     message: str = Field(..., min_length=1, max_length=4000)
     propose_actions: bool = False
 
