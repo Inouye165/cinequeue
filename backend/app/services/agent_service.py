@@ -695,7 +695,11 @@ class AiAgentService:
 
     @staticmethod
     async def process_chat(
-        user_id: str, user_message: str, repo: WatchlistRepository, tmdb: TmdbClient | None
+        user_id: str,
+        user_message: str,
+        repo: WatchlistRepository,
+        tmdb: TmdbClient | None,
+        propose_actions: bool = False,
     ) -> dict[str, Any]:
         """Process chat message, recognize intents (auto-monitoring, ratings, status, search), update history, and generate response."""
         settings = repo.get_agent_settings(user_id)
@@ -704,6 +708,7 @@ class AiAgentService:
         allow_implicit_add = bool(settings.get("auto_add_mentioned", True))
 
         actions_taken = []
+        proposed_actions: list[dict[str, Any]] = []
         context_notes: list[str] = []
         msg_lower = user_message.lower().strip()
         user_items = repo.list_items(user_id)
@@ -799,54 +804,68 @@ class AiAgentService:
 
                     if t_id:
                         if has_rate_intent:
-                            try:
-                                repo.rate_movie(user_id, m_type, t_id, t_name, p_path, r_date, rate_val or 5)
-                                match_item = next((i for i in user_items if i.get("tmdb_id") == t_id and i.get("media_type") == m_type), None)
-                                if match_item:
-                                    repo.update_item(user_id, m_type, t_id, status="watched", user_rating=rate_val or 5)
-                                actions_taken.append({
-                                    "action": "rate_movie",
-                                    "title": t_name,
-                                    "rating": rate_val or 5,
-                                    "media_type": m_type,
-                                    "tmdb_id": t_id,
-                                    "poster_path": p_path,
-                                    "poster_url": poster_url(p_path) if p_path else None,
-                                    "release_date": r_date,
-                                })
-                            except Exception as e:
-                                logger.warning(f"Error rating title '{t_name}' via pronoun ref: {e}")
+                            action_payload = {
+                                "action": "rate_movie",
+                                "title": t_name,
+                                "rating": rate_val or 5,
+                                "media_type": m_type,
+                                "tmdb_id": t_id,
+                                "poster_path": p_path,
+                                "poster_url": poster_url(p_path) if p_path else None,
+                                "release_date": r_date,
+                            }
+                            if propose_actions:
+                                proposed_actions.append(action_payload)
+                            else:
+                                try:
+                                    repo.rate_movie(user_id, m_type, t_id, t_name, p_path, r_date, rate_val or 5)
+                                    match_item = next((i for i in user_items if i.get("tmdb_id") == t_id and i.get("media_type") == m_type), None)
+                                    if match_item:
+                                        repo.update_item(user_id, m_type, t_id, status="watched", user_rating=rate_val or 5)
+                                    actions_taken.append(action_payload)
+                                except Exception as e:
+                                    logger.warning(f"Error rating title '{t_name}' via pronoun ref: {e}")
 
-                        if has_add_intent:
-                            try:
-                                repo.add_item(
-                                    user_id=user_id,
-                                    media_type=m_type,
-                                    tmdb_id=t_id,
-                                    title=t_name,
-                                    poster_path=p_path,
-                                    release_date=r_date,
-                                    status="queue",
-                                )
-                                actions_taken.append({
-                                    "action": "add_monitoring",
-                                    "title": t_name,
-                                    "media_type": m_type,
-                                    "tmdb_id": t_id,
-                                })
-                            except DuplicateItemError:
-                                pass
-                            except Exception as e:
-                                logger.warning(f"Error adding title '{t_name}' to queue via pronoun ref: {e}")
+                        if has_add_intent and not (propose_actions and has_rate_intent):
+                            action_payload = {
+                                "action": "add_monitoring",
+                                "title": t_name,
+                                "media_type": m_type,
+                                "tmdb_id": t_id,
+                                "poster_path": p_path,
+                                "poster_url": poster_url(p_path) if p_path else None,
+                                "release_date": r_date,
+                            }
+                            if propose_actions:
+                                proposed_actions.append(action_payload)
+                            else:
+                                try:
+                                    repo.add_item(
+                                        user_id=user_id,
+                                        media_type=m_type,
+                                        tmdb_id=t_id,
+                                        title=t_name,
+                                        poster_path=p_path,
+                                        release_date=r_date,
+                                        status="queue",
+                                    )
+                                    actions_taken.append(action_payload)
+                                except DuplicateItemError:
+                                    pass
+                                except Exception as e:
+                                    logger.warning(f"Error adding title '{t_name}' to queue via pronoun ref: {e}")
 
                         processed_count += 1
 
                 if processed_count > 0:
-                    context_notes.append(f"Conversational Context Action Executed: Processed batch request for {processed_count} titles from recent conversation: {', '.join(recent_titles[:5])}.")
+                    if propose_actions:
+                        context_notes.append(f"Proposed Batch Actions Ready for Confirmation: Prepared {processed_count} title(s) from recent conversation: {', '.join(recent_titles[:5])}. Ask the user to review and confirm or cancel in the confirmation dialog; do NOT claim they have already been saved.")
+                    else:
+                        context_notes.append(f"Conversational Context Action Executed: Processed batch request for {processed_count} titles from recent conversation: {', '.join(recent_titles[:5])}.")
 
         # 1. Intent Recognition: Movie Rating / Watched List Action
         rate_title, rating_val = AiAgentService._extract_rating_action(user_message)
-        if rate_title and not actions_taken:
+        if rate_title and not actions_taken and not proposed_actions:
             search_title, start_idx, end_idx, is_range = AiAgentService._parse_ordinal_range(rate_title)
             if not search_title:
                 search_title = rate_title
@@ -895,6 +914,7 @@ class AiAgentService:
 
             if is_series_req and candidates and len(candidates) > 1:
                 rated_count = 0
+                from app.models import poster_url
                 for cand in candidates:
                     c_title = cand.get("title") or cand.get("name")
                     c_type = cand.get("media_type", "movie")
@@ -902,67 +922,80 @@ class AiAgentService:
                     c_date = cand.get("release_date")
                     c_poster = cand.get("poster_path")
                     if c_id and c_title:
-                        try:
-                            repo.rate_movie(user_id, c_type, c_id, c_title, c_poster, c_date, rating_val or 5)
-                            match_item = next((i for i in user_items if i.get("tmdb_id") == c_id and i.get("media_type") == c_type), None)
-                            if match_item:
-                                repo.update_item(user_id, c_type, c_id, status="watched", user_rating=rating_val or 5)
-                            from app.models import poster_url
-                            actions_taken.append({
-                                "action": "rate_movie",
-                                "title": c_title,
-                                "rating": rating_val or 5,
-                                "media_type": c_type,
-                                "tmdb_id": c_id,
-                                "poster_path": c_poster,
-                                "poster_url": poster_url(c_poster) if c_poster else None,
-                                "release_date": c_date,
-                            })
+                        action_payload = {
+                            "action": "rate_movie",
+                            "title": c_title,
+                            "rating": rating_val or 5,
+                            "media_type": c_type,
+                            "tmdb_id": c_id,
+                            "poster_path": c_poster,
+                            "poster_url": poster_url(c_poster) if c_poster else None,
+                            "release_date": c_date,
+                        }
+                        if propose_actions:
+                            proposed_actions.append(action_payload)
                             rated_count += 1
-                        except Exception as e:
-                            logger.warning(f"Error saving series rating for '{c_title}': {e}")
+                        else:
+                            try:
+                                repo.rate_movie(user_id, c_type, c_id, c_title, c_poster, c_date, rating_val or 5)
+                                match_item = next((i for i in user_items if i.get("tmdb_id") == c_id and i.get("media_type") == c_type), None)
+                                if match_item:
+                                    repo.update_item(user_id, c_type, c_id, status="watched", user_rating=rating_val or 5)
+                                actions_taken.append(action_payload)
+                                rated_count += 1
+                            except Exception as e:
+                                logger.warning(f"Error saving series rating for '{c_title}': {e}")
                 if rated_count > 0:
                     repo.add_query_memory(user_id, user_message, title=rate_title)
-                    context_notes.append(f"Rating Action Executed: Rated all {rated_count} movies in the '{search_title}' series {rating_val or 5}/5 stars and added them to user's watched/ratings list.")
+                    if propose_actions:
+                        context_notes.append(f"Proposed Rating Actions Ready for Confirmation: Prepared {rated_count} movies in the '{search_title}' series at {rating_val or 5}/5 stars. Ask the user to confirm in the dialog; do NOT claim they have already been saved.")
+                    else:
+                        context_notes.append(f"Rating Action Executed: Rated all {rated_count} movies in the '{search_title}' series {rating_val or 5}/5 stars and added them to user's watched/ratings list.")
             elif t_id:
-                try:
-                    repo.rate_movie(
-                        user_id=user_id,
-                        media_type=m_type,
-                        tmdb_id=t_id,
-                        title=t_name,
-                        poster_path=p_path,
-                        release_date=r_date,
-                        rating=rating_val or 5,
-                    )
-                    # If item exists in user queue/watchlist, update status to 'watched' as well
-                    match_item = next((i for i in user_items if i.get("tmdb_id") == t_id and i.get("media_type") == m_type), None)
-                    if match_item:
-                        repo.update_item(user_id, m_type, t_id, status="watched", user_rating=rating_val or 5)
-
-                    from app.models import poster_url
-                    actions_taken.append({
-                        "action": "rate_movie",
-                        "title": t_name,
-                        "rating": rating_val or 5,
-                        "media_type": m_type,
-                        "tmdb_id": t_id,
-                        "poster_path": p_path,
-                        "poster_url": poster_url(p_path) if p_path else None,
-                        "release_date": r_date,
-                    })
+                from app.models import poster_url
+                action_payload = {
+                    "action": "rate_movie",
+                    "title": t_name,
+                    "rating": rating_val or 5,
+                    "media_type": m_type,
+                    "tmdb_id": t_id,
+                    "poster_path": p_path,
+                    "poster_url": poster_url(p_path) if p_path else None,
+                    "release_date": r_date,
+                }
+                if propose_actions:
+                    proposed_actions.append(action_payload)
                     repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
-                    context_notes.append(f"Rating Action Executed: Rated '{t_name}' ({m_type}) {rating_val or 5}/5 stars and added to user's watched/ratings list.")
+                    context_notes.append(f"Proposed Rating Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) at {rating_val or 5}/5 stars. Ask the user to confirm in the dialog; do NOT claim it has already been saved.")
+                else:
+                    try:
+                        repo.rate_movie(
+                            user_id=user_id,
+                            media_type=m_type,
+                            tmdb_id=t_id,
+                            title=t_name,
+                            poster_path=p_path,
+                            release_date=r_date,
+                            rating=rating_val or 5,
+                        )
+                        # If item exists in user queue/watchlist, update status to 'watched' as well
+                        match_item = next((i for i in user_items if i.get("tmdb_id") == t_id and i.get("media_type") == m_type), None)
+                        if match_item:
+                            repo.update_item(user_id, m_type, t_id, status="watched", user_rating=rating_val or 5)
 
-                    # Disambiguation note if multiple candidates exist
-                    if len(candidates) > 1 and candidates[0].get("title") != candidates[1].get("title"):
-                        other_titles = [f"{c.get('title') or c.get('name')} ({c.get('release_date', '')[:4]})" for c in candidates[1:3] if c.get('title') or c.get('name')]
-                        if other_titles:
-                            context_notes.append(f"Disambiguation Note: Top search result '{t_name}' was rated. Other candidate matches found: {', '.join(other_titles)}.")
-                except Exception as e:
-                    logger.warning(f"Error saving rating for '{t_name}': {e}")
+                        actions_taken.append(action_payload)
+                        repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
+                        context_notes.append(f"Rating Action Executed: Rated '{t_name}' ({m_type}) {rating_val or 5}/5 stars and added to user's watched/ratings list.")
 
-            if not any(a.get("action") == "rate_movie" for a in actions_taken):
+                        # Disambiguation note if multiple candidates exist
+                        if len(candidates) > 1 and candidates[0].get("title") != candidates[1].get("title"):
+                            other_titles = [f"{c.get('title') or c.get('name')} ({c.get('release_date', '')[:4]})" for c in candidates[1:3] if c.get('title') or c.get('name')]
+                            if other_titles:
+                                context_notes.append(f"Disambiguation Note: Top search result '{t_name}' was rated. Other candidate matches found: {', '.join(other_titles)}.")
+                    except Exception as e:
+                        logger.warning(f"Error saving rating for '{t_name}': {e}")
+
+            if not any(a.get("action") == "rate_movie" for a in (actions_taken + proposed_actions)):
                 logger.warning(
                     f"[AI Agent Rating Execution Failure] Could not find or rate items for title: '{rate_title}'. Prompt: '{user_message}'",
                     extra=sanitize_log_data({
@@ -999,7 +1032,7 @@ class AiAgentService:
 
         # 3. Intent Recognition: Status & Ownership Update Action
         status_title, new_status, is_owned_flag = AiAgentService._extract_status_action(user_message)
-        if status_title and not any(a.get("action") == "rate_movie" for a in actions_taken):
+        if status_title and not any(a.get("action") == "rate_movie" for a in (actions_taken + proposed_actions)):
             items = repo.list_items(user_id)
             match_i = next((i for i in items if status_title.lower() in (i.get("title") or "").lower()), None)
             if match_i:
@@ -1034,7 +1067,7 @@ class AiAgentService:
         ext_title, target_price = AiAgentService._extract_title_and_price(user_message, allow_implicit=allow_implicit_add)
         already_acted = any(
             (a.get("title") or "").lower() in (ext_title or "").lower() or (ext_title or "").lower() in (a.get("title") or "").lower()
-            for a in actions_taken
+            for a in (actions_taken + proposed_actions)
         ) or (rate_title and ext_title and rate_title.lower() in ext_title.lower())
         if ext_title and tmdb and not already_acted:
             try:
@@ -1047,6 +1080,7 @@ class AiAgentService:
 
                 res = await AiAgentService._search_tmdb_with_fallback(tmdb, search_queue_title, user_id, user_message)
                 if res:
+                    from app.models import poster_url
                     if is_series_queue and len(res) > 1:
                         filtered = [c for c in res if (c.get("title") or c.get("name"))]
                         q_start_pos = max(0, (q_start_idx or 1) - 1)
@@ -1061,31 +1095,41 @@ class AiAgentService:
                             r_date = best.get("release_date")
                             p_path = best.get("poster_path")
                             if t_id and t_name:
-                                try:
-                                    repo.add_item(
-                                        user_id=user_id,
-                                        media_type=m_type,
-                                        tmdb_id=t_id,
-                                        title=t_name,
-                                        poster_path=p_path,
-                                        release_date=r_date,
-                                        status="queue",
-                                        target_rental_price=target_price,
-                                    )
-                                except DuplicateItemError:
-                                    if target_price is not None:
-                                        repo.update_item(user_id, m_type, t_id, target_rental_price=target_price)
-                                actions_taken.append({
+                                action_payload = {
                                     "action": "add_monitoring",
                                     "title": t_name,
                                     "media_type": m_type,
                                     "tmdb_id": t_id,
+                                    "poster_path": p_path,
+                                    "poster_url": poster_url(p_path) if p_path else None,
+                                    "release_date": r_date,
                                     "target_rental_price": target_price,
-                                })
+                                }
+                                if propose_actions:
+                                    proposed_actions.append(action_payload)
+                                else:
+                                    try:
+                                        repo.add_item(
+                                            user_id=user_id,
+                                            media_type=m_type,
+                                            tmdb_id=t_id,
+                                            title=t_name,
+                                            poster_path=p_path,
+                                            release_date=r_date,
+                                            status="queue",
+                                            target_rental_price=target_price,
+                                        )
+                                    except DuplicateItemError:
+                                        if target_price is not None:
+                                            repo.update_item(user_id, m_type, t_id, target_rental_price=target_price)
+                                    actions_taken.append(action_payload)
                                 added_count += 1
                         if added_count > 0:
                             repo.add_query_memory(user_id, user_message, title=search_queue_title)
-                            context_notes.append(f"Add Queue Action Executed: Added all {added_count} titles in the '{search_queue_title}' series to user queue.")
+                            if propose_actions:
+                                context_notes.append(f"Proposed Queue Actions Ready for Confirmation: Prepared {added_count} titles in the '{search_queue_title}' series. Ask the user to confirm in the dialog; do NOT claim they have already been added.")
+                            else:
+                                context_notes.append(f"Add Queue Action Executed: Added all {added_count} titles in the '{search_queue_title}' series to user queue.")
                     else:
                         best = res[0]
                         t_name = best.get("title") or best.get("name") or ext_title
@@ -1094,36 +1138,45 @@ class AiAgentService:
                         r_date = best.get("release_date")
                         p_path = best.get("poster_path")
 
-                        try:
-                            repo.add_item(
-                                user_id=user_id,
-                                media_type=m_type,
-                                tmdb_id=t_id,
-                                title=t_name,
-                                poster_path=p_path,
-                                release_date=r_date,
-                                status="queue",
-                                target_rental_price=target_price,
-                            )
-                        except DuplicateItemError:
-                            if target_price is not None:
-                                repo.update_item(user_id, m_type, t_id, target_rental_price=target_price)
-
-                        actions_taken.append({
+                        action_payload = {
                             "action": "add_monitoring",
                             "title": t_name,
                             "media_type": m_type,
                             "tmdb_id": t_id,
+                            "poster_path": p_path,
+                            "poster_url": poster_url(p_path) if p_path else None,
+                            "release_date": r_date,
                             "target_rental_price": target_price,
-                        })
-                        repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
-                        context_notes.append(f"Add Queue Action Executed: Added '{t_name}' ({m_type}) to queue.")
+                        }
+                        if propose_actions:
+                            proposed_actions.append(action_payload)
+                            repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
+                            context_notes.append(f"Proposed Queue Action Ready for Confirmation: Prepared '{t_name}' ({m_type}) for queue addition. Ask the user to confirm in the dialog; do NOT claim it has already been added.")
+                        else:
+                            try:
+                                repo.add_item(
+                                    user_id=user_id,
+                                    media_type=m_type,
+                                    tmdb_id=t_id,
+                                    title=t_name,
+                                    poster_path=p_path,
+                                    release_date=r_date,
+                                    status="queue",
+                                    target_rental_price=target_price,
+                                )
+                            except DuplicateItemError:
+                                if target_price is not None:
+                                    repo.update_item(user_id, m_type, t_id, target_rental_price=target_price)
+
+                            actions_taken.append(action_payload)
+                            repo.add_query_memory(user_id, user_message, tmdb_id=t_id, media_type=m_type, title=t_name)
+                            context_notes.append(f"Add Queue Action Executed: Added '{t_name}' ({m_type}) to queue.")
             except Exception as e:
                 logger.warning(f"Error auto-monitoring title '{ext_title}': {e}")
 
         # 5. Intent Recognition: Explicit Movie Search Action
         search_query = AiAgentService._extract_search_action(user_message)
-        if search_query and tmdb and not actions_taken:
+        if search_query and tmdb and not actions_taken and not proposed_actions:
             try:
                 res = await AiAgentService._search_tmdb_with_fallback(tmdb, search_query, user_id, user_message)
                 if res:
@@ -1174,6 +1227,20 @@ class AiAgentService:
                 elif act == "movie_search":
                     act_strings.append(f"Searched movies for '{a.get('query', '')}'")
             context_notes.append(f"Automated action executed: {'; '.join(act_strings)}. Inform the user conversationally that this action was completed.")
+
+        if proposed_actions:
+            prop_strings = []
+            for p in proposed_actions:
+                act = p.get("action")
+                t = p.get("title", "title")
+                if act == "rate_movie":
+                    prop_strings.append(f"Propose {p.get('rating', 5)}-star rating for '{t}'")
+                elif act == "add_monitoring":
+                    prop_strings.append(f"Propose adding '{t}' to queue")
+            context_notes.append(
+                f"Proposed actions awaiting user confirmation: {'; '.join(prop_strings)}. "
+                "Ask the user to confirm or cancel in the confirmation dialog; do not claim these titles have been saved yet."
+            )
 
         title_query = ext_title or rate_title or search_query
         if not title_query:
@@ -1298,6 +1365,7 @@ class AiAgentService:
                 user_message=user_message,
                 actions=actions_taken,
                 title_query=title_query,
+                proposed_actions=proposed_actions,
             )
 
         # Save assistant message
@@ -1343,6 +1411,7 @@ class AiAgentService:
         return {
             "message": msg_record,
             "actions_taken": actions_taken,
+            "proposed_actions": proposed_actions,
             "telemetry": result.to_dict(),
         }
 
@@ -2275,8 +2344,13 @@ class AiAgentService:
         user_message: str,
         actions: list[dict[str, Any]],
         title_query: str | None = None,
+        proposed_actions: list[dict[str, Any]] | None = None,
     ) -> str:
         """Generate brief, factual fallback response without fake jokes or artificial catchphrases."""
+        if not actions and proposed_actions:
+            titles = [str(p.get("title") or "title") for p in proposed_actions[:3]]
+            more = f" (+{len(proposed_actions) - 3} more)" if len(proposed_actions) > 3 else ""
+            return f"I found {', '.join(titles)}{more}. Please review and confirm in the dialog to save these changes."
         if actions:
             t = actions[0].get("title", "the requested item")
             act = actions[0].get("action")

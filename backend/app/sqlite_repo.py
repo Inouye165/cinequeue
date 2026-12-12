@@ -618,6 +618,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
         user_rating: int = 0,
     ) -> dict[str, Any]:
         added_at = self.utc_now_iso()
+        normalized_rating = max(0, min(5, int(user_rating))) if user_rating else 0
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -626,8 +627,22 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     INSERT INTO watchlist (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, is_owned, owned_format, status, watch_free_streaming, watch_on_sale_buy, target_rental_price, user_rating)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, target_rental_price, user_rating),
+                    (user_id, media_type, tmdb_id, title, poster_path, release_date, added_at, 1 if is_owned else 0, owned_format, status, 1 if watch_free_streaming else 0, 1 if watch_on_sale_buy else 0, target_rental_price, normalized_rating),
                 )
+                if normalized_rating > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, media_type, tmdb_id) DO UPDATE SET
+                            title = excluded.title,
+                            poster_path = COALESCE(excluded.poster_path, rated_movies.poster_path),
+                            release_date = COALESCE(excluded.release_date, rated_movies.release_date),
+                            rating = excluded.rating,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, media_type, tmdb_id, title, poster_path, release_date, normalized_rating, added_at, added_at),
+                    )
         except sqlite3.IntegrityError as exc:
             raise DuplicateItemError(
                 f"Item {media_type}/{tmdb_id} already exists"
@@ -646,7 +661,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
             "watch_free_streaming": watch_free_streaming,
             "watch_on_sale_buy": watch_on_sale_buy,
             "target_rental_price": target_rental_price,
-            "user_rating": user_rating,
+            "user_rating": normalized_rating,
         }
 
     def update_item(
@@ -662,6 +677,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
         target_rental_price: float | None = None,
         user_rating: int | None = None,
     ) -> dict[str, Any] | None:
+        normalized_rating = max(0, min(5, int(user_rating))) if user_rating is not None else None
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             # First check if item exists
@@ -680,7 +696,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
             current_watch_free = bool(row["watch_free_streaming"]) if watch_free_streaming is None else watch_free_streaming
             current_watch_sale = bool(row["watch_on_sale_buy"]) if watch_on_sale_buy is None else watch_on_sale_buy
             current_target_price = row["target_rental_price"] if target_rental_price is None else target_rental_price
-            current_user_rating = int(row["user_rating"]) if (user_rating is None and "user_rating" in row.keys() and row["user_rating"] is not None) else (user_rating or 0)
+            current_user_rating = int(row["user_rating"]) if (normalized_rating is None and "user_rating" in row.keys() and row["user_rating"] is not None) else (normalized_rating or 0)
 
             conn.execute(
                 """
@@ -690,7 +706,29 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """,
                 (1 if current_is_owned else 0, current_owned_format, current_status, 1 if current_watch_free else 0, 1 if current_watch_sale else 0, current_target_price, current_user_rating, user_id, media_type, tmdb_id),
             )
-            
+
+            if normalized_rating is not None:
+                if normalized_rating > 0:
+                    now = self.utc_now_iso()
+                    conn.execute(
+                        """
+                        INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, media_type, tmdb_id) DO UPDATE SET
+                            title = excluded.title,
+                            poster_path = COALESCE(excluded.poster_path, rated_movies.poster_path),
+                            release_date = COALESCE(excluded.release_date, rated_movies.release_date),
+                            rating = excluded.rating,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, media_type, tmdb_id, row["title"] or "Untitled", row["poster_path"], row["release_date"], normalized_rating, now, now),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                        (user_id, media_type, tmdb_id),
+                    )
+
             # Fetch updated item
             updated_row = conn.execute(
                 "SELECT * FROM watchlist WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
@@ -731,11 +769,16 @@ class SqliteWatchlistRepository(WatchlistRepository):
 
     def remove_item(self, user_id: str, media_type: str, tmdb_id: int) -> bool:
         with self._connection() as conn:
-            result = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            w_res = conn.execute(
                 "DELETE FROM watchlist WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
                 (user_id, media_type, tmdb_id),
             )
-            return result.rowcount > 0
+            r_res = conn.execute(
+                "DELETE FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
+                (user_id, media_type, tmdb_id),
+            )
+            return (w_res.rowcount > 0) or (r_res.rowcount > 0)
 
     def clear_all(self, user_id: str) -> None:
         with self._connection() as conn:
@@ -1333,6 +1376,7 @@ class SqliteWatchlistRepository(WatchlistRepository):
         # Clamp rating between 1 and 5
         rating = max(1, min(5, int(rating)))
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO rated_movies (user_id, media_type, tmdb_id, title, poster_path, release_date, rating, rated_at, updated_at)
@@ -1354,8 +1398,6 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """,
                 (rating, user_id, media_type, tmdb_id),
             )
-        # Fetch updated record
-        with self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM rated_movies WHERE user_id = ? AND media_type = ? AND tmdb_id = ?",
                 (user_id, media_type, tmdb_id),

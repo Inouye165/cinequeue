@@ -126,11 +126,8 @@ def push_movie_sync(
         continue
 
       if op.operationType == "delete" or p.get("deletedAt") or p.get("deleted_at"):
-        # Tombstone deletion
+        # Tombstone deletion (atomic dual-store removal)
         repo.remove_item(user_id, media_type, tmdb_id_int)
-        repo.delete_rated_movie(
-            user_id, media_type, tmdb_id_int, remove_unowned_watched=False
-        )
         processed_ids.append(op.operationId)
       else:
         status = p.get("status", "queue")
@@ -147,6 +144,7 @@ def push_movie_sync(
         if not isinstance(title, str) or len(title) > 500:
           raise ValueError("Invalid title")
 
+        effective_update_rating = user_rating if ("rating" in p and rating is not None) else None
         try:
           repo.add_item(
               user_id=user_id,
@@ -172,23 +170,7 @@ def push_movie_sync(
               watch_free_streaming=bool(p.get("watchFreeStreaming", False)),
               watch_on_sale_buy=bool(p.get("watchOnSaleBuy", False)),
               status=status,
-              user_rating=user_rating,
-          )
-
-        # Rate movie if rating present; clear rating without removing an upserted item
-        if user_rating > 0:
-          repo.rate_movie(
-              user_id=user_id,
-              media_type=media_type,
-              tmdb_id=int(tmdb_id),
-              title=title,
-              poster_path=p.get("posterPath") or p.get("poster_path"),
-              release_date=p.get("releaseDate") or p.get("release_date"),
-              rating=user_rating,
-          )
-        elif "rating" in p and rating is not None:
-          repo.delete_rated_movie(
-              user_id, media_type, int(tmdb_id), remove_unowned_watched=False
+              user_rating=effective_update_rating,
           )
 
         processed_ids.append(op.operationId)

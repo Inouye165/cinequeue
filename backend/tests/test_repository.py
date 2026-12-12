@@ -267,7 +267,7 @@ class TestFirestoreRepository:
         self.mock_collection.document.return_value = mock_doc_ref
 
         assert self.repo.remove_item("user123", "movie", 12345) is True
-        mock_doc_ref.delete.assert_called_once()
+        self.mock_transaction.delete.assert_called_with(mock_doc_ref)
         self.mock_users_collection.document.assert_called_with("user123")
 
     def test_remove_nonexistent(self):
@@ -278,7 +278,7 @@ class TestFirestoreRepository:
         self.mock_collection.document.return_value = mock_doc_ref
 
         assert self.repo.remove_item("user123", "movie", 9999) is False
-        mock_doc_ref.delete.assert_not_called()
+        self.mock_transaction.delete.assert_not_called()
         self.mock_users_collection.document.assert_called_with("user123")
 
     def test_clear_all(self):

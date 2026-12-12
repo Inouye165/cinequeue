@@ -84,7 +84,10 @@ async def admin_login(
         raise HTTPException(status_code=429, detail="Too many failed login attempts. Please try again later.")
 
     # 2. Check credentials with constant-time / dummy PBKDF2 defense
-    admin_user = repo.get_admin_user(username_normalized) if username_normalized else None
+    try:
+        admin_user = repo.get_admin_user(username_normalized) if username_normalized else None
+    except ValueError:
+        admin_user = None
     success = False
     reason = "invalid_credentials"
 
@@ -166,7 +169,6 @@ async def admin_logout(
     if session_cookie:
         repo = request.app.state.watchlist_repo
         repo.delete_admin_session(hash_session_token(session_cookie))
-        repo.delete_admin_session(session_cookie)
 
     response.delete_cookie(
         key=ADMIN_SESSION_COOKIE_NAME,

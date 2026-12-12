@@ -498,19 +498,42 @@ async def logout(body: LogoutRequest, request: Request, response: Response):
     # 2. Validate Origin
     validate_origin(request)
 
-    # 2.5 Best-effort Firebase refresh token revocation for active session
-    session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
-    if session_cookie and AUTH_ENABLED:
-        try:
-            from firebase_admin import auth as firebase_auth
-            decoded = await asyncio.to_thread(
-                firebase_auth.verify_session_cookie, session_cookie, check_revoked=False
-            )
-            uid = decoded.get("uid") or decoded.get("sub")
-            if uid:
+    # 2.5 Best-effort Firebase refresh token revocation for active session (cookie or Bearer)
+    if AUTH_ENABLED:
+        uid = None
+        session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if session_cookie:
+            try:
+                decoded = await asyncio.to_thread(
+                    firebase_auth.verify_session_cookie,
+                    session_cookie,
+                    check_revoked=False,
+                    clock_skew_seconds=60,
+                )
+                uid = decoded.get("uid") or decoded.get("sub")
+            except Exception as e:
+                logger.debug("Best-effort session cookie decode during logout skipped: %s", e)
+
+        if not uid:
+            auth_header = request.headers.get("Authorization") or request.headers.get("authorization") or ""
+            bearer_token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+            if bearer_token:
+                try:
+                    decoded = await asyncio.to_thread(
+                        firebase_auth.verify_id_token,
+                        bearer_token,
+                        check_revoked=False,
+                        clock_skew_seconds=60,
+                    )
+                    uid = decoded.get("uid") or decoded.get("sub")
+                except Exception as e:
+                    logger.debug("Best-effort Bearer token decode during logout skipped: %s", e)
+
+        if uid:
+            try:
                 await asyncio.to_thread(firebase_auth.revoke_refresh_tokens, uid)
-        except Exception as e:
-            logger.debug("Best-effort refresh token revocation during logout skipped: %s", e)
+            except Exception as e:
+                logger.debug("Best-effort refresh token revocation during logout skipped: %s", e)
 
     # 3. Clear session cookie
     response.delete_cookie(

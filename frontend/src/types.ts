@@ -163,6 +163,7 @@ export interface ChatAction {
   movies?: RatedMovie[];
   query?: string;
   results?: RatedMovie[];
+  poster_path?: string | null;
   poster_url?: string | null;
   release_date?: string | null;
   availability_type?: "free" | "rent" | "buy";

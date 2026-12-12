@@ -30,6 +30,7 @@ class AgentSettingsPayload(BaseModel):
 
 class ChatMessagePayload(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
+    propose_actions: bool = False
 
 
 from app.services.briefing_service import BriefingService
@@ -38,7 +39,12 @@ from app.services.briefing_service import BriefingService
 @router.get("/briefing")
 async def get_agent_briefing(
     request: Request,
-    session_id: str | None = Query(default=None, max_length=128),
+    session_id: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    ),
     force_refresh: bool = False,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -97,7 +103,13 @@ async def send_chat_message(
         raise HTTPException(status_code=400, detail="Message cannot be empty")
     repo = request.app.state.watchlist_repo
     tmdb = getattr(request.app.state, "tmdb", None)
-    return await AiAgentService.process_chat(current_user.uid, payload.message.strip(), repo, tmdb)
+    return await AiAgentService.process_chat(
+        current_user.uid,
+        payload.message.strip(),
+        repo,
+        tmdb,
+        propose_actions=payload.propose_actions,
+    )
 
 
 @router.delete("/chat")

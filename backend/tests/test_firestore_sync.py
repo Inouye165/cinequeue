@@ -57,6 +57,9 @@ class Transaction:
     def set(self, ref, data, merge=False):
         self.writes.append(("set", ref.path, deepcopy(data), merge))
 
+    def update(self, ref, data):
+        self.writes.append(("update", ref.path, deepcopy(data), True))
+
     def delete(self, ref):
         self.writes.append(("delete", ref.path, None, False))
 
@@ -65,6 +68,10 @@ class Transaction:
         for kind, path, data, merge in self.writes:
             if kind == "delete":
                 updated.pop(path, None)
+            elif kind == "update":
+                if path not in updated:
+                    raise KeyError(f"Document not found for update: {path}")
+                updated[path] = {**updated[path], **data}
             else:
                 updated[path] = {**updated.get(path, {}), **data} if merge else data
         self.db.documents = updated
@@ -237,3 +244,39 @@ def test_firestore_rebased_retry_is_rejected_without_writes(repo):
         repo.apply_sync_operation("u", operation)
     assert len(repo._db.commits) == commits
     assert repo.sync_snapshot("u")[0]["revision"] == original["applied"]["revision"]
+
+
+def test_firestore_dual_store_mutations_are_transactional(repo):
+    # 1. add_item with user_rating writes both watchlist and rated_movies in one transaction
+    repo.add_item("u", "movie", 550, "Fight Club", "/fc.jpg", "1999-10-15", status="watched", user_rating=4)
+    assert len(repo._db.commits[-1]) == 2
+    assert repo._db.documents[("users", "u", "watchlist", "movie_550")]["user_rating"] == 4
+    assert repo._db.documents[("users", "u", "rated_movies", "movie_550")]["rating"] == 4
+
+    # 2. rate_movie updates both rated_movies and watchlist in one transaction
+    repo.rate_movie("u", "movie", 550, "Fight Club", "/fc.jpg", "1999-10-15", 5)
+    assert len(repo._db.commits[-1]) == 2
+    assert repo._db.documents[("users", "u", "watchlist", "movie_550")]["user_rating"] == 5
+    assert repo._db.documents[("users", "u", "rated_movies", "movie_550")]["rating"] == 5
+
+    # 3. update_item clearing rating deletes rated_movies in the same transaction
+    repo.update_item("u", "movie", 550, user_rating=0)
+    assert ("users", "u", "rated_movies", "movie_550") not in repo._db.documents
+    assert repo._db.documents[("users", "u", "watchlist", "movie_550")]["user_rating"] == 0
+
+    # 4. update_item setting rating creates rated_movies in the same transaction
+    repo.update_item("u", "movie", 550, user_rating=3)
+    assert repo._db.documents[("users", "u", "rated_movies", "movie_550")]["rating"] == 3
+
+    # 5. remove_item atomically deletes both watchlist and rated_movies
+    assert repo.remove_item("u", "movie", 550) is True
+    assert repo.sync_snapshot("u") == []
+
+    # 6. delete_rated_movie is transactional and propagates DB outages instead of returning False
+    repo.add_item("u", "movie", 603, "The Matrix", None, None, status="watched", user_rating=5)
+    assert repo.delete_rated_movie("u", "movie", 603) is True
+    assert repo.sync_snapshot("u") == []
+
+    with patch.object(repo._db, "transaction", side_effect=RuntimeError("firestore down")):
+        with pytest.raises(RuntimeError, match="firestore down"):
+            repo.delete_rated_movie("u", "movie", 603)

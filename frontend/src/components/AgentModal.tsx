@@ -57,16 +57,19 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     copyToClipboard(fullJSON, "all-logs");
   };
 
-  const persistLocalMutation = async (params: {
-    tmdbId: number;
-    mediaType?: string | null;
-    title: string;
-    posterPath?: string | null;
-    releaseDate?: string | null;
-    status?: "queue" | "following" | "library" | "watched";
-    watchStatus?: "unwatched" | "watching" | "watched";
-    rating?: number | null;
-  }) => {
+  const persistLocalMutation = async (
+    params: {
+      tmdbId: number;
+      mediaType?: string | null;
+      title: string;
+      posterPath?: string | null;
+      releaseDate?: string | null;
+      status?: "queue" | "following" | "library" | "watched";
+      watchStatus?: "unwatched" | "watching" | "watched";
+      rating?: number | null;
+    },
+    options?: { skipSync?: boolean }
+  ) => {
     if (!params.tmdbId || params.tmdbId <= 0) return;
     await movieService.saveMovie(
       {
@@ -81,7 +84,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
       },
       ownerId
     );
-    if (ownerId !== "guest_local") {
+    if (!options?.skipSync && ownerId !== "guest_local") {
       void syncService.triggerSync(ownerId);
     }
   };
@@ -183,26 +186,35 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     for (const item of confirmedItems) {
       if (!item.tmdb_id || item.tmdb_id <= 0) continue;
       if (item.action_type === "rate_movie") {
-        await persistLocalMutation({
-          tmdbId: item.tmdb_id,
-          mediaType: item.media_type,
-          title: item.title,
-          rating: item.rating,
-          status: "watched",
-          watchStatus: "watched",
-          posterPath: item.poster_path,
-          releaseDate: item.release_date,
-        });
+        await persistLocalMutation(
+          {
+            tmdbId: item.tmdb_id,
+            mediaType: item.media_type,
+            title: item.title,
+            rating: item.rating,
+            status: "watched",
+            watchStatus: "watched",
+            posterPath: item.poster_path,
+            releaseDate: item.release_date,
+          },
+          { skipSync: true }
+        );
       } else {
-        await persistLocalMutation({
-          tmdbId: item.tmdb_id,
-          mediaType: item.media_type,
-          title: item.title,
-          status: "queue",
-          posterPath: item.poster_path,
-          releaseDate: item.release_date,
-        });
+        await persistLocalMutation(
+          {
+            tmdbId: item.tmdb_id,
+            mediaType: item.media_type,
+            title: item.title,
+            status: "queue",
+            posterPath: item.poster_path,
+            releaseDate: item.release_date,
+          },
+          { skipSync: true }
+        );
       }
+    }
+    if (ownerId !== "guest_local") {
+      await syncService.triggerSync(ownerId);
     }
     onWatchlistUpdated?.();
   };
@@ -224,27 +236,41 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     setMessages((prev) => [...prev, tempUserMsg]);
 
     try {
-      const res = await api.sendAgentChatMessage(text);
+      const res = await api.sendAgentChatMessage(text, true);
       setMessages((prev) => [...prev, res.message]);
-      if (res.actions_taken && res.actions_taken.length > 0) {
-        const proposed: PendingActionItem[] = res.actions_taken
-          .filter((a: any) => a.action === "rate_movie" || a.action === "add_monitoring")
-          .map((a: any, idx: number) => ({
-            id: `act_${Date.now()}_${idx}`,
-            tmdb_id: a.tmdb_id,
-            media_type: a.media_type || "movie",
-            title: a.title,
-            poster_path: a.poster_path,
-            release_date: a.release_date,
-            rating: a.rating || 5,
-            action_type: a.action,
-            checked: true,
-          }));
 
-        if (proposed.length > 0) {
-          setPendingConfirmItems(proposed);
-          setShowConfirmModal(true);
+      const proposedByKey = new Map<string, PendingActionItem>();
+      (res.proposed_actions ?? []).forEach((a: any, idx: number) => {
+        if (a.action !== "rate_movie" && a.action !== "add_monitoring") return;
+        if (!a.tmdb_id || a.tmdb_id <= 0) return;
+        const mediaType: "movie" | "tv" = a.media_type === "tv" ? "tv" : "movie";
+        const key = `${mediaType}_${a.tmdb_id}`;
+        const existing = proposedByKey.get(key);
+        if (existing && existing.action_type === "rate_movie" && a.action === "add_monitoring") {
+          return;
         }
+        proposedByKey.set(key, {
+          id: `act_${Date.now()}_${idx}`,
+          tmdb_id: a.tmdb_id,
+          media_type: mediaType,
+          title: a.title,
+          poster_path: a.poster_path,
+          release_date: a.release_date,
+          rating: a.rating || 5,
+          action_type: a.action,
+          checked: true,
+        });
+      });
+      const proposed = Array.from(proposedByKey.values());
+      if (proposed.length > 0) {
+        setPendingConfirmItems(proposed);
+        setShowConfirmModal(true);
+      }
+
+      const mutatingExecuted = (res.actions_taken ?? []).some((a: any) =>
+        ["delete_rating", "remove_item", "update_status", "rate_movie", "add_monitoring"].includes(a.action)
+      );
+      if (mutatingExecuted) {
         onWatchlistUpdated?.();
       }
     } catch (err) {

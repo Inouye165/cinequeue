@@ -489,11 +489,15 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   agentChatHistory: () => request<import("./types").ChatMessage[]>("/api/agent/chat"),
-  sendAgentChatMessage: (message: string) =>
-    request<{ message: import("./types").ChatMessage; actions_taken: import("./types").ChatAction[] }>("/api/agent/chat", {
+  sendAgentChatMessage: (message: string, proposeActions = false) =>
+    request<{
+      message: import("./types").ChatMessage;
+      actions_taken: import("./types").ChatAction[];
+      proposed_actions?: import("./types").ChatAction[];
+    }>("/api/agent/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, propose_actions: proposeActions }),
     }),
   clearAgentChatHistory: () =>
     request<{ status: string }>("/api/agent/chat", {

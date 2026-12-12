@@ -386,3 +386,208 @@ def test_global_exception_handler_hides_stack_traces():
             assert res.json() == {"detail": "Internal server error"}
             assert "db_secret_path" not in res.text
             assert "Traceback" not in res.text
+
+
+def test_revoked_sessions_and_bearer_logout_enforcement(client_with_auth):
+    from firebase_admin.auth import RevokedIdTokenError, RevokedSessionCookieError
+
+    valid_origin = "https://cinequeue-7tvty3vmvq-uw.a.run.app"
+    claims = {"uid": "rev_uid_1", "email": "inouye165@gmail.com", "email_verified": True}
+
+    # 1. Cookie verification enforces check_revoked=True
+    with patch("firebase_admin.auth.verify_session_cookie", return_value=claims) as mock_verify_cookie:
+        res = client_with_auth.get(
+            "/api/auth/me",
+            headers={"Cookie": "__Host-cinequeue_session=cookie_tok"},
+        )
+        assert res.status_code == 200
+        mock_verify_cookie.assert_called_once_with(
+            "cookie_tok", check_revoked=True, clock_skew_seconds=60
+        )
+
+    # 2. Revoked cookie is rejected
+    with patch("firebase_admin.auth.verify_session_cookie", side_effect=RevokedSessionCookieError("revoked")):
+        res = client_with_auth.get(
+            "/api/auth/me",
+            headers={"Cookie": "__Host-cinequeue_session=revoked_cookie"},
+        )
+        assert res.status_code == 401
+
+    # 3. Revoked Bearer token is rejected immediately (never falls back to session cookie)
+    with patch("firebase_admin.auth.verify_id_token", side_effect=RevokedIdTokenError("revoked")) as mock_verify_id, \
+         patch("firebase_admin.auth.verify_session_cookie", return_value=claims) as mock_verify_cookie:
+        res = client_with_auth.get(
+            "/api/auth/me",
+            headers={
+                "Authorization": "Bearer revoked_bearer",
+                "Cookie": "__Host-cinequeue_session=cookie_tok",
+            },
+        )
+        assert res.status_code == 401
+        mock_verify_id.assert_called_once_with(
+            "revoked_bearer", check_revoked=True, clock_skew_seconds=60
+        )
+        mock_verify_cookie.assert_not_called()
+
+    # 4. Admin Bearer auth enforces check_revoked=True and rejects revoked ID tokens
+    with patch("firebase_admin.auth.verify_id_token", side_effect=RevokedIdTokenError("revoked")) as mock_admin_verify:
+        res = client_with_auth.get(
+            "/api/admin/me",
+            headers={"Authorization": "Bearer revoked_admin_bearer"},
+        )
+        assert res.status_code == 401
+        mock_admin_verify.assert_called_once_with(
+            "revoked_admin_bearer", check_revoked=True, clock_skew_seconds=60
+        )
+
+    # 5. Bearer-only /api/auth/logout revokes Firebase refresh tokens
+    csrf_resp = client_with_auth.get("/api/auth/csrf")
+    csrf_token = csrf_resp.json()["csrf_token"]
+    with patch("app.routers.auth.firebase_auth.verify_id_token", return_value={"uid": "bearer_logout_uid"}) as mock_logout_verify, \
+         patch("app.routers.auth.firebase_auth.revoke_refresh_tokens") as mock_revoke:
+        res = client_with_auth.post(
+            "/api/auth/logout",
+            json={"csrf_token": csrf_token},
+            headers={
+                "Origin": valid_origin,
+                "Authorization": "Bearer active_bearer_tok",
+            },
+        )
+        assert res.status_code == 200
+        mock_logout_verify.assert_called_once_with(
+            "active_bearer_tok", check_revoked=False, clock_skew_seconds=60
+        )
+        mock_revoke.assert_called_once_with("bearer_logout_uid")
+
+
+def test_admin_session_rejects_raw_hash_cookie_and_invalid_username(client_with_auth):
+    from datetime import datetime, timedelta, timezone
+    from app.config import ADMIN_SESSION_COOKIE_NAME
+    from app.services.admin_auth import generate_salt, hash_password, hash_session_token
+
+    repo = client_with_auth.app.state.watchlist_repo
+    salt = generate_salt()
+    repo.create_admin_user("sec_admin@example.com", hash_password("StrongAdminPass2026!", salt), salt)
+    raw_token = "raw_admin_secret_token_xyz"
+    stored_hash = hash_session_token(raw_token)
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    repo.create_admin_session(stored_hash, "sec_admin@example.com", expires_at)
+
+    # Submitting the stored SHA-256 hash directly as the cookie must fail
+    client_with_auth.cookies.set(ADMIN_SESSION_COOKIE_NAME, stored_hash)
+    bad_res = client_with_auth.get("/api/admin/me")
+    assert bad_res.status_code == 401
+
+    # Submitting the raw token succeeds
+    client_with_auth.cookies.set(ADMIN_SESSION_COOKIE_NAME, raw_token)
+    good_res = client_with_auth.get("/api/admin/me")
+    assert good_res.status_code == 200
+    assert good_res.json() == {"username": "sec_admin@example.com"}
+
+    # Path traversal username in /api/admin/login returns 401 instead of 500
+    csrf_token = client_with_auth.get("/api/auth/csrf").json()["csrf_token"]
+    with patch.object(repo, "get_admin_user", side_effect=ValueError("Invalid Firestore username")):
+        login_res = client_with_auth.post(
+            "/api/admin/login",
+            json={"username": "../evil", "password": "wrong", "csrf_token": csrf_token},
+            headers={"Origin": "https://cinequeue-7tvty3vmvq-uw.a.run.app"},
+        )
+        assert login_res.status_code == 401
+
+
+def test_firestore_id_validation_and_briefing_session_id_regex(client):
+    from app.firestore_repo import FirestoreWatchlistRepository
+
+    # /api/agent/briefing rejects traversal/invalid session_id patterns with 422
+    for bad_sid in ("../evil", "a/b", ".hidden", "sess with space"):
+        res = client.get("/api/agent/briefing", params={"session_id": bad_sid})
+        assert res.status_code == 422
+
+    # Valid session_id format passes validation
+    ok_res = client.get("/api/agent/briefing", params={"session_id": "sess_1734000_abc-1.2"})
+    assert ok_res.status_code == 200
+
+    mock_db = MagicMock()
+    with patch("app.firestore_repo.firestore.Client", return_value=mock_db):
+        fs_repo = FirestoreWatchlistRepository(project="sec-test")
+
+    for bad_id in ("../evil", "a/b", "..", "."):
+        mock_db.reset_mock()
+        with pytest.raises(ValueError):
+            fs_repo.get_admin_session(bad_id)
+        with pytest.raises(ValueError):
+            fs_repo.get_admin_user(bad_id)
+        with pytest.raises(ValueError):
+            fs_repo.get_agent_session("valid_user", bad_id)
+        with pytest.raises(ValueError):
+            fs_repo.save_agent_session("valid_user", bad_id, {"ok": True})
+        with pytest.raises(ValueError):
+            fs_repo.remove_query_memory("valid_user", bad_id)
+        with pytest.raises(ValueError):
+            fs_repo.get_daily_greeting("valid_user", bad_id)
+        with pytest.raises(ValueError):
+            fs_repo.rate_movie(bad_id, "movie", 550, "Fight Club", None, None, 5)
+        with pytest.raises(ValueError):
+            fs_repo.delete_rated_movie(bad_id, "movie", 550)
+        with pytest.raises(ValueError):
+            fs_repo.apply_sync_operation(
+                bad_id,
+                {
+                    "operationId": "op1",
+                    "entityId": "movie_550",
+                    "operationType": "upsert",
+                    "baseRevision": "absent",
+                    "payload": {"tmdbId": 550, "mediaType": "movie", "title": "Fight Club"},
+                },
+            )
+        mock_db.collection.assert_not_called()
+
+
+def test_agent_chat_propose_actions_does_not_mutate_db(client):
+    from app.main import app
+
+    repo = app.state.watchlist_repo
+    mock_tmdb = AsyncMock()
+    mock_tmdb.search = AsyncMock(return_value=[{
+        "id": 550,
+        "title": "Fight Club",
+        "media_type": "movie",
+        "release_date": "1999-10-15",
+        "poster_path": "/fc.jpg",
+    }])
+    app.state.tmdb = mock_tmdb
+
+    with patch("app.services.agent_service.ENABLE_AI_CALLS", False):
+        res = client.post(
+            "/api/agent/chat",
+            json={"message": "Add Fight Club to my watched list and rate it 5 stars", "propose_actions": True},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["actions_taken"] == []
+    assert len(body["proposed_actions"]) == 1
+    assert body["proposed_actions"][0]["action"] == "rate_movie"
+    assert body["proposed_actions"][0]["tmdb_id"] == 550
+    assert repo.list_items("local_test_user") == []
+    assert repo.list_rated_movies("local_test_user") == []
+
+
+def test_watchlist_delete_clears_rated_movies_and_db_error_returns_503(client):
+    from app.main import app
+
+    repo = app.state.watchlist_repo
+    uid = "local_test_user"
+    repo.add_item(uid, "movie", 550, "Fight Club", "/fc.jpg", "1999-10-15", status="watched", user_rating=5)
+    assert len(repo.list_rated_movies(uid)) == 1
+    assert len(repo.sync_snapshot(uid)) == 1
+
+    # Deleting from watchlist atomically clears rated_movies so sync_snapshot won't resurrect it
+    del_res = client.delete("/api/watchlist/movie/550")
+    assert del_res.status_code == 200
+    assert repo.list_rated_movies(uid) == []
+    assert repo.sync_snapshot(uid) == []
+
+    # DB failure during delete_rated_movie propagates as 503 instead of 404
+    with patch.object(repo, "delete_rated_movie", side_effect=RuntimeError("firestore outage")):
+        err_res = client.delete("/api/ratings/movie/550")
+        assert err_res.status_code == 503
