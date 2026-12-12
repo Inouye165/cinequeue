@@ -5,7 +5,7 @@ import { api } from "../../api";
 import { db, type SyncRecord } from "../../db/cinequeueDb";
 import { movieService } from "../../services/movieService";
 import { syncService } from "../../services/syncService";
-import { AgentModal } from "../AgentModal";
+import { AGENT_SUGGESTIONS, AgentModal, RENTAL_PRICE_SUGGESTION } from "../AgentModal";
 
 type ServerState = Map<string, SyncRecord>;
 
@@ -668,5 +668,150 @@ describe("Agent Confirmation -> MovieService -> SyncService Real Integration", (
       expect(legacyPush).toBeDefined();
     });
     expect(Object.prototype.hasOwnProperty.call(legacyPush, "targetRentalPrice")).toBe(false);
+  });
+
+  it("Scenario 9: Oppenheimer clickable suggestion works when enabled and track_price_drops toggle enforces UI/sync parity", async () => {
+    const serverStore: ServerState = new Map();
+    const { fetchMock, getCounts } = createSyncFetchMock(serverStore);
+    vi.stubGlobal("fetch", fetchMock);
+    syncService.setAuthenticatedOwner(OWNER);
+
+    let persistedTrackPriceDrops = true;
+    vi.spyOn(api, "agentSettings").mockImplementation(async () => ({
+      personality_preset: "cinephile",
+      custom_prompt: "",
+      location: "",
+      notify_on_login: true,
+      auto_add_mentioned: true,
+      track_price_drops: persistedTrackPriceDrops,
+      auto_speak_briefing: false,
+    }));
+    const saveSettingsSpy = vi.spyOn(api, "saveAgentSettings").mockImplementation(async (next) => {
+      persistedTrackPriceDrops = Boolean(next.track_price_drops);
+      return {
+        personality_preset: next.personality_preset ?? "cinephile",
+        custom_prompt: next.custom_prompt ?? "",
+        location: next.location ?? "",
+        notify_on_login: next.notify_on_login ?? true,
+        auto_add_mentioned: next.auto_add_mentioned ?? true,
+        track_price_drops: persistedTrackPriceDrops,
+        auto_speak_briefing: next.auto_speak_briefing ?? false,
+      };
+    });
+
+    // 1) Click actual Oppenheimer suggestion chip when enabled -> proposes $4.00 -> Cancel leaves clean -> Confirm saves $4.00
+    expect(AGENT_SUGGESTIONS).toContain(RENTAL_PRICE_SUGGESTION);
+    const chatSpy = vi
+      .spyOn(api, "sendAgentChatMessage")
+      .mockResolvedValueOnce({
+        message: { id: 201, role: "assistant", content: "Confirm Oppenheimer target?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+        actions_taken: [],
+        proposed_actions: [
+          {
+            action: "add_monitoring",
+            tmdb_id: 872585,
+            media_type: "movie",
+            title: "Oppenheimer",
+            status: "following",
+            target_rental_price: 4,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        message: { id: 204, role: "assistant", content: "Confirm Oppenheimer target?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+        actions_taken: [],
+        proposed_actions: [
+          {
+            action: "add_monitoring",
+            tmdb_id: 872585,
+            media_type: "movie",
+            title: "Oppenheimer",
+            status: "following",
+            target_rental_price: 4,
+          },
+        ],
+      });
+
+    const { rerender } = render(<AgentModal ownerId={OWNER} isOpen={true} onClose={vi.fn()} />);
+    const suggestionBtn = await screen.findByRole("button", { name: RENTAL_PRICE_SUGGESTION });
+    fireEvent.click(suggestionBtn);
+
+    expect(chatSpy).toHaveBeenCalledWith(RENTAL_PRICE_SUGGESTION, true);
+    const oppInput = (await screen.findByLabelText("Rental price target for Oppenheimer")) as HTMLInputElement;
+    expect(oppInput.value).toBe("4.00");
+
+    // Cancel first -> DB & sync unchanged
+    fireEvent.click(screen.getByRole("button", { name: "Cancel All" }));
+    expect(await db.movies.get([OWNER, "movie_872585"])).toBeUndefined();
+    expect(getCounts().totalSyncRequests).toBe(0);
+
+    // Trigger again and confirm -> saves targetRentalPrice: 4
+    const chatInput = screen.getByPlaceholderText(/set price targets/i);
+    fireEvent.change(chatInput, { target: { value: RENTAL_PRICE_SUGGESTION } });
+    fireEvent.submit(chatInput.closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm & Apply \(1\)/i }));
+    await waitFor(() => expect(serverStore.get("movie_872585")?.targetRentalPrice).toBe(4));
+
+    // 2) Toggle Save Rental Price Targets OFF in Settings tab and save -> hides price suggestion chip and target input
+    fireEvent.click(screen.getByRole("button", { name: /Personality & Settings/i }));
+    const toggle = (await screen.findByLabelText(/Save Rental Price Targets/i)) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /Save Agent Settings/i }));
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalledWith(expect.objectContaining({ track_price_drops: false })));
+
+    fireEvent.click(screen.getByRole("button", { name: /Chat Memory/i }));
+    // Reopen fresh modal -> persisted track_price_drops: false hides price suggestion chip while keeping the other 4
+    rerender(<AgentModal ownerId={OWNER} isOpen={false} onClose={vi.fn()} />);
+    rerender(<AgentModal ownerId={OWNER} isOpen={true} onClose={vi.fn()} />);
+    await screen.findByRole("button", { name: AGENT_SUGGESTIONS[0] });
+    expect(screen.queryByRole("button", { name: RENTAL_PRICE_SUGGESTION })).toBeNull();
+
+    // 3) Check disabled manual request, non-price queue add (hides Target $ input and preserves $4), and explicit clear
+    const prevSyncCount = getCounts().totalSyncRequests;
+    chatSpy.mockResolvedValueOnce({
+      message: {
+        id: 202,
+        role: "assistant",
+        content: "Saving rental price targets is currently disabled. Enable 'Save Rental Price Targets' in AI Agent Settings.",
+        created_at: "2026-12-12T00:00:00Z",
+        actions: [],
+      },
+      actions_taken: [],
+      proposed_actions: [],
+    });
+    const disabledInput = screen.getByPlaceholderText(/Ask about movies or add titles to monitoring/i);
+    fireEvent.change(disabledInput, { target: { value: "Monitor Dune for under $3" } });
+    fireEvent.submit(disabledInput.closest("form")!);
+    expect(await screen.findByText(/Saving rental price targets is currently disabled/i)).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(getCounts().totalSyncRequests).toBe(prevSyncCount);
+
+    chatSpy.mockResolvedValueOnce({
+      message: { id: 203, role: "assistant", content: "Confirm adding Oppenheimer?", created_at: "2026-12-12T00:00:00Z", actions: [] },
+      actions_taken: [],
+      proposed_actions: [
+        { action: "add_monitoring", tmdb_id: 872585, media_type: "movie", title: "Oppenheimer", status: "queue" },
+      ],
+    });
+    fireEvent.change(disabledInput, { target: { value: "Add Oppenheimer to my queue" } });
+    fireEvent.submit(disabledInput.closest("form")!);
+    await screen.findByRole("button", { name: /Confirm & Apply \(1\)/i });
+    expect(screen.queryByLabelText("Rental price target for Oppenheimer")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Apply \(1\)/i }));
+    await waitFor(() => expect(serverStore.get("movie_872585")?.status).toBe("queue"));
+    expect((await db.movies.get([OWNER, "movie_872585"]))?.targetRentalPrice).toBe(4);
+
+    // 4) Switch setting back ON and confirm suggestion returns after reload
+    fireEvent.click(screen.getByRole("button", { name: /Personality & Settings/i }));
+    const toggleBackOn = (await screen.findByLabelText(/Save Rental Price Targets/i)) as HTMLInputElement;
+    expect(toggleBackOn.checked).toBe(false);
+    fireEvent.click(toggleBackOn);
+    fireEvent.click(screen.getByRole("button", { name: /Save Agent Settings/i }));
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalledWith(expect.objectContaining({ track_price_drops: true })));
+    rerender(<AgentModal ownerId={OWNER} isOpen={false} onClose={vi.fn()} />);
+    rerender(<AgentModal ownerId={OWNER} isOpen={true} onClose={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: RENTAL_PRICE_SUGGESTION })).toBeTruthy();
   });
 });

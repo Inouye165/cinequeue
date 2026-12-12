@@ -35,6 +35,7 @@ interface ActionConfirmationModalProps {
   onClose: () => void;
   proposedItems: PendingActionItem[];
   onConfirm: (confirmedItems: PendingActionItem[]) => Promise<void>;
+  trackPriceTargetsEnabled?: boolean;
 }
 
 const OWNED_FORMAT_LABELS: Record<string, string> = {
@@ -94,6 +95,7 @@ export function ActionConfirmationModal({
   onClose,
   proposedItems,
   onConfirm,
+  trackPriceTargetsEnabled = true,
 }: ActionConfirmationModalProps) {
   const [items, setItems] = useState<PendingActionItem[]>(proposedItems);
   const [priceInputs, setPriceInputs] = useState<Record<string, string>>({});
@@ -534,7 +536,7 @@ export function ActionConfirmationModal({
                     </div>
                   )}
 
-                  {item.checked && isMonitoring && !item.clear_target_rental_price && (
+                  {item.checked && trackPriceTargetsEnabled && isMonitoring && !item.clear_target_rental_price && (
                     <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.78rem", color: "#cbd5e1" }}>
                       <span>Target $</span>
                       <input

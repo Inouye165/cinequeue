@@ -25,12 +25,14 @@ const PRESETS: { id: PersonalityPreset; name: string; icon: string; desc: string
   { id: "custom", name: "Custom Persona", icon: "✍️", desc: "Define your own unique AI system instructions and tone." },
 ];
 
-const SUGGESTIONS = [
+export const RENTAL_PRICE_SUGGESTION = "Save a $4 rental price target for Oppenheimer";
+
+export const AGENT_SUGGESTIONS = [
   "🎲 Quiz me on 5 movies!",
   "⭐️ What movies have I rated?",
   "🎬 Recommend a free movie to stream",
   "What updates do I have on my monitored shows?",
-  "Save a $4 rental price target for Oppenheimer",
+  RENTAL_PRICE_SUGGESTION,
 ];
 
 
@@ -135,7 +137,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
         void loadLogs();
       }
     }
-  }, [isOpen, initialTab]);
+  }, [isOpen, initialTab, ownerId]);
 
   useEffect(() => {
     if (isOpen && activeTab === "logs") {
@@ -451,7 +453,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     setSavingSettings(true);
     try {
       const updated = await api.saveAgentSettings(payload);
-      setSettings(updated);
+      setSettings((prev) => ({ ...prev, ...updated }));
       setSettingsSavedToast(true);
       setTimeout(() => setSettingsSavedToast(false), 3000);
     } catch (err) {
@@ -460,6 +462,10 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
       setSavingSettings(false);
     }
   };
+
+  const visibleSuggestions = settings.track_price_drops
+    ? AGENT_SUGGESTIONS
+    : AGENT_SUGGESTIONS.filter((s) => s !== RENTAL_PRICE_SUGGESTION);
 
   if (!isOpen) return null;
 
@@ -532,10 +538,14 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 ) : messages.length === 0 ? (
                   <div className="agent-empty-chat">
                     <p className="empty-title">👋 Hello! I'm your Cinequeue AI Agent.</p>
-                    <p>I monitor your shows, track upcoming releases, save rental price targets, and remember your taste!</p>
+                    <p>
+                      {settings.track_price_drops
+                        ? "I monitor your shows, track upcoming releases, save rental price targets, and remember your taste!"
+                        : "I monitor your shows, track upcoming releases, and remember your taste!"}
+                    </p>
                     <div className="suggestions-prompt">Try asking:</div>
                     <div className="suggestions-list">
-                      {SUGGESTIONS.map((s, idx) => (
+                      {visibleSuggestions.map((s, idx) => (
                         <button key={idx} className="suggestion-chip" onClick={() => void handleSendMessage(s)}>
                           {s}
                         </button>
@@ -769,7 +779,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                 >
                   <input
                     type="text"
-                    placeholder="Ask about movies, add titles to monitoring, or set price targets..."
+                    placeholder={
+                      settings.track_price_drops
+                        ? "Ask about movies, add titles to monitoring, or set price targets..."
+                        : "Ask about movies or add titles to monitoring..."
+                    }
                     value={inputMessage}
                     onChange={(e) => setInputMessage(e.target.value)}
                     disabled={sending}
@@ -877,7 +891,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                   />
                   <div className="toggle-text">
                     <span className="toggle-label">🏷️ Save Rental Price Targets</span>
-                    <span className="toggle-sub">Detect dollar price targets in chat and save them as preferences (live rental price-drop alerts are not connected to a pricing feed)</span>
+                    <span className="toggle-sub">Allow the AI agent to detect and save rental price target preferences from chat (existing targets stay saved when off; live rental price-drop alerts are not connected to a pricing feed)</span>
                   </div>
                 </label>
 
@@ -1065,6 +1079,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
           onClose={() => setShowConfirmModal(false)}
           proposedItems={pendingConfirmItems}
           onConfirm={handleConfirmBatchActions}
+          trackPriceTargetsEnabled={settings.track_price_drops}
         />
       )}
     </div>
