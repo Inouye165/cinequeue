@@ -2571,7 +2571,8 @@ class AiAgentService:
         from app.decision_models import get_current_run_context
         run_ctx = get_current_run_context()
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        http_timeout = 45.0 if max_output_tokens > 1000 else 15.0
+        async with httpx.AsyncClient(timeout=http_timeout) as client:
             for idx, model_name in enumerate(models_to_try, start=1):
                 is_fallback = (idx > 1)
                 start_time_iso = datetime.now(timezone.utc).isoformat()

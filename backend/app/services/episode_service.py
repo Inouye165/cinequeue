@@ -405,7 +405,7 @@ async def _generate_episode_insights(
         result = await AiAgentService._call_gemini_api(
             system_instruction=system_instruction,
             user_message=user_message,
-            max_output_tokens=2400,
+            max_output_tokens=8192,
             caller="episode_viewer",
             user_id=user_id,
             repo=repo,
