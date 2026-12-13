@@ -396,3 +396,62 @@ export interface SportsPreferences {
   setup_completed: boolean;
   updated_at?: string | null;
 }
+
+export interface TvSeasonSummary {
+  season_number: number;
+  name: string;
+  air_date?: string | null;
+  year?: string | null;
+  episode_count: number;
+  poster_url?: string | null;
+}
+
+export interface EpisodeCastMember {
+  id?: number | null;
+  name: string;
+  character?: string | null;
+  profile_url?: string | null;
+  order?: number | null;
+}
+
+export interface TvEpisodeSummary {
+  episode_number: number;
+  season_number: number;
+  name: string;
+  overview?: string;
+  air_date?: string | null;
+  runtime?: number | null;
+  vote_average?: number | null;
+  still_url?: string | null;
+  guest_stars?: EpisodeCastMember[];
+}
+
+export interface TvSeasonResponse {
+  tmdb_id: number;
+  season_number: number;
+  name: string;
+  air_date?: string | null;
+  year?: string | null;
+  episode_count: number;
+  poster_url?: string | null;
+  episodes: TvEpisodeSummary[];
+  cached?: boolean;
+}
+
+export interface TvEpisodeDetail {
+  tmdb_id: number;
+  season_number: number;
+  episode_number: number;
+  name: string;
+  air_date?: string | null;
+  runtime?: number | null;
+  vote_average?: number | null;
+  still_url?: string | null;
+  summary: string;
+  expanded_description: string;
+  easter_eggs: string[];
+  cast: EpisodeCastMember[];
+  guest_stars: EpisodeCastMember[];
+  ai_enriched?: boolean;
+  cached?: boolean;
+}

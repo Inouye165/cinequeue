@@ -556,4 +556,18 @@ export const api = {
   }>) => {
     return Promise.all(items.map((item) => api.rateMovie(item)));
   },
+
+  // TV Episodes Viewer endpoints (database-cached)
+  tvSeasons: (tmdbId: number, forceRefresh = false) =>
+    request<{ tmdb_id: number; seasons: import("./types").TvSeasonSummary[]; cached?: boolean }>(
+      `/api/tv/${tmdbId}/seasons${forceRefresh ? "?force_refresh=true" : ""}`
+    ),
+  tvSeasonEpisodes: (tmdbId: number, seasonNumber: number, forceRefresh = false) =>
+    request<import("./types").TvSeasonResponse>(
+      `/api/tv/${tmdbId}/seasons/${seasonNumber}${forceRefresh ? "?force_refresh=true" : ""}`
+    ),
+  tvEpisodeDetail: (tmdbId: number, seasonNumber: number, episodeNumber: number, forceRefresh = false) =>
+    request<import("./types").TvEpisodeDetail>(
+      `/api/tv/${tmdbId}/seasons/${seasonNumber}/episodes/${episodeNumber}${forceRefresh ? "?force_refresh=true" : ""}`
+    ),
 };

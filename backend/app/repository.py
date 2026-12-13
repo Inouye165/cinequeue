@@ -484,3 +484,39 @@ class WatchlistRepository(ABC):
     def save_sports_preferences(self, user_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
         """Save or update user's sports streaming services, tracked teams, and queue preferences."""
         ...
+
+    @abstractmethod
+    def list_tv_seasons(self, tmdb_id: int) -> list[dict[str, Any]]:
+        """List cached TV season summaries for a show."""
+        ...
+
+    @abstractmethod
+    def save_tv_seasons_summary(self, tmdb_id: int, seasons: list[dict[str, Any]]) -> None:
+        """Persist TV season summaries for a show without clearing cached episode lists."""
+        ...
+
+    @abstractmethod
+    def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any] | None:
+        """Return cached season metadata and episodes list, or None if episodes are not cached."""
+        ...
+
+    @abstractmethod
+    def save_tv_season_episodes(self, tmdb_id: int, season_number: int, season_data: dict[str, Any]) -> None:
+        """Persist full episode list for a TV season."""
+        ...
+
+    @abstractmethod
+    def get_tv_episode_detail(self, tmdb_id: int, season_number: int, episode_number: int) -> dict[str, Any] | None:
+        """Return cached full detail (summary, easter eggs, expanded description, cast, guest stars) for an episode."""
+        ...
+
+    @abstractmethod
+    def save_tv_episode_detail(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        episode_number: int,
+        detail: dict[str, Any],
+    ) -> None:
+        """Persist full detail for a TV episode."""
+        ...

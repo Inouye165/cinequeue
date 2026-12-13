@@ -24,7 +24,7 @@ from app.config import (
     ADMIN_SESSION_COOKIE_NAME,
 )
 from app.logging_config import setup_logging
-from app.routers import movies, watchlist, auth, admin, agent, ratings, sync, sports
+from app.routers import movies, watchlist, auth, admin, agent, ratings, sync, sports, episodes
 from app.services.tmdb import TmdbClient
 
 setup_logging()
@@ -439,6 +439,7 @@ app.include_router(watchlist.router)
 app.include_router(ratings.router)
 app.include_router(sync.router)
 app.include_router(sports.router)
+app.include_router(episodes.router)
 app.include_router(movies.router)
 
 

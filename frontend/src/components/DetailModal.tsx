@@ -3,6 +3,7 @@ import type { MediaDetails, Trailer } from "../types";
 import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
+import { EpisodesViewer } from "./EpisodesViewer";
 
 interface Props {
   details: MediaDetails;
@@ -130,6 +131,12 @@ export function DetailModal({
   const releaseInfo = details.release_info as Record<string, string | number | null | undefined>;
   const touchStartYRef = useRef<number | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [showEpisodes, setShowEpisodes] = useState(false);
+  const episodesSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setShowEpisodes(false);
+  }, [details.id, details.media_type]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -316,6 +323,27 @@ export function DetailModal({
                   {playTarget.label}
                 </button>
 
+                {details.media_type === "tv" && (
+                  <button
+                    type="button"
+                    className={`pill-button ${showEpisodes ? "primary" : "secondary"} episodes-toggle-pill`}
+                    aria-expanded={showEpisodes}
+                    onClick={() => {
+                      setShowEpisodes((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          requestAnimationFrame(() => {
+                            episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                          });
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    📺 Episodes
+                  </button>
+                )}
+
                 {/* Queue / Following buttons */}
                 {!isOwned && (
                   <>
@@ -447,6 +475,15 @@ export function DetailModal({
         </div>
 
         <div className="detail-content">
+          {details.media_type === "tv" && showEpisodes ? (
+            <div ref={episodesSectionRef}>
+              <EpisodesViewer
+                tmdbId={details.id}
+                showTitle={details.title}
+                initialSeasons={details.seasons}
+              />
+            </div>
+          ) : null}
           {details.overview ? <p>{details.overview}</p> : null}
 
           {details.cast_changes && (

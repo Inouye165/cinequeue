@@ -1508,3 +1508,74 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             return updated
 
         return _save_tx(self._db.transaction(), doc_ref)
+
+    def list_tv_seasons(self, tmdb_id: int) -> list[dict[str, Any]]:
+        doc = self._db.collection("tv_seasons_index").document(str(tmdb_id)).get()
+        if not doc.exists:
+            return []
+        data = doc.to_dict() or {}
+        seasons = data.get("seasons")
+        return list(seasons) if isinstance(seasons, list) else []
+
+    def save_tv_seasons_summary(self, tmdb_id: int, seasons: list[dict[str, Any]]) -> None:
+        now = self.utc_now_iso()
+        self._db.collection("tv_seasons_index").document(str(tmdb_id)).set(
+            {
+                "tmdb_id": tmdb_id,
+                "seasons": seasons,
+                "updated_at": now,
+            },
+            merge=True,
+        )
+
+    def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any] | None:
+        doc = (
+            self._db.collection("tv_seasons_cache")
+            .document(f"{tmdb_id}_s{season_number}")
+            .get()
+        )
+        if not doc.exists:
+            return None
+        data = doc.to_dict() or {}
+        if not isinstance(data.get("episodes"), list):
+            return None
+        return data
+
+    def save_tv_season_episodes(self, tmdb_id: int, season_number: int, season_data: dict[str, Any]) -> None:
+        now = self.utc_now_iso()
+        payload = {
+            **season_data,
+            "tmdb_id": tmdb_id,
+            "season_number": season_number,
+            "updated_at": now,
+        }
+        self._db.collection("tv_seasons_cache").document(f"{tmdb_id}_s{season_number}").set(payload)
+
+    def get_tv_episode_detail(self, tmdb_id: int, season_number: int, episode_number: int) -> dict[str, Any] | None:
+        doc = (
+            self._db.collection("tv_episodes_cache")
+            .document(f"{tmdb_id}_s{season_number}_e{episode_number}")
+            .get()
+        )
+        if not doc.exists:
+            return None
+        return doc.to_dict() or None
+
+    def save_tv_episode_detail(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        episode_number: int,
+        detail: dict[str, Any],
+    ) -> None:
+        now = self.utc_now_iso()
+        payload = {
+            **detail,
+            "tmdb_id": tmdb_id,
+            "season_number": season_number,
+            "episode_number": episode_number,
+            "updated_at": now,
+        }
+        self._db.collection("tv_episodes_cache").document(
+            f"{tmdb_id}_s{season_number}_e{episode_number}"
+        ).set(payload)

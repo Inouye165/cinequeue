@@ -474,6 +474,44 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tv_seasons_cache (
+                    tmdb_id INTEGER NOT NULL,
+                    season_number INTEGER NOT NULL,
+                    name TEXT,
+                    air_date TEXT,
+                    year TEXT,
+                    episode_count INTEGER,
+                    poster_url TEXT,
+                    episodes_json TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tmdb_id, season_number)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tv_episodes_cache (
+                    tmdb_id INTEGER NOT NULL,
+                    season_number INTEGER NOT NULL,
+                    episode_number INTEGER NOT NULL,
+                    name TEXT,
+                    air_date TEXT,
+                    runtime INTEGER,
+                    vote_average REAL,
+                    still_url TEXT,
+                    summary TEXT,
+                    expanded_description TEXT,
+                    easter_eggs_json TEXT,
+                    cast_json TEXT,
+                    guest_stars_json TEXT,
+                    ai_enriched INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tmdb_id, season_number, episode_number)
+                )
+                """
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_watchlist_user_added ON watchlist(user_id, added_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_rated_movies_user_updated ON rated_movies(user_id, updated_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_user_id ON agent_conversations(user_id, id DESC)")
@@ -2089,3 +2127,204 @@ class SqliteWatchlistRepository(WatchlistRepository):
             "setup_completed": bool(setup_completed),
             "updated_at": now,
         }
+
+    def list_tv_seasons(self, tmdb_id: int) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT season_number, name, air_date, year, episode_count, poster_url, updated_at
+                FROM tv_seasons_cache
+                WHERE tmdb_id = ?
+                ORDER BY CASE WHEN season_number = 0 THEN 1 ELSE 0 END ASC, season_number ASC
+                """,
+                (tmdb_id,),
+            ).fetchall()
+        return [
+            {
+                "season_number": row["season_number"],
+                "name": row["name"] or f"Season {row['season_number']}",
+                "air_date": row["air_date"],
+                "year": row["year"],
+                "episode_count": row["episode_count"] or 0,
+                "poster_url": row["poster_url"],
+            }
+            for row in rows
+        ]
+
+    def save_tv_seasons_summary(self, tmdb_id: int, seasons: list[dict[str, Any]]) -> None:
+        now = self.utc_now_iso()
+        with self._connection() as conn:
+            for season in seasons:
+                s_num = season.get("season_number")
+                if s_num is None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO tv_seasons_cache (
+                        tmdb_id, season_number, name, air_date, year, episode_count, poster_url, episodes_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    ON CONFLICT(tmdb_id, season_number) DO UPDATE SET
+                        name = excluded.name,
+                        air_date = excluded.air_date,
+                        year = excluded.year,
+                        episode_count = excluded.episode_count,
+                        poster_url = excluded.poster_url,
+                        episodes_json = COALESCE(tv_seasons_cache.episodes_json, excluded.episodes_json),
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        tmdb_id,
+                        int(s_num),
+                        season.get("name"),
+                        season.get("air_date"),
+                        season.get("year"),
+                        season.get("episode_count", 0),
+                        season.get("poster_url"),
+                        now,
+                    ),
+                )
+
+    def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT season_number, name, air_date, year, episode_count, poster_url, episodes_json, updated_at
+                FROM tv_seasons_cache
+                WHERE tmdb_id = ? AND season_number = ?
+                """,
+                (tmdb_id, season_number),
+            ).fetchone()
+        if not row or row["episodes_json"] is None:
+            return None
+        try:
+            episodes = json.loads(row["episodes_json"])
+        except Exception:
+            return None
+        if not isinstance(episodes, list):
+            return None
+        return {
+            "tmdb_id": tmdb_id,
+            "season_number": row["season_number"],
+            "name": row["name"] or f"Season {row['season_number']}",
+            "air_date": row["air_date"],
+            "year": row["year"],
+            "episode_count": row["episode_count"] if row["episode_count"] is not None else len(episodes),
+            "poster_url": row["poster_url"],
+            "episodes": episodes,
+            "updated_at": row["updated_at"],
+        }
+
+    def save_tv_season_episodes(self, tmdb_id: int, season_number: int, season_data: dict[str, Any]) -> None:
+        now = self.utc_now_iso()
+        episodes = season_data.get("episodes") or []
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO tv_seasons_cache (
+                    tmdb_id, season_number, name, air_date, year, episode_count, poster_url, episodes_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tmdb_id, season_number) DO UPDATE SET
+                    name = excluded.name,
+                    air_date = excluded.air_date,
+                    year = excluded.year,
+                    episode_count = excluded.episode_count,
+                    poster_url = excluded.poster_url,
+                    episodes_json = excluded.episodes_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    tmdb_id,
+                    season_number,
+                    season_data.get("name"),
+                    season_data.get("air_date"),
+                    season_data.get("year"),
+                    season_data.get("episode_count", len(episodes)),
+                    season_data.get("poster_url"),
+                    json.dumps(episodes),
+                    now,
+                ),
+            )
+
+    def get_tv_episode_detail(self, tmdb_id: int, season_number: int, episode_number: int) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM tv_episodes_cache
+                WHERE tmdb_id = ? AND season_number = ? AND episode_number = ?
+                """,
+                (tmdb_id, season_number, episode_number),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            easter_eggs = json.loads(row["easter_eggs_json"] or "[]")
+            cast = json.loads(row["cast_json"] or "[]")
+            guest_stars = json.loads(row["guest_stars_json"] or "[]")
+        except Exception:
+            easter_eggs, cast, guest_stars = [], [], []
+        return {
+            "tmdb_id": row["tmdb_id"],
+            "season_number": row["season_number"],
+            "episode_number": row["episode_number"],
+            "name": row["name"] or f"Episode {row['episode_number']}",
+            "air_date": row["air_date"],
+            "runtime": row["runtime"],
+            "vote_average": row["vote_average"],
+            "still_url": row["still_url"],
+            "summary": row["summary"] or "",
+            "expanded_description": row["expanded_description"] or "",
+            "easter_eggs": easter_eggs if isinstance(easter_eggs, list) else [],
+            "cast": cast if isinstance(cast, list) else [],
+            "guest_stars": guest_stars if isinstance(guest_stars, list) else [],
+            "ai_enriched": bool(row["ai_enriched"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def save_tv_episode_detail(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        episode_number: int,
+        detail: dict[str, Any],
+    ) -> None:
+        now = self.utc_now_iso()
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO tv_episodes_cache (
+                    tmdb_id, season_number, episode_number, name, air_date, runtime, vote_average,
+                    still_url, summary, expanded_description, easter_eggs_json, cast_json, guest_stars_json,
+                    ai_enriched, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tmdb_id, season_number, episode_number) DO UPDATE SET
+                    name = excluded.name,
+                    air_date = excluded.air_date,
+                    runtime = excluded.runtime,
+                    vote_average = excluded.vote_average,
+                    still_url = excluded.still_url,
+                    summary = excluded.summary,
+                    expanded_description = excluded.expanded_description,
+                    easter_eggs_json = excluded.easter_eggs_json,
+                    cast_json = excluded.cast_json,
+                    guest_stars_json = excluded.guest_stars_json,
+                    ai_enriched = excluded.ai_enriched,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    tmdb_id,
+                    season_number,
+                    episode_number,
+                    detail.get("name"),
+                    detail.get("air_date"),
+                    detail.get("runtime"),
+                    detail.get("vote_average"),
+                    detail.get("still_url"),
+                    detail.get("summary") or "",
+                    detail.get("expanded_description") or "",
+                    json.dumps(detail.get("easter_eggs") or []),
+                    json.dumps(detail.get("cast") or []),
+                    json.dumps(detail.get("guest_stars") or []),
+                    1 if detail.get("ai_enriched") else 0,
+                    now,
+                ),
+            )
