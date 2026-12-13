@@ -558,16 +558,19 @@ export const movieService = {
     };
   },
 
-  async cacheDiscoveryFeed(feedKey: string, items: unknown[]): Promise<void> {
+  async cacheDiscoveryFeed(feedKey: string, items: unknown[], ownerId = "shared"): Promise<void> {
     await db.localMetadata.put({
-      key: `discovery_feed:${feedKey}`,
+      key: `discovery_feed:${ownerId}:${feedKey}`,
       value: items,
       updatedAt: new Date().toISOString(),
     });
   },
 
-  async getCachedDiscoveryFeed<T = unknown>(feedKey: string): Promise<{ items: T[]; updatedAt: string } | null> {
-    const record = await db.localMetadata.get(`discovery_feed:${feedKey}`);
+  async getCachedDiscoveryFeed<T = unknown>(
+    feedKey: string,
+    ownerId = "shared"
+  ): Promise<{ items: T[]; updatedAt: string } | null> {
+    const record = await db.localMetadata.get(`discovery_feed:${ownerId}:${feedKey}`);
     if (!record || !Array.isArray(record.value)) return null;
     return { items: record.value as T[], updatedAt: record.updatedAt };
   },
@@ -621,12 +624,15 @@ export const movieService = {
         await db.localMetadata.delete(`sync_cursor:${ownerId}`);
         await db.localMetadata.delete(`sports_prefs:${ownerId}`);
         await db.localMetadata.delete(`sports_schedule:${ownerId}`);
+        await db.localMetadata.delete(`spoiler_prefs:${ownerId}`);
+        await db.localMetadata.delete(`tv_progress:${ownerId}`);
         await db.localMetadata.delete("sports_schedule");
         await db.localMetadata
           .filter(
             (m) =>
               m.key.startsWith(`recovery:${ownerId}:`) ||
-              m.key.startsWith(`healed_sync:${ownerId}:`)
+              m.key.startsWith(`healed_sync:${ownerId}:`) ||
+              m.key.startsWith(`discovery_feed:${ownerId}:`)
           )
           .delete();
       } else {

@@ -65,7 +65,7 @@ describe("EpisodesViewer in DetailModal", () => {
     expect(screen.queryByRole("button", { name: /Episodes/i })).toBeNull();
 
     rerender(<DetailModal {...baseProps} details={tvDetails} />);
-    expect(screen.getByRole("button", { name: /Episodes/i })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Episodes/i }).length).toBeGreaterThanOrEqual(1);
   });
 
   it("loads years, episodes with cover images, summary, easter eggs, all guest actors, and expanded description", async () => {
@@ -133,21 +133,29 @@ describe("EpisodesViewer in DetailModal", () => {
     render(<DetailModal {...baseProps} onClose={onCloseParent} details={tvDetails} />);
 
     // Click Episodes pill
-    fireEvent.click(screen.getByRole("button", { name: /Episodes/i }));
+    fireEvent.click(screen.getByRole("button", { name: /📺 Episodes/i }));
     expect(screen.getByRole("tab", { name: /2007/i })).toBeTruthy();
     expect(screen.getByRole("tab", { name: /2008/i })).toBeTruthy();
 
     // Click 2007 year pill
     fireEvent.click(screen.getByRole("tab", { name: /2007/i }));
     await waitFor(() => {
-      expect(screen.getByText("Pilot")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Episode 1/i })).toBeTruthy();
     });
-    const coverImg = screen.getByAltText("Pilot cover") as HTMLImageElement;
-    expect(coverImg.src).toBe("https://image.tmdb.org/t/p/w500/pilot.jpg");
+    // Unwatched episode still is protected (no img rendered)
+    expect(screen.queryByAltText("Pilot cover")).toBeNull();
 
-    // Click the Pilot episode card -> opens popup dialog
-    fireEvent.click(screen.getByRole("button", { name: /Pilot/i }));
+    // Click the Episode 1 card -> opens protected popup dialog
+    fireEvent.click(screen.getByRole("button", { name: /Episode 1/i }));
     await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "Episode details" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Reveal episode details/i })).toBeTruthy();
+    });
+
+    // Click deliberate Reveal episode details -> calls api.tvEpisodeDetail with reveal=true
+    fireEvent.click(screen.getByRole("button", { name: /Reveal episode details/i }));
+    await waitFor(() => {
+      expect(detailSpy).toHaveBeenCalledWith(1418, 1, 1, false, true);
       expect(screen.getByRole("dialog", { name: "Pilot details" })).toBeTruthy();
       expect(screen.getByText("Short episode summary here.")).toBeTruthy();
     });
@@ -160,32 +168,34 @@ describe("EpisodesViewer in DetailModal", () => {
     expect(screen.getByText("Guest Star 12")).toBeTruthy();
     expect(screen.getByText("Johnny Galecki")).toBeTruthy();
 
-    // Expanded description & deep dive is hidden until toggled
+    // Expanded description & deep dive is hidden until toggled (and future_references/contradictions are suppressed by AI protection)
     expect(screen.queryByText("Deep dive paragraph two.")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Show Expanded Description & Deep Dive/i }));
     expect(screen.getByText("Deep dive paragraph one.")).toBeTruthy();
     expect(screen.getByText("Deep dive paragraph two.")).toBeTruthy();
     expect(screen.getByText('Sheldon: "That is my spot."')).toBeTruthy();
-    expect(screen.getByText("Sheldon's couch spot rule recurs across all 12 seasons.")).toBeTruthy();
-    expect(screen.getByText("Early sperm bank scene contradicts Sheldon's later personality.")).toBeTruthy();
+    expect(screen.queryByText("Sheldon's couch spot rule recurs across all 12 seasons.")).toBeNull();
+    expect(screen.queryByText("Early sperm bank scene contradicts Sheldon's later personality.")).toBeNull();
     expect(screen.getByText("Directed by James Burrows.")).toBeTruthy();
 
-    // Refresh button triggers force_refresh = true
+    // Refresh button triggers force_refresh = true (preserving reveal=true)
     fireEvent.click(screen.getByRole("button", { name: "Refresh episode details" }));
     await waitFor(() => {
-      expect(detailSpy).toHaveBeenCalledWith(1418, 1, 1, true);
+      expect(detailSpy).toHaveBeenCalledWith(1418, 1, 1, true, true);
     });
 
-    // Pressing Escape closes ONLY the episode popup, NOT the parent DetailModal
+    // Pressing Escape closes ONLY the episode popup, NOT the parent DetailModal, and resets reveal state
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Pilot details" })).toBeNull();
     expect(onCloseParent).not.toHaveBeenCalled();
 
-    // Re-open episode from in-memory cache and close via Close button
-    fireEvent.click(screen.getByRole("button", { name: /Pilot/i }));
-    expect(screen.getByRole("dialog", { name: "Pilot details" })).toBeTruthy();
+    // Re-open episode -> reset to protected until revealed again; close via Close button
+    fireEvent.click(screen.getByRole("button", { name: /Episode 1/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "Episode details" })).toBeTruthy();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Close episode details" }));
-    expect(screen.queryByRole("dialog", { name: "Pilot details" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Episode details" })).toBeNull();
     expect(onCloseParent).not.toHaveBeenCalled();
   });
 });

@@ -3,7 +3,16 @@ import type { MediaDetails, Trailer } from "../types";
 import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
+import { useSpoilerContext } from "../context/SpoilerContext";
+import {
+  canShowTvArtwork,
+  canShowTvOverview,
+  isEpisodeWatchedInProgress,
+  resolveEffectivePolicy,
+} from "../utils/spoilerPolicy";
 import { EpisodesViewer } from "./EpisodesViewer";
+import { SeriesProgressSection } from "./SeriesProgressSection";
+import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 
 interface Props {
   details: MediaDetails;
@@ -134,6 +143,37 @@ export function DetailModal({
   const [showEpisodes, setShowEpisodes] = useState(false);
   const episodesSectionRef = useRef<HTMLDivElement | null>(null);
 
+  const spoiler = useSpoilerContext();
+  const isTv = details.media_type === "tv";
+  const tvProgress = isTv ? spoiler?.getSeriesProgress(details.id) : undefined;
+  const tvPolicy = isTv
+    ? spoiler
+      ? spoiler.getEffectivePolicy(details.id)
+      : resolveEffectivePolicy(null, "default", details.spoiler_protection)
+    : null;
+  const showTvArtwork = !isTv || (tvPolicy ? canShowTvArtwork(tvPolicy, tvProgress, details.artwork_protected) : false);
+  const showTvOverview = !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, details.overview_protected) : false);
+  const showTvCastChanges = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_cast || tvProgress?.is_series_completed);
+  const showTvTrailers = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_season_artwork || tvProgress?.is_series_completed);
+  const showTvReviewsNews = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_summaries || tvProgress?.is_series_completed);
+  const safeBackdropUrl = showTvArtwork ? toSafeHttpUrl(details.backdrop_url) : null;
+  const safePosterUrl = showTvArtwork ? formatPosterUrl(details.poster_url || details.poster_path) : null;
+
+  const nextEpObj = releaseInfo.next_episode as { name?: string; season?: number; season_number?: number; episode?: number; episode_number?: number; days_label?: string } | undefined;
+  const nextEpSeason = nextEpObj?.season_number ?? nextEpObj?.season;
+  const nextEpNum = nextEpObj?.episode_number ?? nextEpObj?.episode;
+  const nextEpWatched = Boolean(
+    nextEpSeason !== undefined &&
+      nextEpNum !== undefined &&
+      isEpisodeWatchedInProgress(tvProgress, Number(nextEpSeason), Number(nextEpNum))
+  );
+  const safeNextEpName =
+    nextEpObj && (!isTv || !tvPolicy?.active || !tvPolicy.hide_unwatched_titles || nextEpWatched)
+      ? nextEpObj.name
+      : nextEpNum
+      ? `Episode ${nextEpNum}`
+      : "Upcoming Episode";
+
   useEffect(() => {
     setShowEpisodes(false);
   }, [details.id, details.media_type]);
@@ -226,14 +266,16 @@ export function DetailModal({
         <div
           className="detail-hero"
           style={
-            toSafeHttpUrl(details.backdrop_url)
-              ? { backgroundImage: `url(${toSafeHttpUrl(details.backdrop_url)})` }
+            safeBackdropUrl
+              ? { backgroundImage: `url(${safeBackdropUrl})` }
               : undefined
           }
         >
           <div className="detail-hero-content">
-            {formatPosterUrl(details.poster_url || details.poster_path) ? (
-              <img src={formatPosterUrl(details.poster_url || details.poster_path)!} alt="" />
+            {isTv && !showTvArtwork ? (
+              <SpoilerSafeArtwork variant="poster" label={details.title} className="detail-poster-protected" />
+            ) : safePosterUrl ? (
+              <img src={safePosterUrl} alt="" />
             ) : null}
             <div>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
@@ -267,7 +309,7 @@ export function DetailModal({
                 )}
               </div>
               <h2>{details.title}</h2>
-              {details.tagline ? <p className="detail-tagline">{details.tagline}</p> : null}
+              {details.tagline && showTvOverview ? <p className="detail-tagline">{details.tagline}</p> : null}
               <div className="meta-row">
                 {details.media_type === "tv" && details.next_season ? (
                   <div className="tv-seasons-info">
@@ -475,6 +517,23 @@ export function DetailModal({
         </div>
 
         <div className="detail-content">
+          {isTv && (
+            <SeriesProgressSection
+              details={details}
+              showEpisodesOpen={showEpisodes}
+              onViewEpisodes={() => {
+                setShowEpisodes((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    requestAnimationFrame(() => {
+                      episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                    });
+                  }
+                  return next;
+                });
+              }}
+            />
+          )}
           {details.media_type === "tv" && showEpisodes ? (
             <div ref={episodesSectionRef}>
               <EpisodesViewer
@@ -484,9 +543,15 @@ export function DetailModal({
               />
             </div>
           ) : null}
-          {details.overview ? <p>{details.overview}</p> : null}
+          {showTvOverview && details.overview ? (
+            <p>{details.overview}</p>
+          ) : isTv && !showTvOverview ? (
+            <p className="detail-spoiler-note">
+              🛡 Series description is hidden while spoiler protection is on.
+            </p>
+          ) : null}
 
-          {details.cast_changes && (
+          {showTvCastChanges && details.cast_changes && (
             (details.cast_changes.written_out?.length > 0 || details.cast_changes.returning_with_new_actors?.length > 0)
           ) ? (
             <section className="panel" style={{ padding: "20px" }}>
@@ -523,7 +588,7 @@ export function DetailModal({
             </section>
           ) : null}
 
-          {details.trailers && details.trailers.length > 0 ? (
+          {showTvTrailers && details.trailers && details.trailers.length > 0 ? (
             <section className="panel" style={{ padding: "20px" }}>
               <h4 style={{ margin: "0 0 16px" }}>Official Trailer</h4>
               <div className="trailers-container">
@@ -656,10 +721,10 @@ export function DetailModal({
                   {releaseInfo.digital ? <span>Digital: {String(releaseInfo.digital)}</span> : null}
                 </div>
               ) : null}
-              {details.media_type === "tv" && releaseInfo.next_episode ? (
+              {details.media_type === "tv" && nextEpObj ? (
                 <p>
-                  Next episode: {(releaseInfo.next_episode as { name?: string }).name} (
-                  {(releaseInfo.next_episode as { days_label?: string }).days_label})
+                  Next episode: {safeNextEpName} (
+                  {nextEpObj.days_label})
                 </p>
               ) : null}
               <p className="countdown">{details.days_label}</p>
@@ -668,7 +733,9 @@ export function DetailModal({
 
           <section className="panel">
             <h4>Reviews</h4>
-            {details.reviews.length ? (
+            {!showTvReviewsNews ? (
+              <p className="detail-spoiler-note">🛡 Reviews are hidden while spoiler protection is on.</p>
+            ) : details.reviews.length ? (
               details.reviews.map((review) => (
                 <article className="review" key={`${review.author}-${review.created_at}`}>
                   <strong>
@@ -690,7 +757,9 @@ export function DetailModal({
 
           <section className="panel">
             <h4>Latest news</h4>
-            {details.news.length ? (
+            {!showTvReviewsNews ? (
+              <p className="detail-spoiler-note">🛡 News headlines are hidden while spoiler protection is on.</p>
+            ) : details.news.length ? (
               details.news.map((article) => {
                 const safeArticleUrl = toSafeHttpUrl(article.url);
                 return (

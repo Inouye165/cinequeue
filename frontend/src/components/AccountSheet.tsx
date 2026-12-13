@@ -4,7 +4,8 @@ import { syncService, type SyncStatusInfo } from "../services/syncService";
 import { DEFAULT_STREAMING_SERVICES } from "../services/sportsService";
 import { DeviceDataPanel } from "./DeviceDataPanel";
 import { syncStatusLabel } from "../utils/syncStatusLabel";
-import type { StreamingServiceInfo } from "../types";
+import { useSpoilerContext } from "../context/SpoilerContext";
+import type { SpoilerPreferences, StreamingServiceInfo } from "../types";
 
 interface AccountSheetProps {
   isOpen: boolean;
@@ -39,6 +40,23 @@ export function AccountSheet({
   const [showClearModal, setShowClearModal] = useState(false);
   const [clearAccepted, setClearAccepted] = useState(false);
   const [clearError, setClearError] = useState("");
+  const [showAdvancedSpoilers, setShowAdvancedSpoilers] = useState(false);
+  const [spoilerSaving, setSpoilerSaving] = useState(false);
+  const [spoilerError, setSpoilerError] = useState("");
+  const spoiler = useSpoilerContext();
+
+  const handleToggleSpoilerPref = async (key: keyof SpoilerPreferences, value: boolean) => {
+    if (!spoiler || spoilerSaving) return;
+    setSpoilerSaving(true);
+    setSpoilerError("");
+    try {
+      await spoiler.updatePreferences({ [key]: value });
+    } catch (err: any) {
+      setSpoilerError(err?.message || "Could not update spoiler protection settings.");
+    } finally {
+      setSpoilerSaving(false);
+    }
+  };
 
   useEffect(() => {
     const unsubscribe = syncService.subscribe((newStatus) => {
@@ -199,6 +217,75 @@ export function AccountSheet({
                 <span className="menu-btn-icon">🏈</span>
                 <span className="menu-btn-text">Manage Streaming Services &amp; Tracked Teams</span>
               </button>
+            )}
+          </div>
+        )}
+
+        {/* Spoiler Protection Settings */}
+        {spoiler && (
+          <div className="account-section spoiler-settings-section" aria-label="Spoiler Protection Settings">
+            <div className="section-row" style={{ marginBottom: "6px" }}>
+              <span className="section-heading" style={{ margin: 0 }}>
+                🛡 Spoiler Protection
+              </span>
+              <label className="spoiler-master-toggle">
+                <input
+                  type="checkbox"
+                  aria-label="Enable spoiler protection"
+                  checked={spoiler.preferences.enabled}
+                  disabled={spoilerSaving}
+                  onChange={(e) => void handleToggleSpoilerPref("enabled", e.target.checked)}
+                />
+                <span>{spoiler.preferences.enabled ? "On" : "Off"}</span>
+              </label>
+            </div>
+            <p className="sync-subtext" style={{ marginBottom: "8px" }}>
+              Hides future episode titles, stills, summaries, cast changes, and AI spoilers until you watch.
+            </p>
+            {!spoiler.preferences.enabled ? (
+              <p className="spoiler-override-warning" role="status">
+                Spoiler protection is disabled. Unwatched TV series details may be visible.
+              </p>
+            ) : null}
+            {spoilerError ? (
+              <p className="episodes-error-msg" role="alert">
+                {spoilerError}
+              </p>
+            ) : null}
+            <button
+              type="button"
+              className="account-menu-btn spoiler-advanced-toggle"
+              aria-expanded={showAdvancedSpoilers}
+              onClick={() => setShowAdvancedSpoilers((prev) => !prev)}
+            >
+              <span className="menu-btn-icon">🎛</span>
+              <span className="menu-btn-text">
+                {showAdvancedSpoilers ? "Hide Advanced Spoiler Preferences" : "Advanced Spoiler Preferences"}
+              </span>
+            </button>
+            {showAdvancedSpoilers && (
+              <div className="spoiler-advanced-list">
+                {(
+                  [
+                    { key: "hide_unwatched_images", label: "Hide unwatched episode images" },
+                    { key: "hide_unwatched_titles", label: "Hide unwatched episode titles" },
+                    { key: "hide_future_summaries", label: "Hide future summaries and recaps" },
+                    { key: "hide_future_season_artwork", label: "Hide future season artwork" },
+                    { key: "hide_future_cast", label: "Hide future cast information" },
+                    { key: "protect_ai_content", label: "Protect AI-generated content" },
+                  ] as const
+                ).map((item) => (
+                  <label key={item.key} className="spoiler-pref-row">
+                    <input
+                      type="checkbox"
+                      checked={spoiler.preferences[item.key]}
+                      disabled={!spoiler.preferences.enabled || spoilerSaving}
+                      onChange={(e) => void handleToggleSpoilerPref(item.key, e.target.checked)}
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+              </div>
             )}
           </div>
         )}

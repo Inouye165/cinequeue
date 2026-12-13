@@ -458,22 +458,107 @@ async def _generate_episode_insights(
         return _non_ai_result()
 
 
+async def _resolve_user_spoiler_context(
+    repo: WatchlistRepository | None,
+    user_id: str | None,
+    tmdb_id: int,
+    seasons_episodes: list[dict[str, Any]] | None = None,
+) -> tuple[Any, dict[str, Any] | None]:
+    from app.services import episode_progress_service, spoiler_policy
+
+    if not repo or not user_id:
+        return spoiler_policy.resolve_effective_policy(None, "default"), None
+
+    global_prefs = await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
+    series_state = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
+    episode_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+    policy = spoiler_policy.resolve_effective_policy(
+        global_prefs,
+        (series_state or {}).get("spoiler_override", "default"),
+    )
+    if seasons_episodes is not None:
+        progress = episode_progress_service.compute_series_progress(
+            tmdb_id=tmdb_id,
+            series_state=series_state,
+            episode_map=episode_map,
+            seasons_episodes=seasons_episodes,
+        )
+    else:
+        current_run = int((series_state or {}).get("current_rewatch_number") or 0)
+        watched_episodes = [
+            {"season_number": s, "episode_number": e}
+            for (s, e), rec in episode_map.items()
+            if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
+        ]
+        skipped_episodes = [
+            {"season_number": s, "episode_number": e}
+            for (s, e), rec in episode_map.items()
+            if rec.get("status") == "skipped" and int(rec.get("rewatch_watched_run", -1)) >= current_run
+        ]
+        progress = {
+            "tmdb_id": tmdb_id,
+            "spoiler_override": (series_state or {}).get("spoiler_override", "default"),
+            "watched_episodes": watched_episodes,
+            "skipped_episodes": skipped_episodes,
+            "is_series_completed": False,
+        }
+    return policy, progress
+
+
 async def get_seasons(
     tmdb: TmdbClient,
     repo: WatchlistRepository | None,
     tmdb_id: int,
     force_refresh: bool = False,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    cached = False
+    seasons: list[dict[str, Any]] = []
     if repo and not force_refresh:
         cached_seasons = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
         if cached_seasons:
-            return {"tmdb_id": tmdb_id, "seasons": cached_seasons, "cached": True}
+            seasons = cached_seasons
+            cached = True
 
-    details = await tmdb.get_details("tv", tmdb_id)
-    seasons = _normalize_seasons(details.get("seasons") or [])
-    if repo and seasons:
-        await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons)
-    return {"tmdb_id": tmdb_id, "seasons": seasons, "cached": False}
+    if not seasons:
+        details = await tmdb.get_details("tv", tmdb_id)
+        seasons = _normalize_seasons(details.get("seasons") or [])
+        if repo and seasons:
+            await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons)
+
+    seasons_episodes: list[dict[str, Any]] = []
+    if repo:
+        for s in seasons:
+            if int(s.get("season_number") or 0) > 0:
+                cached_s = await asyncio.to_thread(repo.get_tv_season, tmdb_id, int(s["season_number"]))
+                if cached_s:
+                    seasons_episodes.append(cached_s)
+
+    policy, progress = await _resolve_user_spoiler_context(
+        repo, user_id, tmdb_id, seasons_episodes=seasons_episodes if seasons_episodes else None
+    )
+    completed_seasons = {
+        int(sp["season_number"])
+        for sp in (progress or {}).get("season_progress", [])
+        if sp.get("completed")
+    }
+    is_completed = bool((progress or {}).get("is_series_completed"))
+
+    redacted_seasons: list[dict[str, Any]] = []
+    for s in seasons:
+        s_copy = dict(s)
+        s_num = int(s_copy.get("season_number") or 0)
+        if policy.active and policy.hide_future_season_artwork and not is_completed and s_num not in completed_seasons:
+            s_copy["poster_url"] = None
+            s_copy["artwork_protected"] = True
+        redacted_seasons.append(s_copy)
+
+    return {
+        "tmdb_id": tmdb_id,
+        "seasons": redacted_seasons,
+        "cached": cached,
+        "spoiler_protection": policy.to_dict(),
+    }
 
 
 async def get_season_episodes(
@@ -482,16 +567,29 @@ async def get_season_episodes(
     tmdb_id: int,
     season_number: int,
     force_refresh: bool = False,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    if repo and not force_refresh:
-        cached = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
-        if cached:
-            return {**cached, "cached": True}
+    from app.services import spoiler_policy
 
-    season_data = await tmdb.get_tv_season(tmdb_id, season_number)
-    if repo:
-        await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, season_number, season_data)
-    return {**season_data, "cached": False}
+    cached = False
+    season_data: dict[str, Any] | None = None
+    if repo and not force_refresh:
+        cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
+        if cached_season:
+            season_data = cached_season
+            cached = True
+
+    if season_data is None:
+        season_data = await tmdb.get_tv_season(tmdb_id, season_number)
+        if repo:
+            await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, season_number, season_data)
+
+    policy, progress = await _resolve_user_spoiler_context(
+        repo, user_id, tmdb_id, seasons_episodes=[season_data]
+    )
+    redacted = spoiler_policy.redact_season_episodes(season_data, policy, progress)
+    redacted["cached"] = cached
+    return redacted
 
 
 async def get_episode_detail(
@@ -502,14 +600,98 @@ async def get_episode_detail(
     episode_number: int,
     force_refresh: bool = False,
     user_id: str | None = None,
+    allow_reveal: bool = False,
 ) -> dict[str, Any]:
+    from app.services import spoiler_policy
+
+    seasons_episodes: list[dict[str, Any]] = []
+    if repo:
+        cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
+        if cached_season:
+            seasons_episodes = [cached_season]
+
+    policy, progress = await _resolve_user_spoiler_context(
+        repo, user_id, tmdb_id, seasons_episodes=seasons_episodes if seasons_episodes else None
+    )
+    is_watched = spoiler_policy.is_episode_watched(progress, season_number, episode_number)
+
+    if policy.active and not is_watched and not allow_reveal:
+        # Return a spoiler-safe shell immediately without triggering Gemini AI or Wikipedia!
+        cached_ep = (
+            await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
+            if repo
+            else None
+        )
+        base_ep = cached_ep
+        if base_ep is None and seasons_episodes:
+            base_ep = next(
+                (
+                    ep
+                    for ep in seasons_episodes[0].get("episodes") or []
+                    if int(ep.get("episode_number") or 0) == episode_number
+                ),
+                None,
+            )
+        if base_ep is None:
+            ep_raw = await tmdb.get_tv_episode_details(tmdb_id, season_number, episode_number)
+            base_ep = {
+                "tmdb_id": tmdb_id,
+                "season_number": season_number,
+                "episode_number": episode_number,
+                "name": ep_raw.get("name") or f"Episode {episode_number}",
+                "air_date": ep_raw.get("air_date"),
+                "runtime": ep_raw.get("runtime"),
+                "vote_average": ep_raw.get("vote_average"),
+                "still_url": ep_raw.get("still_url"),
+                "summary": "",
+                "expanded_description": "",
+                "easter_eggs": [],
+                "funny_lines": [],
+                "future_references": [],
+                "contradictions": [],
+                "production_notes": "",
+                "cast": ep_raw.get("cast") or [],
+                "guest_stars": ep_raw.get("guest_stars") or [],
+                "ai_enriched": False,
+            }
+        else:
+            base_ep = {
+                "tmdb_id": tmdb_id,
+                "season_number": season_number,
+                "episode_number": episode_number,
+                "name": base_ep.get("name") or f"Episode {episode_number}",
+                "air_date": base_ep.get("air_date"),
+                "runtime": base_ep.get("runtime"),
+                "vote_average": base_ep.get("vote_average"),
+                "still_url": base_ep.get("still_url"),
+                "summary": base_ep.get("summary") or base_ep.get("overview") or "",
+                "expanded_description": base_ep.get("expanded_description") or "",
+                "easter_eggs": base_ep.get("easter_eggs") or [],
+                "funny_lines": base_ep.get("funny_lines") or [],
+                "future_references": base_ep.get("future_references") or [],
+                "contradictions": base_ep.get("contradictions") or [],
+                "production_notes": base_ep.get("production_notes") or "",
+                "cast": base_ep.get("cast") or [],
+                "guest_stars": base_ep.get("guest_stars") or [],
+                "ai_enriched": bool(base_ep.get("ai_enriched")),
+            }
+        redacted = spoiler_policy.redact_episode_detail(
+            base_ep, policy, progress, allow_reveal=False
+        )
+        redacted["cached"] = cached_ep is not None
+        return redacted
+
     ai_available = bool(config.ENABLE_AI_CALLS and config.GEMINI_API_KEY)
     if repo and not force_refresh:
         cached = await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
         if cached:
             version_ok = int(cached.get("enrichment_version") or 1) >= EPISODE_ENRICHMENT_VERSION
             if version_ok and (cached.get("ai_enriched") or not ai_available):
-                return {**cached, "cached": True}
+                redacted = spoiler_policy.redact_episode_detail(
+                    cached, policy, progress, allow_reveal=allow_reveal
+                )
+                redacted["cached"] = True
+                return redacted
 
     ep_data, show_details = await asyncio.gather(
         tmdb.get_tv_episode_details(tmdb_id, season_number, episode_number),
@@ -564,4 +746,8 @@ async def get_episode_detail(
             detail,
         )
 
-    return {**detail, "cached": False}
+    redacted = spoiler_policy.redact_episode_detail(
+        detail, policy, progress, allow_reveal=allow_reveal
+    )
+    redacted["cached"] = False
+    return redacted

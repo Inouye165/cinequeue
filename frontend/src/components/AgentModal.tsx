@@ -6,6 +6,9 @@ import { cancelSpeech, speakSpeechText } from "../utils/speech";
 import { syncService } from "../services/syncService";
 import { StarRating } from "./StarRating";
 import { ActionConfirmationModal, type PendingActionItem, type PendingActionType } from "./ActionConfirmationModal";
+import { useSpoilerContext } from "../context/SpoilerContext";
+import { canShowTvArtwork, canShowTvOverview } from "../utils/spoilerPolicy";
+import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 import type { AgentLogsResponse, AgentSettings, ChatAction, ChatMessage, PersonalityPreset, RatedMovie } from "../types";
 
 function toSafeHttpUrl(rawUrl?: string | null): string | null {
@@ -53,6 +56,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
   const [loadingChat, setLoadingChat] = useState(false);
   const [sending, setSending] = useState(false);
   const [quizRatings, setQuizRatings] = useState<Record<number, number>>({});
+  const spoiler = useSpoilerContext();
   const [logsData, setLogsData] = useState<AgentLogsResponse | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
 
@@ -623,16 +627,25 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   );
                                 }
                                 if (act.action === "streaming_recommendation") {
-                                  const safeRecPoster = toSafeHttpUrl(act.poster_url);
+                                  const isTvRec = act.media_type === "tv";
+                                  const recPolicy = isTvRec && spoiler ? spoiler.getEffectivePolicy(act.tmdb_id) : null;
+                                  const recProg = isTvRec && act.tmdb_id && spoiler ? spoiler.getSeriesProgress(act.tmdb_id) : undefined;
+                                  const allowRecPoster = !isTvRec || (recPolicy ? canShowTvArtwork(recPolicy, recProg, (act as any).artwork_protected) : false);
+                                  const allowRecOverview = !isTvRec || (recPolicy ? canShowTvOverview(recPolicy, recProg) : false);
+                                  const safeRecPoster = allowRecPoster ? toSafeHttpUrl(act.poster_url) : null;
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(0, 229, 255, 0.4)", display: "flex", gap: "12px", alignItems: "center" }}>
                                       {safeRecPoster ? (
                                         <img src={safeRecPoster} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
+                                      ) : isTvRec ? (
+                                        <div style={{ width: "50px", height: "75px", flexShrink: 0 }}>
+                                          <SpoilerSafeArtwork variant="compact" />
+                                        </div>
                                       ) : null}
                                       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
                                         <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "#fff" }}>🎬 {act.title}</span>
                                         <span style={{ fontSize: "0.85rem", color: "#00E5FF", fontWeight: 600 }}>{act.details_text}</span>
-                                        {act.overview ? <span style={{ fontSize: "0.75rem", color: "rgba(255, 255, 255, 0.7)" }}>{act.overview}</span> : null}
+                                        {allowRecOverview && act.overview ? <span style={{ fontSize: "0.75rem", color: "rgba(255, 255, 255, 0.7)" }}>{act.overview}</span> : null}
                                         {act.tmdb_id ? (
                                           <button
                                             type="button"
@@ -659,7 +672,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   );
                                 }
                                 if (act.action === "rate_movie") {
-                                  const safeRatePoster = toSafeHttpUrl(act.poster_url);
+                                  const isTvRate = act.media_type === "tv";
+                                  const ratePolicy = isTvRate && spoiler ? spoiler.getEffectivePolicy(act.tmdb_id) : null;
+                                  const rateProg = isTvRate && act.tmdb_id && spoiler ? spoiler.getSeriesProgress(act.tmdb_id) : undefined;
+                                  const allowRatePoster = !isTvRate || (ratePolicy ? canShowTvArtwork(ratePolicy, rateProg, (act as any).artwork_protected) : false);
+                                  const safeRatePoster = allowRatePoster ? toSafeHttpUrl(act.poster_url) : null;
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(255, 184, 0, 0.5)", display: "flex", gap: "12px", alignItems: "center" }}>
                                       {safeRatePoster ? (
@@ -687,7 +704,11 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                       </h4>
                                       <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                                         {act.results.map((r) => {
-                                          const safeResultPoster = toSafeHttpUrl(r.poster_url);
+                                          const isTvRes = r.media_type === "tv";
+                                          const resPolicy = isTvRes && spoiler ? spoiler.getEffectivePolicy(r.tmdb_id) : null;
+                                          const resProg = isTvRes && spoiler ? spoiler.getSeriesProgress(r.tmdb_id) : undefined;
+                                          const allowResPoster = !isTvRes || (resPolicy ? canShowTvArtwork(resPolicy, resProg, (r as any).artwork_protected) : false);
+                                          const safeResultPoster = allowResPoster ? toSafeHttpUrl(r.poster_url) : null;
                                           return (
                                             <div key={r.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
                                               {safeResultPoster ? (

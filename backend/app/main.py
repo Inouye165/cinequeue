@@ -24,7 +24,7 @@ from app.config import (
     ADMIN_SESSION_COOKIE_NAME,
 )
 from app.logging_config import setup_logging
-from app.routers import movies, watchlist, auth, admin, agent, ratings, sync, sports, episodes
+from app.routers import movies, watchlist, auth, admin, agent, ratings, sync, sports, episodes, tv_progress
 from app.services.tmdb import TmdbClient
 
 setup_logging()
@@ -223,6 +223,8 @@ async def add_security_headers(request, call_next):
         or req_path.startswith("/api/sync/")
         or req_path.startswith("/api/agent/")
         or req_path.startswith("/api/sports/preferences")
+        or req_path.startswith("/api/tv/")
+        or req_path.startswith("/api/spoiler-preferences")
     )
     if is_sensitive_api and req_path != "/api/auth/config" and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
@@ -439,6 +441,7 @@ app.include_router(watchlist.router)
 app.include_router(ratings.router)
 app.include_router(sync.router)
 app.include_router(sports.router)
+app.include_router(tv_progress.router)
 app.include_router(episodes.router)
 app.include_router(movies.router)
 

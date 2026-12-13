@@ -520,3 +520,50 @@ class WatchlistRepository(ABC):
     ) -> None:
         """Persist full detail for a TV episode."""
         ...
+
+    @abstractmethod
+    def get_spoiler_preferences(self, user_id: str) -> dict[str, Any]:
+        """Get user's global spoiler protection preferences (defaults to all enabled)."""
+        ...
+
+    @abstractmethod
+    def save_spoiler_preferences(self, user_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
+        """Persist user's global spoiler protection preferences."""
+        ...
+
+    @abstractmethod
+    def get_tv_series_progress(self, user_id: str, tmdb_id: int) -> dict[str, Any] | None:
+        """Get user's TV series progress record, or None if never tracked."""
+        ...
+
+    @abstractmethod
+    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
+        """List all TV series progress records for a user."""
+        ...
+
+    @abstractmethod
+    def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
+        """Return map of (season_number, episode_number) -> episode progress record for a user and show."""
+        ...
+
+    @abstractmethod
+    def save_tv_series_progress_atomic(
+        self,
+        user_id: str,
+        tmdb_id: int,
+        series_state: dict[str, Any],
+        episode_updates: list[dict[str, Any]],
+        replace_episodes: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically save series progress state and episode progress rows, bumping revision."""
+        ...
+
+    @abstractmethod
+    def get_tv_progress_receipt(self, user_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        """Return previously stored idempotent TV progress response, if any."""
+        ...
+
+    @abstractmethod
+    def save_tv_progress_receipt(self, user_id: str, idempotency_key: str, response_data: dict[str, Any]) -> None:
+        """Persist an idempotent TV progress response receipt."""
+        ...

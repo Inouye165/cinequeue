@@ -27,12 +27,16 @@ async def list_tv_seasons(
     tmdb_id: int,
     request: Request,
     force_refresh: bool = Query(False),
+    current_user: Any = Depends(get_current_user),
 ) -> dict[str, Any]:
     _validate_tmdb_id(tmdb_id)
     tmdb: TmdbClient = request.app.state.tmdb
     repo = getattr(request.app.state, "watchlist_repo", None)
+    user_id = getattr(current_user, "uid", str(current_user)) if current_user else None
     try:
-        return await episode_service.get_seasons(tmdb, repo, tmdb_id, force_refresh=force_refresh)
+        return await episode_service.get_seasons(
+            tmdb, repo, tmdb_id, force_refresh=force_refresh, user_id=user_id
+        )
     except HTTPException:
         raise
     except TmdbUpstreamError as exc:
@@ -51,15 +55,17 @@ async def get_tv_season_episodes(
     season_number: int,
     request: Request,
     force_refresh: bool = Query(False),
+    current_user: Any = Depends(get_current_user),
 ) -> dict[str, Any]:
     _validate_tmdb_id(tmdb_id)
     if season_number < 0 or season_number > 500:
         raise HTTPException(status_code=400, detail="Invalid season_number")
     tmdb: TmdbClient = request.app.state.tmdb
     repo = getattr(request.app.state, "watchlist_repo", None)
+    user_id = getattr(current_user, "uid", str(current_user)) if current_user else None
     try:
         return await episode_service.get_season_episodes(
-            tmdb, repo, tmdb_id, season_number, force_refresh=force_refresh
+            tmdb, repo, tmdb_id, season_number, force_refresh=force_refresh, user_id=user_id
         )
     except HTTPException:
         raise
@@ -86,6 +92,7 @@ async def get_tv_episode_detail(
     episode_number: int,
     request: Request,
     force_refresh: bool = Query(False),
+    reveal: bool = Query(False),
     current_user: Any = Depends(get_current_user),
 ) -> dict[str, Any]:
     _validate_tmdb_id(tmdb_id)
@@ -105,6 +112,7 @@ async def get_tv_episode_detail(
             episode_number,
             force_refresh=force_refresh,
             user_id=user_id,
+            allow_reveal=reveal,
         )
     except HTTPException:
         raise

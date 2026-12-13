@@ -774,6 +774,13 @@ class AiAgentService:
         context_notes: list[str] = []
         msg_lower = user_message.lower().strip()
         user_items = repo.list_items(user_id)
+        spoiler_prefs = (
+            repo.get_spoiler_preferences(user_id)
+            if hasattr(repo, "get_spoiler_preferences")
+            else {"enabled": True, "protect_ai_content": True, "hide_future_season_artwork": True, "hide_future_summaries": True}
+        )
+        spoiler_policy_active = bool((spoiler_prefs or {}).get("enabled", True))
+        protect_ai_for_tv = bool(spoiler_policy_active and (spoiler_prefs or {}).get("protect_ai_content", True))
         rated_summary_list: list[dict[str, Any]] | None = None
         monitored_summary_list: list[dict[str, Any]] | None = None
         price_targets_disabled_notice = False
@@ -1623,6 +1630,7 @@ class AiAgentService:
         recommend_keywords = ["recommend", "suggest", "what to watch", "what should i watch", "movie idea", "show idea", "something like"]
         is_rec_query = any(k in msg_lower for k in recommend_keywords)
 
+        # Rating-based recommendations
         rating_rec_note = ""
         if is_rec_query and top_rated_items and tmdb:
             try:
@@ -1633,18 +1641,111 @@ class AiAgentService:
                 if t_id:
                     recs = await tmdb.get_recommendations(t_type, t_id)
                     if recs:
-                        r_title = recs[0].get("title")
-                        r_overview = recs[0].get("overview", "")
-                        rating_rec_note = f"\n[System Note: Recommendation Request: The user asked for a recommendation. User loved '{sample_top['title']}' (rated {sample_top['user_rating']}/5 stars). Suggest '{r_title}' which is similar, mentioning why they might like it: {r_overview[:120]}...]"
+                        rec0 = recs[0]
+                        r_title = rec0.get("title")
+                        r_type = rec0.get("media_type", t_type)
+                        r_overview = rec0.get("overview", "")
+                        if r_type == "tv" and protect_ai_for_tv:
+                            rating_rec_note = (
+                                f"\n[System Note: Recommendation Request: The user asked for a recommendation. "
+                                f"User loved '{sample_top['title']}' (rated {sample_top['user_rating']}/5 stars). "
+                                f"Suggest '{r_title}' without revealing plot twists, character fates, or later-season spoilers.]"
+                            )
+                        else:
+                            rating_rec_note = f"\n[System Note: Recommendation Request: The user asked for a recommendation. User loved '{sample_top['title']}' (rated {sample_top['user_rating']}/5 stars). Suggest '{r_title}' which is similar, mentioning why they might like it: {r_overview[:120]}...]"
             except Exception as e:
                 logger.warning(f"Error generating recommendation from ratings: {e}")
 
         if rating_rec_note:
             context_notes.append(rating_rec_note.strip())
 
+        from app.services import episode_progress_service, spoiler_policy
+
+        tv_progress_list = (
+            repo.list_tv_series_progress(user_id)
+            if hasattr(repo, "list_tv_series_progress")
+            else []
+        )
+        tv_policy_by_id: dict[int, spoiler_policy.EffectiveSpoilerPolicy] = {}
+        any_tv_ai_protected = protect_ai_for_tv
+        for sp in tv_progress_list:
+            tid = sp.get("tmdb_id")
+            if tid:
+                pol = spoiler_policy.resolve_effective_policy(
+                    spoiler_prefs, sp.get("spoiler_override", "default")
+                )
+                tv_policy_by_id[int(tid)] = pol
+                if pol.active and pol.protect_ai_content:
+                    any_tv_ai_protected = True
+
+        if any_tv_ai_protected:
+            context_notes.append(
+                "SPOILER PROTECTION POLICY (STRICT): Spoiler protection is ON. "
+                "For any TV series, NEVER reveal plot twists, character deaths/exits, cast changes, "
+                "episode titles/events beyond the user's verified watched episodes, or ending details."
+            )
+            # Attach exact watched-episode boundaries (never assuming 1..N when episodes are skipped)
+            for sp in tv_progress_list:
+                tid = sp.get("tmdb_id")
+                if not tid:
+                    continue
+                pol = tv_policy_by_id.get(int(tid))
+                if not (pol and pol.active and pol.protect_ai_content):
+                    continue
+                s_title = sp.get("series_title") or f"TV #{tid}"
+                boundary = await episode_progress_service.get_watched_episode_boundary(repo, user_id, int(tid))
+                watched_coords = boundary["watched_keys"]
+                if watched_coords:
+                    coords_preview = ", ".join(f"S{s}E{e}" for s, e in watched_coords[-5:])
+                    context_notes.append(
+                        f"Verified Watched Episodes for '{s_title}': [{coords_preview}] "
+                        f"(total {len(watched_coords)} watched). Do NOT discuss events outside these watched episodes."
+                    )
+                else:
+                    context_notes.append(
+                        f"Verified Watched Episodes for '{s_title}': None yet. Treat ALL episodes as spoilers."
+                    )
+
+        def _redact_chat_tv_entry(entry: dict[str, Any]) -> None:
+            if entry.get("media_type") != "tv":
+                return
+            tid = entry.get("tmdb_id") or entry.get("id")
+            pol = (
+                tv_policy_by_id.get(int(tid))
+                if tid and int(tid) in tv_policy_by_id
+                else spoiler_policy.resolve_effective_policy(spoiler_prefs, "default")
+            )
+            if not pol.active:
+                return
+            if pol.hide_future_season_artwork:
+                entry["poster_url"] = None
+                entry["poster_path"] = None
+                entry["artwork_protected"] = True
+            if pol.hide_future_summaries:
+                entry["overview"] = ""
+
+        # Sanitize TV poster URLs and overviews in emitted actions (including nested movie_search / movie_quiz)
+        for act_list in (actions_taken, proposed_actions):
+            for act in act_list:
+                _redact_chat_tv_entry(act)
+                if isinstance(act.get("results"), list):
+                    for res_item in act["results"]:
+                        if isinstance(res_item, dict):
+                            _redact_chat_tv_entry(res_item)
+                if isinstance(act.get("movies"), list):
+                    for quiz_item in act["movies"]:
+                        if isinstance(quiz_item, dict):
+                            _redact_chat_tv_entry(quiz_item)
+
         location = settings.get("location", "").strip()
         weather_report = await WeatherService.get_weather_report(location) if location else None
         system_prompt = get_system_prompt(settings, weather_report)
+        if any_tv_ai_protected:
+            system_prompt = (
+                f"{system_prompt}\n\n"
+                "TV SPOILER SAFETY: Strictly avoid revealing spoilers, character fates, later-season cast changes, "
+                "or unconfirmed future events for any TV show unless the user's verified watched episodes cover them."
+            )
 
         result = await AiAgentService._call_gemini_api(
             system_instruction=system_prompt,

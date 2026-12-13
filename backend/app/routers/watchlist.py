@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
 from app.auth import get_current_user, require_cookie_csrf_and_origin, CurrentUser
 from app.models import days_label, days_until, poster_url
 from app.repository import UNSET, DuplicateItemError
+from app.services import spoiler_policy
 from app.services.tmdb import TmdbClient, fetch_news
 from app.sync_protocol import normalize_rental_price
 
@@ -228,8 +229,9 @@ async def list_watchlist(
 
         tasks = [enrich_item(item) for item in rows]
         items = await asyncio.gather(*tasks)
-        logger.info(f"Watchlist returned {len(items)} items")
-        return items
+        redacted = await spoiler_policy.redact_tv_items_for_user(repo, current_user.uid, items)
+        logger.info(f"Watchlist returned {len(redacted)} items")
+        return redacted
     except Exception as e:
         logger.error(f"List watchlist failed: {e}")
         raise

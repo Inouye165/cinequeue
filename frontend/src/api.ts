@@ -559,15 +559,106 @@ export const api = {
 
   // TV Episodes Viewer endpoints (database-cached)
   tvSeasons: (tmdbId: number, forceRefresh = false) =>
-    request<{ tmdb_id: number; seasons: import("./types").TvSeasonSummary[]; cached?: boolean }>(
+    request<{
+      tmdb_id: number;
+      seasons: import("./types").TvSeasonSummary[];
+      cached?: boolean;
+      spoiler_protection?: import("./types").EffectiveSpoilerPolicy;
+    }>(
       `/api/tv/${tmdbId}/seasons${forceRefresh ? "?force_refresh=true" : ""}`
     ),
   tvSeasonEpisodes: (tmdbId: number, seasonNumber: number, forceRefresh = false) =>
     request<import("./types").TvSeasonResponse>(
       `/api/tv/${tmdbId}/seasons/${seasonNumber}${forceRefresh ? "?force_refresh=true" : ""}`
     ),
-  tvEpisodeDetail: (tmdbId: number, seasonNumber: number, episodeNumber: number, forceRefresh = false) =>
-    request<import("./types").TvEpisodeDetail>(
-      `/api/tv/${tmdbId}/seasons/${seasonNumber}/episodes/${episodeNumber}${forceRefresh ? "?force_refresh=true" : ""}`
-    ),
+  tvEpisodeDetail: (
+    tmdbId: number,
+    seasonNumber: number,
+    episodeNumber: number,
+    forceRefresh = false,
+    reveal = false
+  ) => {
+    const params = new URLSearchParams();
+    if (forceRefresh) params.set("force_refresh", "true");
+    if (reveal) params.set("reveal", "true");
+    const qs = params.toString();
+    return request<import("./types").TvEpisodeDetail>(
+      `/api/tv/${tmdbId}/seasons/${seasonNumber}/episodes/${episodeNumber}${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  // TV Progress & Spoiler Protection endpoints
+  getSpoilerPreferences: () =>
+    request<import("./types").SpoilerPreferences>("/api/spoiler-preferences"),
+  saveSpoilerPreferences: (prefs: Partial<import("./types").SpoilerPreferences>) =>
+    request<import("./types").SpoilerPreferences>("/api/spoiler-preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(prefs),
+    }),
+  getContinueWatching: () =>
+    request<{ items: import("./types").ContinueWatchingItem[] }>("/api/tv/continue-watching"),
+  getTvProgress: (tmdbId: number) =>
+    request<import("./types").TvSeriesProgress>(`/api/tv/${tmdbId}/progress`),
+  initializeTvProgress: (
+    tmdbId: number,
+    payload: {
+      mode: "beginning" | "midway" | "completed";
+      season_number?: number;
+      episode_number?: number;
+      series_title?: string;
+    }
+  ) =>
+    request<import("./types").TvProgressMutationResponse>(`/api/tv/${tmdbId}/progress/initialize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  setTvEpisodeStatus: (
+    tmdbId: number,
+    payload: {
+      season_number: number;
+      episode_number: number;
+      status: "watched" | "unwatched" | "skipped";
+      series_title?: string;
+      idempotency_key?: string;
+    }
+  ) =>
+    request<import("./types").TvProgressMutationResponse>(`/api/tv/${tmdbId}/progress/episode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  markTvWatchedThrough: (
+    tmdbId: number,
+    payload: { season_number: number; episode_number: number; series_title?: string }
+  ) =>
+    request<import("./types").TvProgressMutationResponse>(`/api/tv/${tmdbId}/progress/mark-through`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  undoTvProgress: (tmdbId: number, previous_state: Record<string, unknown>) =>
+    request<{ progress: import("./types").TvSeriesProgress }>(`/api/tv/${tmdbId}/progress/undo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ previous_state }),
+    }),
+  startTvRewatch: (tmdbId: number) =>
+    request<import("./types").TvProgressMutationResponse>(`/api/tv/${tmdbId}/progress/rewatch`, {
+      method: "POST",
+    }),
+  updateTvSeriesSettings: (
+    tmdbId: number,
+    payload: {
+      on_hold?: boolean;
+      spoiler_override?: import("./types").TvSeriesOverride;
+      series_title?: string;
+    }
+  ) =>
+    request<import("./types").TvSeriesProgress>(`/api/tv/${tmdbId}/progress/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
 };

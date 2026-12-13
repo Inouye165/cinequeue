@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
+import { useSpoilerContext } from "../context/SpoilerContext";
 import type {
+  EffectiveSpoilerPolicy,
   EpisodeCastMember,
   MediaItem,
   TvEpisodeDetail,
@@ -9,6 +11,15 @@ import type {
   TvSeasonResponse,
   TvSeasonSummary,
 } from "../types";
+import {
+  canShowEpisodeContent,
+  getSafeEpisodeTitle,
+  isEpisodeReleased,
+  isEpisodeSkippedInProgress,
+  isEpisodeWatchedInProgress,
+  resolveEffectivePolicy,
+} from "../utils/spoilerPolicy";
+import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 
 interface Props {
   tmdbId: number;
@@ -96,6 +107,13 @@ function CastAvatarGrid({ members }: { members: EpisodeCastMember[] }) {
 }
 
 export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
+  const spoiler = useSpoilerContext();
+  const progress = spoiler?.getSeriesProgress(tmdbId);
+  const policy: EffectiveSpoilerPolicy = spoiler
+    ? spoiler.getEffectivePolicy(tmdbId)
+    : resolveEffectivePolicy(null, "default");
+  const isMutating = Boolean(spoiler?.mutatingShowIds[tmdbId]);
+
   const seededSeasons = useMemo(() => normalizeInitialSeasons(initialSeasons), [initialSeasons]);
   const [seasons, setSeasons] = useState<TvSeasonSummary[]>(seededSeasons);
   const [seasonsLoading, setSeasonsLoading] = useState(seededSeasons.length === 0);
@@ -111,9 +129,30 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
   const [episodeLoading, setEpisodeLoading] = useState(false);
   const [episodeError, setEpisodeError] = useState<string | null>(null);
   const [showExpanded, setShowExpanded] = useState(false);
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [confirmMarkThrough, setConfirmMarkThrough] = useState<{
+    seasonNumber: number;
+    episodeNumber: number;
+  } | null>(null);
 
   const seasonCacheRef = useRef<Map<number, TvSeasonResponse>>(new Map());
   const episodeCacheRef = useRef<Map<string, TvEpisodeDetail>>(new Map());
+  const seasonReqIdRef = useRef(0);
+  const episodeReqIdRef = useRef(0);
+
+  useEffect(() => {
+    seasonCacheRef.current.clear();
+    episodeCacheRef.current.clear();
+  }, [
+    policy.active,
+    policy.hide_unwatched_images,
+    policy.hide_unwatched_titles,
+    policy.hide_future_summaries,
+    policy.hide_future_season_artwork,
+    policy.hide_future_cast,
+    policy.protect_ai_content,
+    progress?.revision,
+  ]);
 
   useEffect(() => {
     seasonCacheRef.current.clear();
@@ -125,6 +164,8 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setEpisodeDetail(null);
     setEpisodeError(null);
     setShowExpanded(false);
+    setRevealedKey(null);
+    setConfirmMarkThrough(null);
     setSeasons(seededSeasons);
     setSeasonsError(null);
 
@@ -155,15 +196,18 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     };
   }, [tmdbId, seededSeasons]);
 
-  const handleSelectSeason = async (seasonNumber: number) => {
+  const handleSelectSeason = async (seasonNumber: number, bypassCache = false) => {
+    const reqId = ++seasonReqIdRef.current;
     setSelectedSeasonNum(seasonNumber);
     setSelectedEpisodeNum(null);
     setEpisodeDetail(null);
     setEpisodeError(null);
     setShowExpanded(false);
+    setRevealedKey(null);
+    setConfirmMarkThrough(null);
     setSeasonError(null);
 
-    const memCached = seasonCacheRef.current.get(seasonNumber);
+    const memCached = !bypassCache ? seasonCacheRef.current.get(seasonNumber) : undefined;
     if (memCached) {
       setSeasonData(memCached);
       setSeasonLoading(false);
@@ -174,12 +218,28 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setSeasonLoading(true);
     try {
       const data = await api.tvSeasonEpisodes(tmdbId, seasonNumber);
+      if (seasonReqIdRef.current !== reqId) return;
       seasonCacheRef.current.set(seasonNumber, data);
       setSeasonData(data);
     } catch (err: any) {
-      setSeasonError(err?.message || "Failed to load episodes for this year.");
+      if (seasonReqIdRef.current !== reqId) return;
+      setSeasonError(err?.message || "Failed to load episodes for this season.");
     } finally {
-      setSeasonLoading(false);
+      if (seasonReqIdRef.current === reqId) {
+        setSeasonLoading(false);
+      }
+    }
+  };
+
+  const refreshSeasonQuietly = async (seasonNumber: number) => {
+    const reqId = ++seasonReqIdRef.current;
+    try {
+      const data = await api.tvSeasonEpisodes(tmdbId, seasonNumber);
+      if (seasonReqIdRef.current !== reqId) return;
+      seasonCacheRef.current.set(seasonNumber, data);
+      setSeasonData(data);
+    } catch {
+      // Non-fatal background refresh after episode mutation
     }
   };
 
@@ -188,13 +248,21 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     if (sNum === null || sNum === undefined) return;
     const epNum = ep.episode_number;
     const cacheKey = `${sNum}:${epNum}`;
+    const reqId = ++episodeReqIdRef.current;
 
     setSelectedEpisodeNum(epNum);
     setShowExpanded(false);
+    setConfirmMarkThrough(null);
     setEpisodeError(null);
+    if (revealedKey && revealedKey !== cacheKey) {
+      setRevealedKey(null);
+    }
 
     const memCached = episodeCacheRef.current.get(cacheKey);
-    if (memCached) {
+    const epWatched = progress
+      ? isEpisodeWatchedInProgress(progress, sNum, epNum)
+      : Boolean(ep.watched);
+    if (memCached && (!memCached.spoiler_protected || !policy.active || epWatched)) {
       setEpisodeDetail(memCached);
       setEpisodeLoading(false);
       return;
@@ -204,10 +272,32 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setEpisodeLoading(true);
     try {
       const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum);
+      if (episodeReqIdRef.current !== reqId) return;
       episodeCacheRef.current.set(cacheKey, detail);
       setEpisodeDetail(detail);
     } catch (err: any) {
+      if (episodeReqIdRef.current !== reqId) return;
       setEpisodeError(err?.message || "Failed to load episode details.");
+    } finally {
+      if (episodeReqIdRef.current === reqId) {
+        setEpisodeLoading(false);
+      }
+    }
+  };
+
+  const handleRevealEpisode = async () => {
+    const sNum = episodeDetail?.season_number ?? selectedSeasonNum;
+    const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
+    if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
+    const key = `${sNum}:${epNum}`;
+    setEpisodeError(null);
+    setEpisodeLoading(true);
+    try {
+      const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, false, true);
+      setRevealedKey(key);
+      setEpisodeDetail(detail);
+    } catch (err: any) {
+      setEpisodeError(err?.message || "Failed to reveal episode details.");
     } finally {
       setEpisodeLoading(false);
     }
@@ -218,10 +308,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
     if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
     const cacheKey = `${sNum}:${epNum}`;
+    const isRevealed = revealedKey === cacheKey;
     setEpisodeError(null);
     setEpisodeLoading(true);
     try {
-      const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, true);
+      const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, true, isRevealed);
       episodeCacheRef.current.set(cacheKey, detail);
       setEpisodeDetail(detail);
     } catch (err: any) {
@@ -231,23 +322,59 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     }
   };
 
-  const detailStillUrl = safeImageUrl(episodeDetail?.still_url);
-  const distinctSpoilerRecap =
-    episodeDetail?.expanded_description?.trim() &&
-    episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
-      ? episodeDetail.expanded_description.trim()
-      : "";
-  const funnyLines = episodeDetail?.funny_lines ?? [];
-  const futureReferences = episodeDetail?.future_references ?? [];
-  const contradictions = episodeDetail?.contradictions ?? [];
-  const productionNotes = (episodeDetail?.production_notes || "").trim();
-  const hasExpandedContent = Boolean(
-    distinctSpoilerRecap ||
-      funnyLines.length > 0 ||
-      futureReferences.length > 0 ||
-      contradictions.length > 0 ||
-      productionNotes
-  );
+  const handleToggleEpisodeStatus = async (
+    sNum: number,
+    epNum: number,
+    status: "watched" | "unwatched" | "skipped"
+  ) => {
+    if (!spoiler || isMutating) return;
+    setEpisodeError(null);
+    try {
+      await spoiler.markEpisodeStatus(tmdbId, {
+        season_number: sNum,
+        episode_number: epNum,
+        status,
+        series_title: showTitle,
+      });
+      seasonCacheRef.current.delete(sNum);
+      episodeCacheRef.current.delete(`${sNum}:${epNum}`);
+      if (selectedSeasonNum === sNum) {
+        void refreshSeasonQuietly(sNum);
+      }
+      if (selectedEpisodeNum === epNum) {
+        const refreshed = await api.tvEpisodeDetail(tmdbId, sNum, epNum, false, revealedKey === `${sNum}:${epNum}`);
+        episodeCacheRef.current.set(`${sNum}:${epNum}`, refreshed);
+        setEpisodeDetail(refreshed);
+      }
+    } catch (err: any) {
+      setEpisodeError(err?.message || "Could not update episode progress.");
+    }
+  };
+
+  const handleConfirmMarkThrough = async () => {
+    if (!spoiler || !confirmMarkThrough || isMutating) return;
+    const { seasonNumber: sNum, episodeNumber: epNum } = confirmMarkThrough;
+    setEpisodeError(null);
+    try {
+      await spoiler.markWatchedThrough(tmdbId, {
+        season_number: sNum,
+        episode_number: epNum,
+        series_title: showTitle,
+      });
+      setConfirmMarkThrough(null);
+      seasonCacheRef.current.clear();
+      episodeCacheRef.current.clear();
+      if (selectedSeasonNum !== null) {
+        void refreshSeasonQuietly(selectedSeasonNum);
+      }
+      if (selectedEpisodeNum !== null && selectedSeasonNum !== null) {
+        const refreshed = await api.tvEpisodeDetail(tmdbId, selectedSeasonNum, selectedEpisodeNum);
+        setEpisodeDetail(refreshed);
+      }
+    } catch (err: any) {
+      setEpisodeError(err?.message || "Could not mark episodes watched.");
+    }
+  };
 
   useEffect(() => {
     if (selectedEpisodeNum === null) return;
@@ -255,6 +382,8 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
       if (e.key === "Escape") {
         e.stopPropagation();
         setSelectedEpisodeNum(null);
+        setRevealedKey(null);
+        setConfirmMarkThrough(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown, true);
@@ -265,7 +394,68 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
 
   const closeEpisodePopup = () => {
     setSelectedEpisodeNum(null);
+    setRevealedKey(null);
+    setConfirmMarkThrough(null);
   };
+
+  const activePopupSeason = episodeDetail?.season_number ?? selectedSeasonNum;
+  const activePopupEpisode = episodeDetail?.episode_number ?? selectedEpisodeNum;
+  const activePopupKey =
+    activePopupSeason !== null && activePopupEpisode !== null
+      ? `${activePopupSeason}:${activePopupEpisode}`
+      : "";
+  const popupWatched =
+    activePopupSeason !== null && activePopupEpisode !== null
+      ? progress
+        ? isEpisodeWatchedInProgress(progress, activePopupSeason, activePopupEpisode)
+        : Boolean(episodeDetail?.watched)
+      : false;
+  const popupSkipped =
+    activePopupSeason !== null && activePopupEpisode !== null
+      ? isEpisodeSkippedInProgress(progress, activePopupSeason, activePopupEpisode)
+      : false;
+  const popupRevealed = Boolean(revealedKey && revealedKey === activePopupKey) || Boolean(episodeDetail?.revealed);
+  const popupProtected = Boolean(
+    episodeDetail?.spoiler_protected ?? (policy.active && !popupWatched && !popupRevealed)
+  );
+  const popupCanShowDetails = !popupProtected && canShowEpisodeContent(policy, popupWatched, popupRevealed);
+  const popupReleased = isEpisodeReleased(episodeDetail?.air_date);
+
+  const detailStillUrl =
+    popupCanShowDetails && (!policy.active || !policy.hide_unwatched_images || popupWatched || popupRevealed)
+      ? safeImageUrl(episodeDetail?.still_url)
+      : null;
+
+  const suppressFutureAi = Boolean(
+    episodeDetail?.future_ai_suppressed ||
+      (policy.active && policy.protect_ai_content && !progress?.is_series_completed)
+  );
+
+  const distinctSpoilerRecap =
+    popupCanShowDetails &&
+    episodeDetail?.expanded_description?.trim() &&
+    episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
+      ? episodeDetail.expanded_description.trim()
+      : "";
+  const funnyLines = popupCanShowDetails ? episodeDetail?.funny_lines ?? [] : [];
+  const futureReferences = popupCanShowDetails && !suppressFutureAi ? episodeDetail?.future_references ?? [] : [];
+  const contradictions = popupCanShowDetails && !suppressFutureAi ? episodeDetail?.contradictions ?? [] : [];
+  const productionNotes = popupCanShowDetails ? (episodeDetail?.production_notes || "").trim() : "";
+  const hasExpandedContent = Boolean(
+    distinctSpoilerRecap ||
+      funnyLines.length > 0 ||
+      futureReferences.length > 0 ||
+      contradictions.length > 0 ||
+      productionNotes
+  );
+
+  const safePopupTitle = episodeDetail
+    ? popupCanShowDetails || !policy.hide_unwatched_titles
+      ? episodeDetail.name
+      : `Episode ${episodeDetail.episode_number}`
+    : selectedEpisodeNum !== null
+    ? `Episode ${selectedEpisodeNum}`
+    : "Episode details";
 
   const episodePopupNode =
     selectedEpisodeNum !== null ? (
@@ -280,23 +470,25 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
           className="episode-popup-dialog"
           role="dialog"
           aria-modal="true"
-          aria-label={episodeDetail ? `${episodeDetail.name} details` : "Episode details"}
+          aria-label={popupCanShowDetails && episodeDetail ? `${episodeDetail.name} details` : "Episode details"}
           aria-live="polite"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="episode-popup-topbar">
             <span className="episode-popup-kicker">{showTitle}</span>
             <div className="episode-popup-actions">
-              <button
-                type="button"
-                className="icon-button episode-popup-refresh-btn"
-                onClick={handleRefreshEpisode}
-                disabled={episodeLoading}
-                aria-label="Refresh episode details"
-                title="Re-fetch and update saved episode guide"
-              >
-                ↻ Refresh
-              </button>
+              {popupCanShowDetails ? (
+                <button
+                  type="button"
+                  className="icon-button episode-popup-refresh-btn"
+                  onClick={handleRefreshEpisode}
+                  disabled={episodeLoading}
+                  aria-label="Refresh episode details"
+                  title="Re-fetch and update saved episode guide"
+                >
+                  ↻ Refresh
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="icon-button episode-popup-close-btn"
@@ -307,8 +499,9 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
               </button>
             </div>
           </div>
+
           {episodeLoading ? (
-            <p className="episodes-status-msg">Loading episode summary, easter eggs &amp; full cast…</p>
+            <p className="episodes-status-msg">Loading episode information…</p>
           ) : episodeError ? (
             <p className="episodes-error-msg">{episodeError}</p>
           ) : episodeDetail ? (
@@ -318,136 +511,273 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
                   <img
                     className="episode-detail-still"
                     src={detailStillUrl}
-                    alt={`${episodeDetail.name} cover`}
+                    alt={`${safePopupTitle} cover`}
                   />
-                ) : null}
+                ) : (
+                  <SpoilerSafeArtwork
+                    variant="still"
+                    label={`Episode ${episodeDetail.episode_number}`}
+                    className="episode-detail-still-protected"
+                  />
+                )}
                 <div className="episode-detail-title-block">
                   <div className="episode-detail-badges">
                     <span className="episode-detail-code">
                       {formatCode(episodeDetail.season_number, episodeDetail.episode_number)}
                     </span>
-                    {episodeDetail.cached ? (
+                    {popupWatched ? (
+                      <span className="episode-state-badge is-watched">Watched</span>
+                    ) : popupSkipped ? (
+                      <span className="episode-state-badge is-skipped">Skipped</span>
+                    ) : !popupReleased ? (
+                      <span className="episode-state-badge is-upcoming">Unreleased</span>
+                    ) : (
+                      <span className="episode-state-badge is-unwatched">Unwatched</span>
+                    )}
+                    {popupCanShowDetails && episodeDetail.cached ? (
                       <span className="episode-cached-badge" title="Loaded instantly from saved database">
                         ⚡ Saved in DB
                       </span>
                     ) : null}
                   </div>
-                  <h5 className="episode-detail-title">{episodeDetail.name}</h5>
+                  <h5 className="episode-detail-title">{safePopupTitle}</h5>
                   <div className="episode-detail-meta">
                     {episodeDetail.air_date ? <span>Aired: {episodeDetail.air_date}</span> : null}
                     {episodeDetail.runtime ? <span>{episodeDetail.runtime} min</span> : null}
-                    {episodeDetail.vote_average ? <span>★ {episodeDetail.vote_average.toFixed(1)}</span> : null}
+                    {popupCanShowDetails && episodeDetail.vote_average ? (
+                      <span>★ {episodeDetail.vote_average.toFixed(1)}</span>
+                    ) : null}
                   </div>
                 </div>
               </div>
 
-              <div className="episode-detail-section">
-                <h6>Summary</h6>
-                <p className="episode-summary-text">{episodeDetail.summary}</p>
-                {hasExpandedContent ? (
-                  <div className="episode-expanded-controls">
+              {spoiler ? (
+                <div className="episode-progress-controls">
+                  {popupWatched ? (
                     <button
                       type="button"
-                      className="pill-button secondary episode-expand-btn"
-                      aria-expanded={showExpanded}
-                      onClick={() => setShowExpanded((prev) => !prev)}
+                      className="pill-button secondary"
+                      disabled={isMutating}
+                      onClick={() =>
+                        void handleToggleEpisodeStatus(
+                          episodeDetail.season_number,
+                          episodeDetail.episode_number,
+                          "unwatched"
+                        )
+                      }
                     >
-                      {showExpanded ? "Hide Expanded Description" : "Show Expanded Description & Deep Dive"}
+                      Mark unwatched
                     </button>
-                    {showExpanded ? (
-                      <div className="episode-expanded-box">
-                        {distinctSpoilerRecap ? (
-                          <div className="episode-deepdive-block">
-                            <div className="episode-deepdive-heading">Full Spoiler Recap</div>
-                            {distinctSpoilerRecap.split(/\n{2,}/).map((para, idx) => (
-                              <p key={idx}>{para}</p>
-                            ))}
-                          </div>
-                        ) : null}
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="pill-button primary"
+                        disabled={isMutating || !popupReleased}
+                        title={
+                          popupReleased
+                            ? "Mark this episode watched"
+                            : "Unreleased episodes cannot be marked watched"
+                        }
+                        onClick={() =>
+                          void handleToggleEpisodeStatus(
+                            episodeDetail.season_number,
+                            episodeDetail.episode_number,
+                            "watched"
+                          )
+                        }
+                      >
+                        {popupReleased ? "Mark watched" : "Not yet released"}
+                      </button>
+                      {popupReleased ? (
+                        <button
+                          type="button"
+                          className="pill-button secondary"
+                          disabled={isMutating}
+                          onClick={() =>
+                            void handleToggleEpisodeStatus(
+                              episodeDetail.season_number,
+                              episodeDetail.episode_number,
+                              popupSkipped ? "unwatched" : "skipped"
+                            )
+                          }
+                        >
+                          {popupSkipped ? "Unskip" : "Skip episode"}
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                  {episodeDetail.season_number > 0 && popupReleased ? (
+                    <button
+                      type="button"
+                      className="pill-button secondary"
+                      disabled={isMutating}
+                      onClick={() =>
+                        setConfirmMarkThrough({
+                          seasonNumber: episodeDetail.season_number,
+                          episodeNumber: episodeDetail.episode_number,
+                        })
+                      }
+                    >
+                      Mark watched through here
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
-                        {funnyLines.length > 0 ? (
-                          <div className="episode-deepdive-block">
-                            <div className="episode-deepdive-heading">Funny &amp; Memorable Lines</div>
-                            <ul className="episode-quotes-list">
-                              {funnyLines.map((line, idx) => (
-                                <li key={idx}>{line}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        ) : null}
+              {confirmMarkThrough ? (
+                <div className="episode-confirm-box" role="alertdialog" aria-label="Confirm bulk progress update">
+                  <p>
+                    Mark all released regular episodes through{" "}
+                    <strong>{formatCode(confirmMarkThrough.seasonNumber, confirmMarkThrough.episodeNumber)}</strong> as
+                    watched?
+                  </p>
+                  <div className="episode-confirm-actions">
+                    <button
+                      type="button"
+                      className="pill-button primary"
+                      disabled={isMutating}
+                      onClick={() => void handleConfirmMarkThrough()}
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-button secondary"
+                      onClick={() => setConfirmMarkThrough(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
-                        {futureReferences.length > 0 ? (
-                          <div className="episode-deepdive-block">
-                            <div className="episode-deepdive-heading">Callbacks &amp; Future Episode References</div>
-                            <ul className="episode-deepdive-list">
-                              {futureReferences.map((refItem, idx) => (
-                                <li key={idx}>{refItem}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        ) : null}
+              {!popupCanShowDetails ? (
+                <div className="episode-protected-notice">
+                  <p>
+                    <strong>Spoiler protection is active.</strong> Episode title, artwork, summary, cast, and trivia are
+                    hidden until you watch this episode.
+                  </p>
+                  <button
+                    type="button"
+                    className="pill-button secondary"
+                    onClick={() => void handleRevealEpisode()}
+                  >
+                    Reveal episode details
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="episode-detail-section">
+                    <h6>Summary</h6>
+                    <p className="episode-summary-text">{episodeDetail.summary}</p>
+                    {hasExpandedContent ? (
+                      <div className="episode-expanded-controls">
+                        <button
+                          type="button"
+                          className="pill-button secondary episode-expand-btn"
+                          aria-expanded={showExpanded}
+                          onClick={() => setShowExpanded((prev) => !prev)}
+                        >
+                          {showExpanded ? "Hide Expanded Description" : "Show Expanded Description & Deep Dive"}
+                        </button>
+                        {showExpanded ? (
+                          <div className="episode-expanded-box">
+                            {distinctSpoilerRecap ? (
+                              <div className="episode-deepdive-block">
+                                <div className="episode-deepdive-heading">Full Spoiler Recap</div>
+                                {distinctSpoilerRecap.split(/\n{2,}/).map((para, idx) => (
+                                  <p key={idx}>{para}</p>
+                                ))}
+                              </div>
+                            ) : null}
 
-                        {contradictions.length > 0 ? (
-                          <div className="episode-deepdive-block">
-                            <div className="episode-deepdive-heading">Continuity Goofs &amp; Contradictions</div>
-                            <ul className="episode-deepdive-list">
-                              {contradictions.map((item, idx) => (
-                                <li key={idx}>{item}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        ) : null}
+                            {funnyLines.length > 0 ? (
+                              <div className="episode-deepdive-block">
+                                <div className="episode-deepdive-heading">Funny &amp; Memorable Lines</div>
+                                <ul className="episode-quotes-list">
+                                  {funnyLines.map((line, idx) => (
+                                    <li key={idx}>{line}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ) : null}
 
-                        {productionNotes ? (
-                          <div className="episode-deepdive-block">
-                            <div className="episode-deepdive-heading">Credits &amp; Behind the Scenes</div>
-                            {productionNotes.split(/\n{2,}/).map((para, idx) => (
-                              <p key={idx}>{para}</p>
-                            ))}
-                          </div>
-                        ) : null}
+                            {futureReferences.length > 0 ? (
+                              <div className="episode-deepdive-block">
+                                <div className="episode-deepdive-heading">Callbacks &amp; Future Episode References</div>
+                                <ul className="episode-deepdive-list">
+                                  {futureReferences.map((refItem, idx) => (
+                                    <li key={idx}>{refItem}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ) : null}
 
-                        {!episodeDetail.ai_enriched ? (
-                          <p className="episode-ai-hint">
-                            Tip: Enable <code>GEMINI_API_KEY</code> and <code>ENABLE_AI_CALLS=true</code> in your server config, then click <strong>↻ Refresh</strong> for AI-searched funny lines, future callbacks, and continuity contradictions.
-                          </p>
+                            {contradictions.length > 0 ? (
+                              <div className="episode-deepdive-block">
+                                <div className="episode-deepdive-heading">Continuity Goofs &amp; Contradictions</div>
+                                <ul className="episode-deepdive-list">
+                                  {contradictions.map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ) : null}
+
+                            {productionNotes ? (
+                              <div className="episode-deepdive-block">
+                                <div className="episode-deepdive-heading">Credits &amp; Behind the Scenes</div>
+                                {productionNotes.split(/\n{2,}/).map((para, idx) => (
+                                  <p key={idx}>{para}</p>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {!episodeDetail.ai_enriched ? (
+                              <p className="episode-ai-hint">
+                                Tip: Enable <code>GEMINI_API_KEY</code> and <code>ENABLE_AI_CALLS=true</code> in your server
+                                config, then click <strong>↻ Refresh</strong> for AI-searched funny lines and trivia.
+                              </p>
+                            ) : null}
+                          </div>
                         ) : null}
                       </div>
                     ) : null}
                   </div>
-                ) : null}
-              </div>
 
-              <div className="episode-detail-section">
-                <h6>Easter Eggs &amp; Trivia</h6>
-                {episodeDetail.easter_eggs.length > 0 ? (
-                  <ul className="episode-easter-eggs">
-                    {episodeDetail.easter_eggs.map((egg, idx) => (
-                      <li key={idx}>{egg}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="episodes-status-msg">No easter eggs recorded for this episode yet.</p>
-                )}
-              </div>
+                  <div className="episode-detail-section">
+                    <h6>Easter Eggs &amp; Trivia</h6>
+                    {episodeDetail.easter_eggs.length > 0 ? (
+                      <ul className="episode-easter-eggs">
+                        {episodeDetail.easter_eggs.map((egg, idx) => (
+                          <li key={idx}>{egg}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="episodes-status-msg">No easter eggs recorded for this episode yet.</p>
+                    )}
+                  </div>
 
-              <div className="episode-detail-section">
-                <h6>Guest Actors ({episodeDetail.guest_stars.length})</h6>
-                {episodeDetail.guest_stars.length > 0 ? (
-                  <CastAvatarGrid members={episodeDetail.guest_stars} />
-                ) : (
-                  <p className="episodes-status-msg">No guest actors credited for this episode.</p>
-                )}
-              </div>
+                  <div className="episode-detail-section">
+                    <h6>Guest Actors ({episodeDetail.guest_stars.length})</h6>
+                    {episodeDetail.guest_stars.length > 0 ? (
+                      <CastAvatarGrid members={episodeDetail.guest_stars} />
+                    ) : (
+                      <p className="episodes-status-msg">No guest actors credited for this episode.</p>
+                    )}
+                  </div>
 
-              <div className="episode-detail-section">
-                <h6>Main Cast ({episodeDetail.cast.length})</h6>
-                {episodeDetail.cast.length > 0 ? (
-                  <CastAvatarGrid members={episodeDetail.cast} />
-                ) : (
-                  <p className="episodes-status-msg">No main cast credits listed.</p>
-                )}
-              </div>
+                  <div className="episode-detail-section">
+                    <h6>Main Cast ({episodeDetail.cast.length})</h6>
+                    {episodeDetail.cast.length > 0 ? (
+                      <CastAvatarGrid members={episodeDetail.cast} />
+                    ) : (
+                      <p className="episodes-status-msg">No main cast credits listed.</p>
+                    )}
+                  </div>
+                </>
+              )}
             </>
           ) : null}
         </div>
@@ -460,7 +790,9 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
         <div>
           <h4 style={{ margin: 0 }}>Episodes Guide</h4>
           <p className="episodes-viewer-subtitle">
-            Select a year to browse episodes, covers, summaries, easter eggs, and full guest cast.
+            {policy.active
+              ? "Unwatched episodes are spoiler-protected. Select an episode to mark progress or reveal details."
+              : "Select a season to browse episodes, covers, summaries, easter eggs, and full guest cast."}
           </p>
         </div>
       </div>
@@ -523,33 +855,62 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
 
               <div className="episodes-grid">
                 {seasonData.episodes.map((ep) => {
-                  const isActive =
-                    selectedEpisodeNum === ep.episode_number &&
-                    selectedSeasonNum === (ep.season_number ?? selectedSeasonNum);
-                  const stillUrl = safeImageUrl(ep.still_url);
-                  const code = formatCode(ep.season_number ?? selectedSeasonNum, ep.episode_number);
+                  const sNum = ep.season_number ?? selectedSeasonNum;
+                  const isActive = selectedEpisodeNum === ep.episode_number && selectedSeasonNum === sNum;
+                  const epWatched = progress
+                    ? isEpisodeWatchedInProgress(progress, sNum, ep.episode_number)
+                    : Boolean(ep.watched);
+                  const epSkipped = progress
+                    ? isEpisodeSkippedInProgress(progress, sNum, ep.episode_number)
+                    : Boolean(ep.skipped);
+                  const epUpNext = Boolean(
+                    progress?.next_episode
+                      ? progress.next_episode.season_number === sNum &&
+                          progress.next_episode.episode_number === ep.episode_number
+                      : ep.is_up_next
+                  );
+                  const epProtected = policy.active && !epWatched;
+                  const showStill = !epProtected || !policy.hide_unwatched_images;
+                  const stillUrl = showStill ? safeImageUrl(ep.still_url) : null;
+                  const code = formatCode(sNum, ep.episode_number);
+                  const safeTitle = getSafeEpisodeTitle(ep, policy, epWatched, false);
 
                   return (
                     <button
-                      key={`${ep.season_number}-${ep.episode_number}`}
+                      key={`${sNum}-${ep.episode_number}`}
                       type="button"
-                      className={`episode-card ${isActive ? "active" : ""}`}
+                      className={`episode-card ${isActive ? "active" : ""} ${epUpNext ? "is-up-next" : ""} ${
+                        epWatched ? "is-watched" : ""
+                      }`}
                       onClick={() => handleSelectEpisode(ep)}
                     >
                       <div className="episode-still-wrapper">
                         {stillUrl ? (
-                          <img src={stillUrl} alt={`${ep.name} cover`} loading="lazy" />
+                          <img src={stillUrl} alt={`${safeTitle} cover`} loading="lazy" />
+                        ) : epProtected ? (
+                          <SpoilerSafeArtwork
+                            variant="still"
+                            label={`Episode ${ep.episode_number}`}
+                            sublabel={epUpNext ? "Up Next" : undefined}
+                          />
                         ) : (
                           <div className="episode-still-placeholder">{code}</div>
                         )}
                         <span className="episode-code-badge">{code}</span>
+                        {epWatched ? (
+                          <span className="episode-status-pill is-watched">Watched</span>
+                        ) : epUpNext ? (
+                          <span className="episode-status-pill is-up-next">Up Next</span>
+                        ) : epSkipped ? (
+                          <span className="episode-status-pill is-skipped">Skipped</span>
+                        ) : null}
                       </div>
                       <div className="episode-card-body">
-                        <div className="episode-card-title">{ep.name}</div>
+                        <div className="episode-card-title">{safeTitle}</div>
                         <div className="episode-card-meta">
                           {ep.air_date ? <span>{ep.air_date}</span> : null}
                           {ep.runtime ? <span>{ep.runtime}m</span> : null}
-                          {ep.vote_average ? <span>★ {ep.vote_average.toFixed(1)}</span> : null}
+                          {!epProtected && ep.vote_average ? <span>★ {ep.vote_average.toFixed(1)}</span> : null}
                         </div>
                       </div>
                     </button>

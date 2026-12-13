@@ -15,9 +15,11 @@ from google.cloud import firestore  # type: ignore[import-untyped]
 
 from app.repo_helpers import (
     default_agent_settings,
+    default_spoiler_preferences,
     default_sports_preferences,
     format_rated_ago,
     normalize_agent_settings,
+    normalize_spoiler_preferences,
 )
 from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
@@ -1590,3 +1592,225 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         self._db.collection("tv_episodes_cache").document(
             f"{tmdb_id}_s{season_number}_e{episode_number}"
         ).set(payload)
+
+    def get_spoiler_preferences(self, user_id: str) -> dict[str, Any]:
+        doc = (
+            self._user_doc(user_id)
+            .collection("settings")
+            .document("spoiler_protection")
+            .get()
+        )
+        if not doc.exists:
+            return default_spoiler_preferences(user_id)
+        data = doc.to_dict() or {}
+        return normalize_spoiler_preferences(user_id, data, updated_at=data.get("updated_at"))
+
+    def save_spoiler_preferences(self, user_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
+        doc_ref = (
+            self._user_doc(user_id)
+            .collection("settings")
+            .document("spoiler_protection")
+        )
+
+        @firestore.transactional
+        def _save_tx(transaction, ref):
+            snap = ref.get(transaction=transaction)
+            existing = snap.to_dict() or {} if snap.exists else {}
+            merged = normalize_spoiler_preferences(user_id, existing, updated_at=existing.get("updated_at"))
+            for key in (
+                "enabled",
+                "hide_unwatched_images",
+                "hide_unwatched_titles",
+                "hide_future_summaries",
+                "hide_future_season_artwork",
+                "hide_future_cast",
+                "protect_ai_content",
+            ):
+                if key in prefs and prefs[key] is not None:
+                    merged[key] = bool(prefs[key])
+            now = self.utc_now_iso()
+            normalized = normalize_spoiler_preferences(user_id, merged, updated_at=now)
+            transaction.set(ref, normalized, merge=True)
+            return normalized
+
+        return self._run_tx(_save_tx, doc_ref)
+
+    @staticmethod
+    def _episode_doc_key(season_number: int, episode_number: int) -> str:
+        return f"s{int(season_number)}e{int(episode_number)}"
+
+    @staticmethod
+    def _normalize_series_doc(user_id: str, tmdb_id: int, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "user_id": user_id,
+            "tmdb_id": int(data.get("tmdb_id") or tmdb_id),
+            "tracking_initialized": bool(data.get("tracking_initialized", False)),
+            "on_hold": bool(data.get("on_hold", False)),
+            "spoiler_override": str(data.get("spoiler_override") or "default"),
+            "rewatch_count": int(data.get("rewatch_count") or 0),
+            "current_rewatch_number": int(data.get("current_rewatch_number") or 0),
+            "rewatch_started_at": data.get("rewatch_started_at"),
+            "last_caught_up_at": data.get("last_caught_up_at"),
+            "last_known_released_count": int(data.get("last_known_released_count") or 0),
+            "series_title": data.get("series_title"),
+            "revision": int(data.get("revision") or 1),
+            "updated_at": data.get("updated_at"),
+        }
+
+    def get_tv_series_progress(self, user_id: str, tmdb_id: int) -> dict[str, Any] | None:
+        doc = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .document(str(int(tmdb_id)))
+            .get()
+        )
+        if not doc.exists:
+            return None
+        data = doc.to_dict() or {}
+        return self._normalize_series_doc(user_id, tmdb_id, data)
+
+    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
+        docs = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .stream()
+        )
+        results = []
+        for doc in docs:
+            data = doc.to_dict() or {}
+            try:
+                tid = int(data.get("tmdb_id") or doc.id)
+            except (TypeError, ValueError):
+                continue
+            results.append(self._normalize_series_doc(user_id, tid, data))
+        results.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return results
+
+    def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
+        doc = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .document(str(int(tmdb_id)))
+            .get()
+        )
+        if not doc.exists:
+            return {}
+        data = doc.to_dict() or {}
+        episodes = data.get("episodes") or {}
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        for ep in episodes.values():
+            if not isinstance(ep, dict):
+                continue
+            s_num = int(ep.get("season_number") or 0)
+            e_num = int(ep.get("episode_number") or 0)
+            if e_num <= 0:
+                continue
+            out[(s_num, e_num)] = {
+                "user_id": user_id,
+                "tmdb_id": int(tmdb_id),
+                "season_number": s_num,
+                "episode_number": e_num,
+                "status": str(ep.get("status") or "unwatched"),
+                "first_watched_at": ep.get("first_watched_at"),
+                "last_watched_at": ep.get("last_watched_at"),
+                "watch_count": int(ep.get("watch_count") or 0),
+                "rewatch_watched_run": int(
+                    ep.get("rewatch_watched_run") if ep.get("rewatch_watched_run") is not None else -1
+                ),
+                "updated_at": ep.get("updated_at"),
+            }
+        return out
+
+    def save_tv_series_progress_atomic(
+        self,
+        user_id: str,
+        tmdb_id: int,
+        series_state: dict[str, Any],
+        episode_updates: list[dict[str, Any]],
+        replace_episodes: bool = False,
+    ) -> dict[str, Any]:
+        doc_ref = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .document(str(int(tmdb_id)))
+        )
+
+        @firestore.transactional
+        def _save_tx(transaction, ref):
+            snap = ref.get(transaction=transaction)
+            existing = snap.to_dict() or {} if snap.exists else {}
+            now = self.utc_now_iso()
+            next_revision = int(existing.get("revision") or 0) + 1
+            episodes = {} if replace_episodes else dict(existing.get("episodes") or {})
+            for ep in episode_updates:
+                s_num = int(ep["season_number"])
+                e_num = int(ep["episode_number"])
+                key = self._episode_doc_key(s_num, e_num)
+                prev_ep = episodes.get(key) or {}
+                episodes[key] = {
+                    "season_number": s_num,
+                    "episode_number": e_num,
+                    "status": str(ep.get("status") or "unwatched"),
+                    "first_watched_at": prev_ep.get("first_watched_at") or ep.get("first_watched_at"),
+                    "last_watched_at": ep.get("last_watched_at"),
+                    "watch_count": int(ep.get("watch_count") or 0),
+                    "rewatch_watched_run": int(
+                        ep.get("rewatch_watched_run") if ep.get("rewatch_watched_run") is not None else -1
+                    ),
+                    "updated_at": ep.get("updated_at") or now,
+                }
+            payload = {
+                "user_id": user_id,
+                "tmdb_id": int(tmdb_id),
+                "tracking_initialized": bool(
+                    series_state.get("tracking_initialized", existing.get("tracking_initialized", False))
+                ),
+                "on_hold": bool(series_state.get("on_hold", existing.get("on_hold", False))),
+                "spoiler_override": str(
+                    series_state.get("spoiler_override", existing.get("spoiler_override", "default")) or "default"
+                ),
+                "rewatch_count": int(series_state.get("rewatch_count", existing.get("rewatch_count", 0)) or 0),
+                "current_rewatch_number": int(
+                    series_state.get("current_rewatch_number", existing.get("current_rewatch_number", 0)) or 0
+                ),
+                "rewatch_started_at": series_state.get("rewatch_started_at", existing.get("rewatch_started_at")),
+                "last_caught_up_at": series_state.get("last_caught_up_at", existing.get("last_caught_up_at")),
+                "last_known_released_count": int(
+                    series_state.get(
+                        "last_known_released_count", existing.get("last_known_released_count", 0)
+                    )
+                    or 0
+                ),
+                "series_title": series_state.get("series_title") or existing.get("series_title"),
+                "revision": next_revision,
+                "updated_at": now,
+                "episodes": episodes,
+            }
+            transaction.set(ref, payload)
+            return self._normalize_series_doc(user_id, tmdb_id, payload)
+
+        return self._run_tx(_save_tx, doc_ref)
+
+    def get_tv_progress_receipt(self, user_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        key_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        doc = (
+            self._user_doc(user_id)
+            .collection("tv_progress_receipts")
+            .document(key_hash)
+            .get()
+        )
+        if not doc.exists:
+            return None
+        data = doc.to_dict() or {}
+        resp = data.get("response_data")
+        return resp if isinstance(resp, dict) else None
+
+    def save_tv_progress_receipt(self, user_id: str, idempotency_key: str, response_data: dict[str, Any]) -> None:
+        key_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        self._user_doc(user_id).collection("tv_progress_receipts").document(key_hash).set(
+            {
+                "idempotency_key": idempotency_key,
+                "response_data": response_data,
+                "created_at": self.utc_now_iso(),
+            }
+        )

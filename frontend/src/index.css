@@ -7740,3 +7740,611 @@ body {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* ============================================================
+   TV Episode Tracking & Automatic Spoiler Protection
+   ============================================================ */
+
+.spoiler-safe-artwork {
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  text-align: center;
+  border-radius: inherit;
+  background: linear-gradient(155deg, rgba(29, 36, 52, 0.96), rgba(17, 22, 34, 0.98));
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+  box-sizing: border-box;
+}
+
+.spoiler-safe-artwork--poster {
+  aspect-ratio: 2 / 3;
+}
+
+.spoiler-safe-artwork--still {
+  aspect-ratio: 16 / 9;
+}
+
+.spoiler-safe-artwork--compact {
+  padding: 6px;
+}
+
+.detail-poster-protected {
+  width: 170px;
+  max-width: 100%;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+
+.episode-detail-still-protected {
+  width: 210px;
+  max-width: 100%;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.spoiler-safe-artwork-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.spoiler-shield-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.spoiler-safe-artwork--compact .spoiler-shield-badge {
+  width: 28px;
+  height: 28px;
+}
+
+.spoiler-safe-artwork-label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #e2e8f0;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.spoiler-safe-artwork-sublabel {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #38bdf8;
+}
+
+.series-progress-section {
+  padding: 18px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.series-progress-topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.series-progress-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.series-progress-heading {
+  margin: 0;
+  font-size: 1.02rem;
+}
+
+.series-progress-counts {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.series-protection-control {
+  position: relative;
+}
+
+.spoiler-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  min-height: 36px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+}
+
+.spoiler-status-pill.is-unprotected {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.spoiler-override-popover {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated, #181d2b);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spoiler-override-help {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.spoiler-override-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.spoiler-override-warning {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: #fcd34d;
+  font-size: 0.82rem;
+}
+
+.progress-undo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  font-size: 0.88rem;
+}
+
+.progress-undo-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.progress-setup-card,
+.progress-active-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.progress-setup-heading {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.progress-setup-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.progress-choice-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+}
+
+.progress-choice-card.selected {
+  border-color: var(--accent);
+  background: rgba(232, 168, 73, 0.1);
+}
+
+.progress-choice-card div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.84rem;
+}
+
+.progress-choice-card span {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.progress-midway-picker {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.progress-midway-label {
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.progress-midway-selects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.progress-midway-selects label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.progress-midway-selects select {
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card, #151924);
+  color: var(--text);
+}
+
+.progress-midway-preview {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.progress-setup-actions,
+.progress-active-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.progress-setup-actions .pill-button,
+.progress-active-actions .pill-button {
+  min-height: 42px;
+}
+
+.progress-active-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.progress-kicker {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+
+.progress-up-next-title {
+  font-size: 1.08rem;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.progress-status-chip {
+  font-size: 0.74rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.progress-status-chip.status-watching,
+.progress-status-chip.status-new_episode_available {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.progress-status-chip.status-caught_up,
+.progress-status-chip.status-completed {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+.progress-status-chip.status-on_hold {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+}
+
+.progress-bar-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.progress-bar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 0.2s ease;
+}
+
+.progress-bar-caption {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+/* Continue Watching Shelf */
+.continue-watching-section {
+  margin-bottom: 22px;
+}
+
+.continue-watching-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.continue-watching-heading {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.continue-watching-subtext {
+  margin: 2px 0 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.continue-watching-rail {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 12px;
+}
+
+.continue-watching-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(23, 27, 38, 0.86);
+  border: 1px solid var(--border);
+}
+
+.continue-watching-card-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+}
+
+.continue-watching-thumb {
+  width: 58px;
+  height: 86px;
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.continue-watching-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.continue-watching-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.continue-watching-title {
+  margin: 0;
+  font-size: 0.96rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.continue-watching-next {
+  font-size: 0.82rem;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.continue-watching-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.continue-watching-count {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.continue-watching-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.continue-watching-mark-btn {
+  min-height: 40px;
+  flex: 1;
+}
+
+/* Episode Viewer Protection & Progress Controls */
+.episode-status-pill,
+.episode-state-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.episode-status-pill {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.episode-status-pill.is-watched,
+.episode-state-badge.is-watched {
+  background: rgba(52, 211, 153, 0.22);
+  color: #6ee7b7;
+}
+
+.episode-status-pill.is-up-next {
+  background: rgba(56, 189, 248, 0.24);
+  color: #7dd3fc;
+}
+
+.episode-status-pill.is-skipped,
+.episode-state-badge.is-skipped {
+  background: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.episode-state-badge.is-upcoming {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.episode-progress-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.episode-progress-controls .pill-button {
+  min-height: 40px;
+}
+
+.episode-confirm-box,
+.episode-protected-notice {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(56, 189, 248, 0.08);
+  margin: 10px 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.episode-confirm-box p,
+.episode-protected-notice p {
+  margin: 0;
+  font-size: 0.88rem;
+}
+
+.episode-confirm-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.detail-spoiler-note {
+  font-size: 0.86rem;
+  color: var(--text-muted);
+  margin: 6px 0;
+}
+
+/* Account Sheet Spoiler Preferences */
+.spoiler-master-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.spoiler-advanced-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+}
+
+.spoiler-pref-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .continue-watching-rail {
+    grid-template-columns: 1fr;
+  }
+
+  .progress-setup-choices {
+    grid-template-columns: 1fr;
+  }
+
+  .episode-detail-still-protected,
+  .detail-poster-protected {
+    width: 100%;
+  }
+}

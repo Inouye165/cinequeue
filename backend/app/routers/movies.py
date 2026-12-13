@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, Depends
 
 from app.auth import get_current_user
+from app.services import episode_progress_service, spoiler_policy
 from app.services.tmdb import TmdbClient, TmdbUpstreamError, fetch_news
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,16 @@ router = APIRouter(
 )
 
 
+async def _redact_tv_items_for_user(
+    request: Request,
+    current_user: Any,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    repo = getattr(request.app.state, "watchlist_repo", None)
+    user_id = getattr(current_user, "uid", str(current_user)) if current_user else None
+    return await spoiler_policy.redact_tv_items_for_user(repo, user_id, items)
+
+
 @router.get("/search")
 async def search(
     request: Request,
@@ -97,6 +108,7 @@ async def search(
     year_from: int | None = Query(None),
     year_to: int | None = Query(None),
     media_type: str = Query("all"),
+    current_user: Any = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     tmdb: TmdbClient = request.app.state.tmdb
     all_actors: list[str] = []
@@ -147,7 +159,8 @@ async def search(
         else:
             result = await tmdb.search(clean_q or "")
         logger.info(f"Search returned {len(result)} results")
-        return await _enrich_with_watch_providers(tmdb, result)
+        enriched = await _enrich_with_watch_providers(tmdb, result)
+        return await _redact_tv_items_for_user(request, current_user, enriched)
     except TmdbUpstreamError as e:
         logger.error("Search upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -189,13 +202,17 @@ async def now_playing(request: Request) -> list[dict[str, Any]]:
 
 
 @router.get("/trending")
-async def trending(request: Request) -> list[dict[str, Any]]:
+async def trending(
+    request: Request,
+    current_user: Any = Depends(get_current_user),
+) -> list[dict[str, Any]]:
     logger.info("Trending request")
     tmdb: TmdbClient = request.app.state.tmdb
     try:
         result = await tmdb.trending()
         logger.info(f"Trending returned {len(result)} results")
-        return await _enrich_with_watch_providers(tmdb, result)
+        enriched = await _enrich_with_watch_providers(tmdb, result)
+        return await _redact_tv_items_for_user(request, current_user, enriched)
     except TmdbUpstreamError as e:
         logger.error("Trending upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -205,13 +222,17 @@ async def trending(request: Request) -> list[dict[str, Any]]:
 
 
 @router.get("/on-air")
-async def on_air(request: Request) -> list[dict[str, Any]]:
+async def on_air(
+    request: Request,
+    current_user: Any = Depends(get_current_user),
+) -> list[dict[str, Any]]:
     logger.info("On air TV request")
     tmdb: TmdbClient = request.app.state.tmdb
     try:
         result = await tmdb.on_air_tv()
         logger.info(f"On air TV returned {len(result)} results")
-        return await _enrich_with_watch_providers(tmdb, result)
+        enriched = await _enrich_with_watch_providers(tmdb, result)
+        return await _redact_tv_items_for_user(request, current_user, enriched)
     except TmdbUpstreamError as e:
         logger.error("On air TV upstream failed (%s): %s", e.status_code, e.detail)
         raise HTTPException(status_code=502, detail="Upstream media service error")
@@ -292,7 +313,7 @@ async def media_details(
                 secondary[name] = result
 
         logger.info(f"Media details retrieved successfully for {media_type}/{tmdb_id}")
-        return {
+        payload = {
             **details,
             "watch_providers": secondary["watch_providers"],
             "reviews": secondary["reviews"],
@@ -303,6 +324,55 @@ async def media_details(
             "cast_changes": secondary["cast_changes"],
             "user_rating": secondary["user_rating"],
         }
+        if media_type == "tv":
+            user_id = getattr(current_user, "uid", str(current_user)) if current_user else None
+            global_prefs = (
+                await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
+                if repo and user_id
+                else None
+            )
+            series_state = (
+                await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
+                if repo and user_id
+                else None
+            )
+            policy = spoiler_policy.resolve_effective_policy(
+                global_prefs,
+                (series_state or {}).get("spoiler_override", "default"),
+            )
+            progress = None
+            if repo and user_id and series_state and series_state.get("tracking_initialized"):
+                ep_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+                seasons_eps = []
+                for s in details.get("seasons") or []:
+                    s_num = s.get("season_number")
+                    if s_num is not None and int(s_num) > 0:
+                        cs = await asyncio.to_thread(repo.get_tv_season, tmdb_id, int(s_num))
+                        if cs:
+                            seasons_eps.append(cs)
+                if seasons_eps:
+                    progress = episode_progress_service.compute_series_progress(
+                        tmdb_id=tmdb_id,
+                        series_state=series_state,
+                        episode_map=ep_map,
+                        seasons_episodes=seasons_eps,
+                        show_status=details.get("status"),
+                        series_title=details.get("title"),
+                    )
+                else:
+                    current_run = int(series_state.get("current_rewatch_number") or 0)
+                    progress = {
+                        "tmdb_id": tmdb_id,
+                        "spoiler_override": series_state.get("spoiler_override", "default"),
+                        "watched_episodes": [
+                            {"season_number": s, "episode_number": e}
+                            for (s, e), rec in ep_map.items()
+                            if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
+                        ],
+                        "is_series_completed": False,
+                    }
+            payload = spoiler_policy.redact_tv_details(payload, policy, progress)
+        return payload
     except HTTPException:
         raise
     except TmdbUpstreamError as e:

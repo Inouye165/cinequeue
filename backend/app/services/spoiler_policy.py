@@ -1,0 +1,410 @@
+"""Centralized spoiler protection policy and redaction helpers."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class EffectiveSpoilerPolicy:
+    active: bool
+    hide_unwatched_images: bool
+    hide_unwatched_titles: bool
+    hide_future_summaries: bool
+    hide_future_season_artwork: bool
+    hide_future_cast: bool
+    protect_ai_content: bool
+    series_override: str = "default"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "hide_unwatched_images": self.hide_unwatched_images,
+            "hide_unwatched_titles": self.hide_unwatched_titles,
+            "hide_future_summaries": self.hide_future_summaries,
+            "hide_future_season_artwork": self.hide_future_season_artwork,
+            "hide_future_cast": self.hide_future_cast,
+            "protect_ai_content": self.protect_ai_content,
+            "series_override": self.series_override,
+        }
+
+
+def resolve_effective_policy(
+    global_prefs: dict[str, Any] | None,
+    series_override: str | None = "default",
+) -> EffectiveSpoilerPolicy:
+    """Resolve effective spoiler protection flags. Fails safe (protected) when unknown."""
+    prefs = global_prefs if isinstance(global_prefs, dict) else {}
+    override = series_override if series_override in {"default", "on", "off"} else "default"
+
+    if override == "off":
+        return EffectiveSpoilerPolicy(
+            active=False,
+            hide_unwatched_images=False,
+            hide_unwatched_titles=False,
+            hide_future_summaries=False,
+            hide_future_season_artwork=False,
+            hide_future_cast=False,
+            protect_ai_content=False,
+            series_override="off",
+        )
+
+    global_enabled = bool(prefs.get("enabled", True))
+    active = True if override == "on" else global_enabled
+    if not active:
+        return EffectiveSpoilerPolicy(
+            active=False,
+            hide_unwatched_images=False,
+            hide_unwatched_titles=False,
+            hide_future_summaries=False,
+            hide_future_season_artwork=False,
+            hide_future_cast=False,
+            protect_ai_content=False,
+            series_override=override,
+        )
+
+    return EffectiveSpoilerPolicy(
+        active=True,
+        hide_unwatched_images=bool(prefs.get("hide_unwatched_images", True)),
+        hide_unwatched_titles=bool(prefs.get("hide_unwatched_titles", True)),
+        hide_future_summaries=bool(prefs.get("hide_future_summaries", True)),
+        hide_future_season_artwork=bool(prefs.get("hide_future_season_artwork", True)),
+        hide_future_cast=bool(prefs.get("hide_future_cast", True)),
+        protect_ai_content=bool(prefs.get("protect_ai_content", True)),
+        series_override=override,
+    )
+
+
+def _watched_set(progress: dict[str, Any] | None) -> set[tuple[int, int]]:
+    if not progress:
+        return set()
+    return {
+        (int(ep["season_number"]), int(ep["episode_number"]))
+        for ep in (progress.get("watched_episodes") or [])
+        if ep.get("season_number") is not None and ep.get("episode_number") is not None
+    }
+
+
+def _skipped_set(progress: dict[str, Any] | None) -> set[tuple[int, int]]:
+    if not progress:
+        return set()
+    return {
+        (int(ep["season_number"]), int(ep["episode_number"]))
+        for ep in (progress.get("skipped_episodes") or [])
+        if ep.get("season_number") is not None and ep.get("episode_number") is not None
+    }
+
+
+def is_episode_watched(
+    progress: dict[str, Any] | None,
+    season_number: int,
+    episode_number: int,
+) -> bool:
+    """Return True strictly if (season_number, episode_number) was explicitly marked watched."""
+    return (int(season_number), int(episode_number)) in _watched_set(progress)
+
+
+def is_series_completed(progress: dict[str, Any] | None) -> bool:
+    return bool(progress and progress.get("is_series_completed"))
+
+
+def _redact_episode_teaser(
+    ep_obj: dict[str, Any] | None,
+    policy: EffectiveSpoilerPolicy,
+    progress: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(ep_obj, dict):
+        return ep_obj
+    s_num = ep_obj.get("season_number") if ep_obj.get("season_number") is not None else ep_obj.get("season")
+    e_num = ep_obj.get("episode_number") if ep_obj.get("episode_number") is not None else ep_obj.get("episode")
+    if s_num is None or e_num is None:
+        return ep_obj
+    if is_episode_watched(progress, int(s_num), int(e_num)):
+        return ep_obj
+    redacted = dict(ep_obj)
+    if policy.hide_unwatched_titles:
+        redacted["name"] = f"Episode {int(e_num)}"
+    return redacted
+
+
+def redact_tv_media_item(
+    item: dict[str, Any],
+    policy: EffectiveSpoilerPolicy,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Redact potentially spoiling fields from a TV MediaItem (search, trending, on-air, watchlist, continue watching)."""
+    if item.get("media_type") != "tv" or not policy.active:
+        return item
+
+    completed = is_series_completed(progress)
+    out = dict(item)
+    if policy.hide_future_season_artwork and not completed:
+        out["poster_url"] = None
+        out["poster_path"] = None
+        out["backdrop_url"] = None
+        out["artwork_protected"] = True
+    if policy.hide_future_summaries and not completed:
+        out["overview"] = ""
+        out["overview_protected"] = True
+
+    if out.get("next_episode_to_air"):
+        out["next_episode_to_air"] = _redact_episode_teaser(out["next_episode_to_air"], policy, progress)
+    if out.get("last_episode_to_air"):
+        out["last_episode_to_air"] = _redact_episode_teaser(out["last_episode_to_air"], policy, progress)
+
+    release_info = out.get("release_info")
+    if isinstance(release_info, dict):
+        ri = dict(release_info)
+        if ri.get("next_episode"):
+            ri["next_episode"] = _redact_episode_teaser(ri["next_episode"], policy, progress)
+        if ri.get("last_episode"):
+            ri["last_episode"] = _redact_episode_teaser(ri["last_episode"], policy, progress)
+        out["release_info"] = ri
+
+    out["spoiler_protection"] = policy.to_dict()
+    return out
+
+
+def _highest_completed_season(progress: dict[str, Any] | None) -> int:
+    if not progress:
+        return 0
+    highest = 0
+    for sp in progress.get("season_progress") or []:
+        if sp.get("completed"):
+            highest = max(highest, int(sp.get("season_number") or 0))
+    return highest
+
+
+def redact_tv_details(
+    details: dict[str, Any],
+    policy: EffectiveSpoilerPolicy,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Redact spoiler-sensitive fields from full TV series details."""
+    if details.get("media_type") != "tv":
+        return details
+    if not policy.active:
+        out = dict(details)
+        out["spoiler_protection"] = policy.to_dict()
+        return out
+
+    completed = is_series_completed(progress)
+    out = redact_tv_media_item(details, policy, progress)
+
+    if policy.hide_future_summaries and not completed:
+        out["tagline"] = ""
+        out["reviews"] = []
+        out["news"] = []
+        out["reviews_protected"] = True
+        out["news_protected"] = True
+
+    if policy.hide_future_season_artwork and not completed:
+        out["trailers"] = []
+        out["trailers_protected"] = True
+
+    cast_changes = out.get("cast_changes")
+    if cast_changes and policy.hide_future_cast and not completed:
+        next_season_num = int(cast_changes.get("next_season") or 0)
+        if _highest_completed_season(progress) < next_season_num:
+            out["cast_changes"] = None
+            out["cast_changes_protected"] = True
+
+    out["spoiler_protection"] = policy.to_dict()
+    return out
+
+
+def redact_season_episodes(
+    season_data: dict[str, Any],
+    policy: EffectiveSpoilerPolicy,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Redact unwatched episode artwork/titles/summaries in a season episode list."""
+    out = dict(season_data)
+    season_num = int(out.get("season_number") or 0)
+    watched = _watched_set(progress)
+    skipped = _skipped_set(progress)
+    next_ep = (progress or {}).get("next_episode") or {}
+    next_pair = (
+        (int(next_ep["season_number"]), int(next_ep["episode_number"]))
+        if next_ep.get("season_number") is not None and next_ep.get("episode_number") is not None
+        else None
+    )
+
+    season_completed = False
+    for sp in (progress or {}).get("season_progress") or []:
+        if int(sp.get("season_number") or 0) == season_num and sp.get("completed"):
+            season_completed = True
+            break
+
+    if policy.active and policy.hide_future_season_artwork and not season_completed and not is_series_completed(progress):
+        out["poster_url"] = None
+        out["artwork_protected"] = True
+
+    from app.services.episode_progress_service import is_episode_released
+
+    redacted_episodes: list[dict[str, Any]] = []
+    for raw_ep in out.get("episodes") or []:
+        ep = dict(raw_ep)
+        s_num = int(ep.get("season_number") if ep.get("season_number") is not None else season_num)
+        e_num = int(ep.get("episode_number") or 0)
+        key = (s_num, e_num)
+        is_watched = key in watched
+        is_skipped = key in skipped
+        released = is_episode_released(ep.get("air_date"))
+        is_up_next = next_pair == key
+
+        ep["watched"] = is_watched
+        ep["skipped"] = is_skipped
+        ep["released"] = released
+        ep["is_up_next"] = is_up_next
+
+        if policy.active and not is_watched:
+            ep["spoiler_protected"] = True
+            if policy.hide_unwatched_images:
+                ep["still_url"] = None
+            if policy.hide_unwatched_titles:
+                ep["name"] = f"Episode {e_num}"
+            if policy.hide_future_summaries:
+                ep["overview"] = ""
+            if policy.hide_future_cast:
+                ep["guest_stars"] = []
+        else:
+            ep["spoiler_protected"] = False
+
+        redacted_episodes.append(ep)
+
+    out["episodes"] = redacted_episodes
+    out["spoiler_protection"] = policy.to_dict()
+    return out
+
+
+def redact_episode_detail(
+    detail: dict[str, Any],
+    policy: EffectiveSpoilerPolicy,
+    progress: dict[str, Any] | None = None,
+    *,
+    allow_reveal: bool = False,
+) -> dict[str, Any]:
+    """Redact episode details for unwatched episodes, and strip future-looking AI notes when active."""
+    s_num = int(detail.get("season_number") or 0)
+    e_num = int(detail.get("episode_number") or 0)
+    is_watched = is_episode_watched(progress, s_num, e_num)
+    completed = is_series_completed(progress)
+
+    out = dict(detail)
+    out["watched"] = is_watched
+    out["spoiler_protection"] = policy.to_dict()
+
+    if policy.active and not is_watched and not allow_reveal:
+        out["spoiler_protected"] = True
+        out["can_reveal"] = True
+        out["revealed"] = False
+        if policy.hide_unwatched_images:
+            out["still_url"] = None
+        if policy.hide_unwatched_titles:
+            out["name"] = f"Episode {e_num}"
+        if policy.hide_future_summaries:
+            out["summary"] = ""
+            out["expanded_description"] = ""
+            out["easter_eggs"] = []
+            out["funny_lines"] = []
+            out["production_notes"] = ""
+        if policy.hide_future_cast:
+            out["cast"] = []
+            out["guest_stars"] = []
+        out["future_references"] = []
+        out["contradictions"] = []
+        out["future_ai_suppressed"] = True
+        return out
+
+    out["spoiler_protected"] = False
+    out["can_reveal"] = False
+    out["revealed"] = bool(allow_reveal and not is_watched)
+
+    if policy.active and policy.protect_ai_content and not completed:
+        out["future_references"] = []
+        out["contradictions"] = []
+        out["future_ai_suppressed"] = True
+    else:
+        out["future_ai_suppressed"] = False
+
+    return out
+
+
+async def redact_tv_items_for_user(
+    repo: Any,
+    user_id: str | None,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Redact all TV items in a list concurrently using user preferences and tracked progress."""
+    from app.services import episode_progress_service
+
+    if not items or not any(item.get("media_type") == "tv" for item in items):
+        return items
+
+    global_prefs, series_list = await asyncio.gather(
+        asyncio.to_thread(repo.get_spoiler_preferences, user_id) if repo and user_id else asyncio.sleep(0, result=None),
+        asyncio.to_thread(repo.list_tv_series_progress, user_id) if repo and user_id else asyncio.sleep(0, result=[]),
+    )
+    series_by_id = {int(s["tmdb_id"]): s for s in (series_list or []) if s.get("tmdb_id")}
+
+    unique_tv_ids = {
+        int(item.get("id") or item.get("tmdb_id"))
+        for item in items
+        if item.get("media_type") == "tv" and (item.get("id") or item.get("tmdb_id"))
+    }
+
+    async def _build_ctx(tid_int: int) -> tuple[int, EffectiveSpoilerPolicy, dict[str, Any] | None]:
+        series_state = series_by_id.get(tid_int)
+        override = (series_state or {}).get("spoiler_override", "default")
+        policy = resolve_effective_policy(global_prefs, override)
+        if not policy.active or not repo or not user_id or not series_state or not series_state.get("tracking_initialized"):
+            return tid_int, policy, None
+
+        ep_map, seasons_summary = await asyncio.gather(
+            asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tid_int),
+            asyncio.to_thread(repo.list_tv_seasons, tid_int),
+        )
+        regular_seasons = [s for s in seasons_summary if int(s.get("season_number") or 0) > 0]
+        season_results = await asyncio.gather(
+            *(asyncio.to_thread(repo.get_tv_season, tid_int, int(s["season_number"])) for s in regular_seasons)
+        )
+        seasons_eps = [cs for cs in season_results if cs]
+        if seasons_eps:
+            progress = episode_progress_service.compute_series_progress(
+                tmdb_id=tid_int,
+                series_state=series_state,
+                episode_map=ep_map,
+                seasons_episodes=seasons_eps,
+            )
+        else:
+            current_run = int(series_state.get("current_rewatch_number") or 0)
+            progress = {
+                "tmdb_id": tid_int,
+                "watched_episodes": [
+                    {"season_number": s, "episode_number": e}
+                    for (s, e), rec in ep_map.items()
+                    if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
+                ],
+                "is_series_completed": False,
+            }
+        return tid_int, policy, progress
+
+    ctx_results = await asyncio.gather(*(_build_ctx(tid) for tid in unique_tv_ids))
+    progress_cache = {tid: (pol, prog) for tid, pol, prog in ctx_results}
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("media_type") != "tv":
+            out.append(item)
+            continue
+        tid = item.get("id") or item.get("tmdb_id")
+        if not tid or int(tid) not in progress_cache:
+            policy = resolve_effective_policy(global_prefs, "default")
+            out.append(redact_tv_media_item(item, policy, None))
+            continue
+        policy, progress = progress_cache[int(tid)]
+        out.append(redact_tv_media_item(item, policy, progress))
+    return out

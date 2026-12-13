@@ -50,9 +50,15 @@ def resolve_user_local_date(
             return utc_date, "UTC", "invalid_setting_fallback", f"{err_msg}; fallback error: {type(fallback_err).__name__}"
 
 
-def build_stable_daily_cache_key(user_id: str, local_date_str: str, version: int = STARTUP_BRIEFING_CACHE_VERSION) -> str:
-    """Construct a stable, deterministic daily cache key containing only identity, local date, and cache version."""
-    return f"startup_briefing:{user_id}:{local_date_str}:v{version}"
+def build_stable_daily_cache_key(
+    user_id: str,
+    local_date_str: str,
+    version: int = STARTUP_BRIEFING_CACHE_VERSION,
+    spoiler_protected: bool = True,
+) -> str:
+    """Construct a stable, deterministic daily cache key scoped by identity, local date, spoiler protection, and version."""
+    sp_flag = 1 if spoiler_protected else 0
+    return f"startup_briefing:{user_id}:{local_date_str}:sp{sp_flag}:v{version}"
 
 
 class CandidateType(str, Enum):

@@ -14,9 +14,11 @@ import uuid
 from app.config import DATA_DIR, DB_PATH
 from app.repo_helpers import (
     default_agent_settings,
+    default_spoiler_preferences,
     default_sports_preferences,
     format_rated_ago,
     normalize_agent_settings,
+    normalize_spoiler_preferences,
 )
 from app.repository import UNSET, DuplicateItemError, WatchlistRepository
 from app.sync_protocol import (
@@ -536,6 +538,75 @@ class SqliteWatchlistRepository(WatchlistRepository):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_logs_user_ts ON agent_decision_logs(user_id, timestamp DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_login_logs_ts ON login_logs(timestamp DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_admin_sessions_username ON admin_sessions(username)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_spoiler_preferences (
+                    user_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    hide_unwatched_images INTEGER NOT NULL DEFAULT 1,
+                    hide_unwatched_titles INTEGER NOT NULL DEFAULT 1,
+                    hide_future_summaries INTEGER NOT NULL DEFAULT 1,
+                    hide_future_season_artwork INTEGER NOT NULL DEFAULT 1,
+                    hide_future_cast INTEGER NOT NULL DEFAULT 1,
+                    protect_ai_content INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tv_series_progress (
+                    user_id TEXT NOT NULL,
+                    tmdb_id INTEGER NOT NULL,
+                    tracking_initialized INTEGER NOT NULL DEFAULT 0,
+                    on_hold INTEGER NOT NULL DEFAULT 0,
+                    spoiler_override TEXT NOT NULL DEFAULT 'default',
+                    rewatch_count INTEGER NOT NULL DEFAULT 0,
+                    current_rewatch_number INTEGER NOT NULL DEFAULT 0,
+                    rewatch_started_at TEXT,
+                    last_caught_up_at TEXT,
+                    last_known_released_count INTEGER NOT NULL DEFAULT 0,
+                    series_title TEXT,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, tmdb_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tv_episode_progress (
+                    user_id TEXT NOT NULL,
+                    tmdb_id INTEGER NOT NULL,
+                    season_number INTEGER NOT NULL,
+                    episode_number INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unwatched',
+                    first_watched_at TEXT,
+                    last_watched_at TEXT,
+                    watch_count INTEGER NOT NULL DEFAULT 0,
+                    rewatch_watched_run INTEGER NOT NULL DEFAULT -1,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, tmdb_id, season_number, episode_number)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tv_progress_receipts (
+                    user_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, idempotency_key)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tv_series_progress_user_updated ON tv_series_progress(user_id, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tv_episode_progress_user_show ON tv_episode_progress(user_id, tmdb_id, season_number, episode_number)"
+            )
 
     @contextmanager
     def _connection(self):
@@ -2364,4 +2435,291 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     1 if detail.get("ai_enriched") else 0,
                     now,
                 ),
+            )
+
+    def get_spoiler_preferences(self, user_id: str) -> dict[str, Any]:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM user_spoiler_preferences WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return default_spoiler_preferences(user_id)
+        return normalize_spoiler_preferences(user_id, dict(row), updated_at=row["updated_at"])
+
+    def save_spoiler_preferences(self, user_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
+        now = self.utc_now_iso()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_row = conn.execute(
+                "SELECT * FROM user_spoiler_preferences WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            merged = dict(existing_row) if existing_row else default_spoiler_preferences(user_id)
+            for key in (
+                "enabled",
+                "hide_unwatched_images",
+                "hide_unwatched_titles",
+                "hide_future_summaries",
+                "hide_future_season_artwork",
+                "hide_future_cast",
+                "protect_ai_content",
+            ):
+                if key in prefs and prefs[key] is not None:
+                    merged[key] = bool(prefs[key])
+            normalized = normalize_spoiler_preferences(user_id, merged, updated_at=now)
+            conn.execute(
+                """
+                INSERT INTO user_spoiler_preferences (
+                    user_id, enabled, hide_unwatched_images, hide_unwatched_titles,
+                    hide_future_summaries, hide_future_season_artwork, hide_future_cast,
+                    protect_ai_content, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    hide_unwatched_images = excluded.hide_unwatched_images,
+                    hide_unwatched_titles = excluded.hide_unwatched_titles,
+                    hide_future_summaries = excluded.hide_future_summaries,
+                    hide_future_season_artwork = excluded.hide_future_season_artwork,
+                    hide_future_cast = excluded.hide_future_cast,
+                    protect_ai_content = excluded.protect_ai_content,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    1 if normalized["enabled"] else 0,
+                    1 if normalized["hide_unwatched_images"] else 0,
+                    1 if normalized["hide_unwatched_titles"] else 0,
+                    1 if normalized["hide_future_summaries"] else 0,
+                    1 if normalized["hide_future_season_artwork"] else 0,
+                    1 if normalized["hide_future_cast"] else 0,
+                    1 if normalized["protect_ai_content"] else 0,
+                    now,
+                ),
+            )
+        return normalized
+
+    @staticmethod
+    def _row_to_series_progress(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "user_id": row["user_id"],
+            "tmdb_id": int(row["tmdb_id"]),
+            "tracking_initialized": bool(row["tracking_initialized"]),
+            "on_hold": bool(row["on_hold"]),
+            "spoiler_override": row["spoiler_override"] or "default",
+            "rewatch_count": int(row["rewatch_count"] or 0),
+            "current_rewatch_number": int(row["current_rewatch_number"] or 0),
+            "rewatch_started_at": row["rewatch_started_at"],
+            "last_caught_up_at": row["last_caught_up_at"],
+            "last_known_released_count": int(row["last_known_released_count"] or 0),
+            "series_title": row["series_title"],
+            "revision": int(row["revision"] or 1),
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_episode_progress(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "user_id": row["user_id"],
+            "tmdb_id": int(row["tmdb_id"]),
+            "season_number": int(row["season_number"]),
+            "episode_number": int(row["episode_number"]),
+            "status": row["status"] or "unwatched",
+            "first_watched_at": row["first_watched_at"],
+            "last_watched_at": row["last_watched_at"],
+            "watch_count": int(row["watch_count"] or 0),
+            "rewatch_watched_run": int(row["rewatch_watched_run"] if row["rewatch_watched_run"] is not None else -1),
+            "updated_at": row["updated_at"],
+        }
+
+    def get_tv_series_progress(self, user_id: str, tmdb_id: int) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM tv_series_progress WHERE user_id = ? AND tmdb_id = ?",
+                (user_id, tmdb_id),
+            ).fetchone()
+        return self._row_to_series_progress(row) if row else None
+
+    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tv_series_progress WHERE user_id = ? ORDER BY updated_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [self._row_to_series_progress(r) for r in rows]
+
+    def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tv_episode_progress
+                WHERE user_id = ? AND tmdb_id = ?
+                ORDER BY season_number ASC, episode_number ASC
+                """,
+                (user_id, tmdb_id),
+            ).fetchall()
+        return {
+            (int(r["season_number"]), int(r["episode_number"])): self._row_to_episode_progress(r)
+            for r in rows
+        }
+
+    def save_tv_series_progress_atomic(
+        self,
+        user_id: str,
+        tmdb_id: int,
+        series_state: dict[str, Any],
+        episode_updates: list[dict[str, Any]],
+        replace_episodes: bool = False,
+    ) -> dict[str, Any]:
+        now = self.utc_now_iso()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_row = conn.execute(
+                "SELECT * FROM tv_series_progress WHERE user_id = ? AND tmdb_id = ?",
+                (user_id, tmdb_id),
+            ).fetchone()
+            existing = self._row_to_series_progress(existing_row) if existing_row else {
+                "user_id": user_id,
+                "tmdb_id": tmdb_id,
+                "tracking_initialized": False,
+                "on_hold": False,
+                "spoiler_override": "default",
+                "rewatch_count": 0,
+                "current_rewatch_number": 0,
+                "rewatch_started_at": None,
+                "last_caught_up_at": None,
+                "last_known_released_count": 0,
+                "series_title": None,
+                "revision": 0,
+            }
+            next_revision = int(existing.get("revision") or 0) + 1
+            merged_series = {
+                "user_id": user_id,
+                "tmdb_id": tmdb_id,
+                "tracking_initialized": bool(
+                    series_state.get("tracking_initialized", existing["tracking_initialized"])
+                ),
+                "on_hold": bool(series_state.get("on_hold", existing["on_hold"])),
+                "spoiler_override": str(
+                    series_state.get("spoiler_override", existing["spoiler_override"]) or "default"
+                ),
+                "rewatch_count": int(series_state.get("rewatch_count", existing["rewatch_count"]) or 0),
+                "current_rewatch_number": int(
+                    series_state.get("current_rewatch_number", existing["current_rewatch_number"]) or 0
+                ),
+                "rewatch_started_at": series_state.get("rewatch_started_at", existing["rewatch_started_at"]),
+                "last_caught_up_at": series_state.get("last_caught_up_at", existing["last_caught_up_at"]),
+                "last_known_released_count": int(
+                    series_state.get("last_known_released_count", existing["last_known_released_count"]) or 0
+                ),
+                "series_title": series_state.get("series_title") or existing.get("series_title"),
+                "revision": next_revision,
+                "updated_at": now,
+            }
+            conn.execute(
+                """
+                INSERT INTO tv_series_progress (
+                    user_id, tmdb_id, tracking_initialized, on_hold, spoiler_override,
+                    rewatch_count, current_rewatch_number, rewatch_started_at,
+                    last_caught_up_at, last_known_released_count, series_title, revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, tmdb_id) DO UPDATE SET
+                    tracking_initialized = excluded.tracking_initialized,
+                    on_hold = excluded.on_hold,
+                    spoiler_override = excluded.spoiler_override,
+                    rewatch_count = excluded.rewatch_count,
+                    current_rewatch_number = excluded.current_rewatch_number,
+                    rewatch_started_at = excluded.rewatch_started_at,
+                    last_caught_up_at = excluded.last_caught_up_at,
+                    last_known_released_count = excluded.last_known_released_count,
+                    series_title = COALESCE(excluded.series_title, tv_series_progress.series_title),
+                    revision = excluded.revision,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    tmdb_id,
+                    1 if merged_series["tracking_initialized"] else 0,
+                    1 if merged_series["on_hold"] else 0,
+                    merged_series["spoiler_override"],
+                    merged_series["rewatch_count"],
+                    merged_series["current_rewatch_number"],
+                    merged_series["rewatch_started_at"],
+                    merged_series["last_caught_up_at"],
+                    merged_series["last_known_released_count"],
+                    merged_series["series_title"],
+                    merged_series["revision"],
+                    now,
+                ),
+            )
+
+            if replace_episodes:
+                conn.execute(
+                    "DELETE FROM tv_episode_progress WHERE user_id = ? AND tmdb_id = ?",
+                    (user_id, tmdb_id),
+                )
+
+            for ep in episode_updates:
+                s_num = int(ep["season_number"])
+                e_num = int(ep["episode_number"])
+                ep_status = str(ep.get("status") or "unwatched")
+                first_watched_at = ep.get("first_watched_at")
+                last_watched_at = ep.get("last_watched_at")
+                watch_count = int(ep.get("watch_count") or 0)
+                rewatch_run = int(ep.get("rewatch_watched_run") if ep.get("rewatch_watched_run") is not None else -1)
+                ep_updated = ep.get("updated_at") or now
+                conn.execute(
+                    """
+                    INSERT INTO tv_episode_progress (
+                        user_id, tmdb_id, season_number, episode_number,
+                        status, first_watched_at, last_watched_at,
+                        watch_count, rewatch_watched_run, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, tmdb_id, season_number, episode_number) DO UPDATE SET
+                        status = excluded.status,
+                        first_watched_at = COALESCE(tv_episode_progress.first_watched_at, excluded.first_watched_at),
+                        last_watched_at = excluded.last_watched_at,
+                        watch_count = excluded.watch_count,
+                        rewatch_watched_run = excluded.rewatch_watched_run,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        user_id,
+                        tmdb_id,
+                        s_num,
+                        e_num,
+                        ep_status,
+                        first_watched_at,
+                        last_watched_at,
+                        watch_count,
+                        rewatch_run,
+                        ep_updated,
+                    ),
+                )
+        return merged_series
+
+    def get_tv_progress_receipt(self, user_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT response_json FROM tv_progress_receipts WHERE user_id = ? AND idempotency_key = ?",
+                (user_id, idempotency_key),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["response_json"])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def save_tv_progress_receipt(self, user_id: str, idempotency_key: str, response_data: dict[str, Any]) -> None:
+        now = self.utc_now_iso()
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO tv_progress_receipts (user_id, idempotency_key, response_json, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, idempotency_key) DO NOTHING
+                """,
+                (user_id, idempotency_key, json.dumps(response_data), now),
             )

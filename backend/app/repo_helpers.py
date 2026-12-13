@@ -88,3 +88,38 @@ def default_sports_preferences(user_id: str) -> dict[str, Any]:
         "setup_completed": False,
         "updated_at": None,
     }
+
+
+def default_spoiler_preferences(user_id: str) -> dict[str, Any]:
+    """Return the canonical default spoiler protection preferences payload (all enabled by default)."""
+    return {
+        "user_id": user_id,
+        "enabled": True,
+        "hide_unwatched_images": True,
+        "hide_unwatched_titles": True,
+        "hide_future_summaries": True,
+        "hide_future_season_artwork": True,
+        "hide_future_cast": True,
+        "protect_ai_content": True,
+        "updated_at": None,
+    }
+
+
+def normalize_spoiler_preferences(
+    user_id: str, prefs: dict[str, Any], updated_at: str | None = None
+) -> dict[str, Any]:
+    """Normalize spoiler protection preferences across storage backends."""
+    base = default_spoiler_preferences(user_id)
+    for key in (
+        "enabled",
+        "hide_unwatched_images",
+        "hide_unwatched_titles",
+        "hide_future_summaries",
+        "hide_future_season_artwork",
+        "hide_future_cast",
+        "protect_ai_content",
+    ):
+        if key in prefs and prefs[key] is not None:
+            base[key] = bool(prefs[key])
+    base["updated_at"] = updated_at if updated_at is not None else prefs.get("updated_at")
+    return base
