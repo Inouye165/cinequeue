@@ -107,7 +107,7 @@ describe("EpisodesViewer in DetailModal", () => {
       profile_url: null,
     }));
 
-    vi.spyOn(api, "tvEpisodeDetail").mockResolvedValue({
+    const detailSpy = vi.spyOn(api, "tvEpisodeDetail").mockResolvedValue({
       tmdb_id: 1418,
       season_number: 1,
       episode_number: 1,
@@ -119,6 +119,10 @@ describe("EpisodesViewer in DetailModal", () => {
       summary: "Short episode summary here.",
       expanded_description: "Deep dive paragraph one.\n\nDeep dive paragraph two.",
       easter_eggs: ["Physics whiteboard equation reference", "Original pilot differences"],
+      funny_lines: ['Sheldon: "That is my spot."'],
+      future_references: ["Sheldon's couch spot rule recurs across all 12 seasons."],
+      contradictions: ["Early sperm bank scene contradicts Sheldon's later personality."],
+      production_notes: "Directed by James Burrows.",
       cast: [{ id: 1, name: "Johnny Galecki", character: "Leonard", profile_url: null }],
       guest_stars: guestActors,
       ai_enriched: true,
@@ -156,11 +160,21 @@ describe("EpisodesViewer in DetailModal", () => {
     expect(screen.getByText("Guest Star 12")).toBeTruthy();
     expect(screen.getByText("Johnny Galecki")).toBeTruthy();
 
-    // Expanded description is hidden until toggled
+    // Expanded description & deep dive is hidden until toggled
     expect(screen.queryByText("Deep dive paragraph two.")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Show Expanded Description/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Show Expanded Description & Deep Dive/i }));
     expect(screen.getByText("Deep dive paragraph one.")).toBeTruthy();
     expect(screen.getByText("Deep dive paragraph two.")).toBeTruthy();
+    expect(screen.getByText('Sheldon: "That is my spot."')).toBeTruthy();
+    expect(screen.getByText("Sheldon's couch spot rule recurs across all 12 seasons.")).toBeTruthy();
+    expect(screen.getByText("Early sperm bank scene contradicts Sheldon's later personality.")).toBeTruthy();
+    expect(screen.getByText("Directed by James Burrows.")).toBeTruthy();
+
+    // Refresh button triggers force_refresh = true
+    fireEvent.click(screen.getByRole("button", { name: "Refresh episode details" }));
+    await waitFor(() => {
+      expect(detailSpy).toHaveBeenCalledWith(1418, 1, 1, true);
+    });
 
     // Pressing Escape closes ONLY the episode popup, NOT the parent DetailModal
     fireEvent.keyDown(window, { key: "Escape" });

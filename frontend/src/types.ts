@@ -450,6 +450,11 @@ export interface TvEpisodeDetail {
   summary: string;
   expanded_description: string;
   easter_eggs: string[];
+  funny_lines?: string[];
+  future_references?: string[];
+  contradictions?: string[];
+  production_notes?: string;
+  enrichment_version?: number;
   cast: EpisodeCastMember[];
   guest_stars: EpisodeCastMember[];
   ai_enriched?: boolean;

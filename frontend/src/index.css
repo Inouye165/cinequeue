@@ -7453,6 +7453,13 @@ body {
   color: var(--text-muted);
 }
 
+.episode-popup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.episode-popup-refresh-btn,
 .episode-popup-close-btn {
   padding: 6px 12px;
   border-radius: 999px;
@@ -7464,9 +7471,15 @@ body {
   cursor: pointer;
 }
 
+.episode-popup-refresh-btn:hover:not(:disabled),
 .episode-popup-close-btn:hover {
   background: rgba(255, 255, 255, 0.12);
   border-color: rgba(232, 168, 73, 0.55);
+}
+
+.episode-popup-refresh-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .episode-detail-panel {
@@ -7595,6 +7608,42 @@ body {
 
 .episode-expanded-box p:last-child {
   margin-bottom: 0;
+}
+
+.episode-deepdive-block + .episode-deepdive-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.episode-deepdive-heading {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+
+.episode-quotes-list,
+.episode-deepdive-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.episode-quotes-list li {
+  font-style: italic;
+}
+
+.episode-ai-hint {
+  margin-top: 14px !important;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  font-size: 0.8rem;
+  color: var(--text-muted);
 }
 
 .episode-easter-eggs {

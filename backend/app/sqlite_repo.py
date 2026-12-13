@@ -504,6 +504,11 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     summary TEXT,
                     expanded_description TEXT,
                     easter_eggs_json TEXT,
+                    funny_lines_json TEXT,
+                    future_references_json TEXT,
+                    contradictions_json TEXT,
+                    production_notes TEXT,
+                    enrichment_version INTEGER NOT NULL DEFAULT 1,
                     cast_json TEXT,
                     guest_stars_json TEXT,
                     ai_enriched INTEGER NOT NULL DEFAULT 0,
@@ -512,6 +517,19 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 )
                 """
             )
+            ep_cols = {col[1] for col in conn.execute("PRAGMA table_info(tv_episodes_cache)").fetchall()}
+            for col_name, col_type in (
+                ("funny_lines_json", "TEXT"),
+                ("future_references_json", "TEXT"),
+                ("contradictions_json", "TEXT"),
+                ("production_notes", "TEXT"),
+                ("enrichment_version", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if col_name not in ep_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE tv_episodes_cache ADD COLUMN {col_name} {col_type}")
+                    except sqlite3.OperationalError:
+                        pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_watchlist_user_added ON watchlist(user_id, added_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_rated_movies_user_updated ON rated_movies(user_id, updated_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_conversations_user_id ON agent_conversations(user_id, id DESC)")
@@ -2256,12 +2274,15 @@ class SqliteWatchlistRepository(WatchlistRepository):
             ).fetchone()
         if not row:
             return None
-        try:
-            easter_eggs = json.loads(row["easter_eggs_json"] or "[]")
-            cast = json.loads(row["cast_json"] or "[]")
-            guest_stars = json.loads(row["guest_stars_json"] or "[]")
-        except Exception:
-            easter_eggs, cast, guest_stars = [], [], []
+
+        def _parse_list(col_name: str) -> list[Any]:
+            try:
+                val = json.loads(row[col_name] or "[]")
+                return val if isinstance(val, list) else []
+            except Exception:
+                return []
+
+        row_keys = set(row.keys())
         return {
             "tmdb_id": row["tmdb_id"],
             "season_number": row["season_number"],
@@ -2273,9 +2294,14 @@ class SqliteWatchlistRepository(WatchlistRepository):
             "still_url": row["still_url"],
             "summary": row["summary"] or "",
             "expanded_description": row["expanded_description"] or "",
-            "easter_eggs": easter_eggs if isinstance(easter_eggs, list) else [],
-            "cast": cast if isinstance(cast, list) else [],
-            "guest_stars": guest_stars if isinstance(guest_stars, list) else [],
+            "easter_eggs": _parse_list("easter_eggs_json"),
+            "funny_lines": _parse_list("funny_lines_json") if "funny_lines_json" in row_keys else [],
+            "future_references": _parse_list("future_references_json") if "future_references_json" in row_keys else [],
+            "contradictions": _parse_list("contradictions_json") if "contradictions_json" in row_keys else [],
+            "production_notes": (row["production_notes"] or "") if "production_notes" in row_keys else "",
+            "enrichment_version": int(row["enrichment_version"] or 1) if "enrichment_version" in row_keys else 1,
+            "cast": _parse_list("cast_json"),
+            "guest_stars": _parse_list("guest_stars_json"),
             "ai_enriched": bool(row["ai_enriched"]),
             "updated_at": row["updated_at"],
         }
@@ -2293,9 +2319,10 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 """
                 INSERT INTO tv_episodes_cache (
                     tmdb_id, season_number, episode_number, name, air_date, runtime, vote_average,
-                    still_url, summary, expanded_description, easter_eggs_json, cast_json, guest_stars_json,
-                    ai_enriched, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    still_url, summary, expanded_description, easter_eggs_json,
+                    funny_lines_json, future_references_json, contradictions_json, production_notes, enrichment_version,
+                    cast_json, guest_stars_json, ai_enriched, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tmdb_id, season_number, episode_number) DO UPDATE SET
                     name = excluded.name,
                     air_date = excluded.air_date,
@@ -2305,6 +2332,11 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     summary = excluded.summary,
                     expanded_description = excluded.expanded_description,
                     easter_eggs_json = excluded.easter_eggs_json,
+                    funny_lines_json = excluded.funny_lines_json,
+                    future_references_json = excluded.future_references_json,
+                    contradictions_json = excluded.contradictions_json,
+                    production_notes = excluded.production_notes,
+                    enrichment_version = excluded.enrichment_version,
                     cast_json = excluded.cast_json,
                     guest_stars_json = excluded.guest_stars_json,
                     ai_enriched = excluded.ai_enriched,
@@ -2322,6 +2354,11 @@ class SqliteWatchlistRepository(WatchlistRepository):
                     detail.get("summary") or "",
                     detail.get("expanded_description") or "",
                     json.dumps(detail.get("easter_eggs") or []),
+                    json.dumps(detail.get("funny_lines") or []),
+                    json.dumps(detail.get("future_references") or []),
+                    json.dumps(detail.get("contradictions") or []),
+                    detail.get("production_notes") or "",
+                    int(detail.get("enrichment_version") or 1),
                     json.dumps(detail.get("cast") or []),
                     json.dumps(detail.get("guest_stars") or []),
                     1 if detail.get("ai_enriched") else 0,

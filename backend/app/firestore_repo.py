@@ -1559,7 +1559,18 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         )
         if not doc.exists:
             return None
-        return doc.to_dict() or None
+        data = doc.to_dict() or None
+        if not data:
+            return None
+        data.setdefault("easter_eggs", [])
+        data.setdefault("funny_lines", [])
+        data.setdefault("future_references", [])
+        data.setdefault("contradictions", [])
+        data.setdefault("production_notes", "")
+        data.setdefault("enrichment_version", 1)
+        data.setdefault("cast", [])
+        data.setdefault("guest_stars", [])
+        return data
 
     def save_tv_episode_detail(
         self,

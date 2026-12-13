@@ -213,10 +213,40 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     }
   };
 
+  const handleRefreshEpisode = async () => {
+    const sNum = episodeDetail?.season_number ?? selectedSeasonNum;
+    const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
+    if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
+    const cacheKey = `${sNum}:${epNum}`;
+    setEpisodeError(null);
+    setEpisodeLoading(true);
+    try {
+      const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, true);
+      episodeCacheRef.current.set(cacheKey, detail);
+      setEpisodeDetail(detail);
+    } catch (err: any) {
+      setEpisodeError(err?.message || "Failed to refresh episode details.");
+    } finally {
+      setEpisodeLoading(false);
+    }
+  };
+
   const detailStillUrl = safeImageUrl(episodeDetail?.still_url);
-  const hasExpandedDescription = Boolean(
+  const distinctSpoilerRecap =
     episodeDetail?.expanded_description?.trim() &&
-      episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
+    episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
+      ? episodeDetail.expanded_description.trim()
+      : "";
+  const funnyLines = episodeDetail?.funny_lines ?? [];
+  const futureReferences = episodeDetail?.future_references ?? [];
+  const contradictions = episodeDetail?.contradictions ?? [];
+  const productionNotes = (episodeDetail?.production_notes || "").trim();
+  const hasExpandedContent = Boolean(
+    distinctSpoilerRecap ||
+      funnyLines.length > 0 ||
+      futureReferences.length > 0 ||
+      contradictions.length > 0 ||
+      productionNotes
   );
 
   useEffect(() => {
@@ -256,14 +286,26 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
         >
           <div className="episode-popup-topbar">
             <span className="episode-popup-kicker">{showTitle}</span>
-            <button
-              type="button"
-              className="icon-button episode-popup-close-btn"
-              onClick={closeEpisodePopup}
-              aria-label="Close episode details"
-            >
-              × Close
-            </button>
+            <div className="episode-popup-actions">
+              <button
+                type="button"
+                className="icon-button episode-popup-refresh-btn"
+                onClick={handleRefreshEpisode}
+                disabled={episodeLoading}
+                aria-label="Refresh episode details"
+                title="Re-fetch and update saved episode guide"
+              >
+                ↻ Refresh
+              </button>
+              <button
+                type="button"
+                className="icon-button episode-popup-close-btn"
+                onClick={closeEpisodePopup}
+                aria-label="Close episode details"
+              >
+                × Close
+              </button>
+            </div>
           </div>
           {episodeLoading ? (
             <p className="episodes-status-msg">Loading episode summary, easter eggs &amp; full cast…</p>
@@ -302,7 +344,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
               <div className="episode-detail-section">
                 <h6>Summary</h6>
                 <p className="episode-summary-text">{episodeDetail.summary}</p>
-                {hasExpandedDescription ? (
+                {hasExpandedContent ? (
                   <div className="episode-expanded-controls">
                     <button
                       type="button"
@@ -310,13 +352,66 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
                       aria-expanded={showExpanded}
                       onClick={() => setShowExpanded((prev) => !prev)}
                     >
-                      {showExpanded ? "Hide Expanded Description" : "Show Expanded Description"}
+                      {showExpanded ? "Hide Expanded Description" : "Show Expanded Description & Deep Dive"}
                     </button>
                     {showExpanded ? (
                       <div className="episode-expanded-box">
-                        {episodeDetail.expanded_description.split(/\n{2,}/).map((para, idx) => (
-                          <p key={idx}>{para}</p>
-                        ))}
+                        {distinctSpoilerRecap ? (
+                          <div className="episode-deepdive-block">
+                            <div className="episode-deepdive-heading">Full Spoiler Recap</div>
+                            {distinctSpoilerRecap.split(/\n{2,}/).map((para, idx) => (
+                              <p key={idx}>{para}</p>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {funnyLines.length > 0 ? (
+                          <div className="episode-deepdive-block">
+                            <div className="episode-deepdive-heading">Funny &amp; Memorable Lines</div>
+                            <ul className="episode-quotes-list">
+                              {funnyLines.map((line, idx) => (
+                                <li key={idx}>{line}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+
+                        {futureReferences.length > 0 ? (
+                          <div className="episode-deepdive-block">
+                            <div className="episode-deepdive-heading">Callbacks &amp; Future Episode References</div>
+                            <ul className="episode-deepdive-list">
+                              {futureReferences.map((refItem, idx) => (
+                                <li key={idx}>{refItem}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+
+                        {contradictions.length > 0 ? (
+                          <div className="episode-deepdive-block">
+                            <div className="episode-deepdive-heading">Continuity Goofs &amp; Contradictions</div>
+                            <ul className="episode-deepdive-list">
+                              {contradictions.map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+
+                        {productionNotes ? (
+                          <div className="episode-deepdive-block">
+                            <div className="episode-deepdive-heading">Credits &amp; Behind the Scenes</div>
+                            {productionNotes.split(/\n{2,}/).map((para, idx) => (
+                              <p key={idx}>{para}</p>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {!episodeDetail.ai_enriched ? (
+                          <p className="episode-ai-hint">
+                            Tip: Enable <code>GEMINI_API_KEY</code> and <code>ENABLE_AI_CALLS=true</code> in your server config, then click <strong>↻ Refresh</strong> for AI-searched funny lines, future callbacks, and continuity contradictions.
+                          </p>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
