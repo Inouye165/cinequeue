@@ -7409,6 +7409,66 @@ body {
   color: var(--text-muted);
 }
 
+.episode-popup-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  background: rgba(5, 7, 12, 0.78);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.episode-popup-dialog {
+  width: min(760px, 100%);
+  max-height: 88dvh;
+  overflow-y: auto;
+  border-radius: 16px;
+  background: #121620;
+  border: 1px solid rgba(232, 168, 73, 0.4);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  padding: 22px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.episode-popup-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+}
+
+.episode-popup-kicker {
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.episode-popup-close-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.episode-popup-close-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(232, 168, 73, 0.55);
+}
+
 .episode-detail-panel {
   margin-top: 4px;
   padding: 18px;
@@ -7608,6 +7668,15 @@ body {
 @media (max-width: 640px) {
   .episodes-viewer {
     padding: 14px;
+  }
+
+  .episode-popup-overlay {
+    padding: 10px;
+  }
+
+  .episode-popup-dialog {
+    padding: 16px;
+    max-height: 92dvh;
   }
 
   .episodes-grid {

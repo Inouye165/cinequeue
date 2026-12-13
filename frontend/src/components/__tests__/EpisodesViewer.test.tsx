@@ -125,7 +125,8 @@ describe("EpisodesViewer in DetailModal", () => {
       cached: true,
     });
 
-    render(<DetailModal {...baseProps} details={tvDetails} />);
+    const onCloseParent = vi.fn();
+    render(<DetailModal {...baseProps} onClose={onCloseParent} details={tvDetails} />);
 
     // Click Episodes pill
     fireEvent.click(screen.getByRole("button", { name: /Episodes/i }));
@@ -140,9 +141,10 @@ describe("EpisodesViewer in DetailModal", () => {
     const coverImg = screen.getByAltText("Pilot cover") as HTMLImageElement;
     expect(coverImg.src).toBe("https://image.tmdb.org/t/p/w500/pilot.jpg");
 
-    // Click the Pilot episode card
+    // Click the Pilot episode card -> opens popup dialog
     fireEvent.click(screen.getByRole("button", { name: /Pilot/i }));
     await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "Pilot details" })).toBeTruthy();
       expect(screen.getByText("Short episode summary here.")).toBeTruthy();
     });
 
@@ -159,5 +161,17 @@ describe("EpisodesViewer in DetailModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /Show Expanded Description/i }));
     expect(screen.getByText("Deep dive paragraph one.")).toBeTruthy();
     expect(screen.getByText("Deep dive paragraph two.")).toBeTruthy();
+
+    // Pressing Escape closes ONLY the episode popup, NOT the parent DetailModal
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Pilot details" })).toBeNull();
+    expect(onCloseParent).not.toHaveBeenCalled();
+
+    // Re-open episode from in-memory cache and close via Close button
+    fireEvent.click(screen.getByRole("button", { name: /Pilot/i }));
+    expect(screen.getByRole("dialog", { name: "Pilot details" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close episode details" }));
+    expect(screen.queryByRole("dialog", { name: "Pilot details" })).toBeNull();
+    expect(onCloseParent).not.toHaveBeenCalled();
   });
 });

@@ -8,6 +8,8 @@ import logging
 import re
 from typing import Any
 
+import httpx
+
 import app.config as config
 from app.models import poster_url
 from app.repository import WatchlistRepository
@@ -71,6 +73,172 @@ def _parse_ai_episode_json(raw_text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _trim_paragraphs(text: str, max_chars: int = 2200) -> str:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
+    acc: list[str] = []
+    total = 0
+    for p in paragraphs:
+        addition = len(p) + (2 if acc else 0)
+        if total + addition > max_chars:
+            break
+        acc.append(p)
+        total += addition
+    if acc:
+        return "\n\n".join(acc)
+    return cleaned[:max_chars].rsplit(" ", 1)[0].rstrip() + "..."
+
+
+def _parse_wikipedia_extract(extract: str) -> tuple[str | None, list[str]]:
+    """Extract Plot/Synopsis and Cultural References/Production trivia from plain-text Wikipedia output."""
+    if not extract or not extract.strip():
+        return None, []
+
+    sections: dict[str, str] = {}
+    current_heading = "_intro"
+    current_lines: list[str] = []
+    for line in extract.splitlines():
+        heading_match = re.match(r"^={2,4}\s*(.+?)\s*={2,4}$", line.strip())
+        if heading_match:
+            sections[current_heading] = "\n".join(current_lines).strip()
+            current_heading = heading_match.group(1).strip().lower()
+            current_lines = []
+        else:
+            current_lines.append(line)
+    sections[current_heading] = "\n".join(current_lines).strip()
+
+    plot_text: str | None = None
+    for heading_key in ("plot", "synopsis", "premise"):
+        candidate = (sections.get(heading_key) or "").strip()
+        if candidate:
+            plot_text = _trim_paragraphs(candidate)
+            break
+
+    trivia_items: list[str] = []
+    seen_items: set[str] = set()
+    for heading_name, body in sections.items():
+        if not body:
+            continue
+        if any(
+            kw in heading_name
+            for kw in ("cultural reference", "reference", "trivia", "continuity", "production", "easter egg")
+        ):
+            raw_chunks = [c.strip("•-* \t") for c in re.split(r"\n+", body) if c.strip()]
+            for chunk in raw_chunks:
+                for sent in re.split(r"(?<=[.!?])\s+", chunk):
+                    s = sent.strip()
+                    if 25 <= len(s) <= 280 and s.lower() not in seen_items:
+                        seen_items.add(s.lower())
+                        trivia_items.append(s)
+                        if len(trivia_items) >= 5:
+                            return plot_text, trivia_items
+
+    return plot_text, trivia_items
+
+
+async def _fetch_wikipedia_episode_info(show_title: str, episode_name: str) -> tuple[str | None, list[str]]:
+    """Fetch episode Plot and Cultural References/Production trivia from Wikipedia's free public API."""
+    clean_ep = (episode_name or "").strip()
+    clean_show = (show_title or "").strip()
+    if not clean_ep or not clean_show:
+        return None, []
+
+    api_url = "https://en.wikipedia.org/w/api.php"
+    headers = {"User-Agent": "CineQueue/1.0"}
+    try:
+        async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
+            search_resp = await client.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": f'"{clean_ep}" "{clean_show}"',
+                    "srlimit": 3,
+                    "format": "json",
+                },
+            )
+            search_resp.raise_for_status()
+            hits = search_resp.json().get("query", {}).get("search", [])
+            if not hits:
+                return None, []
+
+            ep_lower = clean_ep.lower()
+            chosen_title = None
+            for hit in hits:
+                title = (hit.get("title") or "").strip()
+                if title and ep_lower in title.lower():
+                    chosen_title = title
+                    break
+            if not chosen_title:
+                first_snippet = (hits[0].get("snippet") or "").lower()
+                if ep_lower in first_snippet or clean_show.lower() in first_snippet:
+                    chosen_title = (hits[0].get("title") or "").strip()
+
+            if not chosen_title:
+                return None, []
+
+            extract_resp = await client.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "explaintext": 1,
+                    "titles": chosen_title,
+                    "format": "json",
+                },
+            )
+            extract_resp.raise_for_status()
+            pages = extract_resp.json().get("query", {}).get("pages", {})
+            for page in pages.values():
+                extract = page.get("extract") or ""
+                if extract:
+                    return _parse_wikipedia_extract(extract)
+    except Exception as exc:
+        logger.debug("Wikipedia episode lookup failed for %s - %s: %s", clean_show, clean_ep, exc)
+    return None, []
+
+
+def _build_metadata_expanded_description(
+    *,
+    base_overview: str,
+    air_date: str | None,
+    runtime: int | None,
+    directors: list[str],
+    writers: list[str],
+    guest_stars: list[dict[str, Any]],
+) -> str:
+    """Build a distinct expanded description from TMDB credits/metadata when AI & Wikipedia plot are absent."""
+    details_parts: list[str] = []
+    if directors:
+        details_parts.append(f"Directed by {', '.join(directors)}.")
+    if writers:
+        details_parts.append(f"Written by {', '.join(writers)}.")
+    if air_date or runtime:
+        meta_bits = []
+        if air_date:
+            meta_bits.append(f"originally aired {air_date}")
+        if runtime:
+            meta_bits.append(f"runs {runtime} minutes")
+        details_parts.append("This episode " + " and ".join(meta_bits) + ".")
+    featured_guests = [
+        f"{g['name']} ({g['character']})" if g.get("character") else g["name"]
+        for g in guest_stars[:6]
+        if g.get("name")
+    ]
+    if featured_guests:
+        details_parts.append(f"Featured guest appearances include {', '.join(featured_guests)}.")
+
+    if not details_parts:
+        return ""
+
+    extra_block = " ".join(details_parts)
+    if base_overview:
+        return f"{base_overview}\n\n{extra_block}"
+    return extra_block
+
+
 async def _generate_episode_insights(
     *,
     show_title: str,
@@ -78,19 +246,36 @@ async def _generate_episode_insights(
     episode_number: int,
     episode_name: str,
     air_date: str | None,
+    runtime: int | None,
     overview: str,
     cast: list[dict[str, Any]],
     guest_stars: list[dict[str, Any]],
+    directors: list[str],
+    writers: list[str],
     repo: WatchlistRepository | None,
     user_id: str | None,
 ) -> tuple[str, list[str], str, bool]:
-    """Generate summary, easter eggs, and expanded description via Gemini, with safe fallbacks."""
+    """Generate summary, easter eggs, and expanded description via Gemini or Wikipedia/TMDB fallback."""
     base_overview = (overview or "").strip()
     fallback_summary = base_overview or f"{show_title} — Season {season_number}, Episode {episode_number}: {episode_name}."
-    fallback_expanded = base_overview or fallback_summary
+
+    async def _non_ai_fallback() -> tuple[str, list[str], str, bool]:
+        wiki_plot, wiki_eggs = await _fetch_wikipedia_episode_info(show_title, episode_name)
+        if wiki_plot and wiki_plot.strip() != fallback_summary:
+            expanded = wiki_plot
+        else:
+            expanded = _build_metadata_expanded_description(
+                base_overview=base_overview,
+                air_date=air_date,
+                runtime=runtime,
+                directors=directors,
+                writers=writers,
+                guest_stars=guest_stars,
+            )
+        return fallback_summary, wiki_eggs, expanded, False
 
     if not config.ENABLE_AI_CALLS or not config.GEMINI_API_KEY:
-        return fallback_summary, [], fallback_expanded, False
+        return await _non_ai_fallback()
 
     cast_names = ", ".join(m["name"] for m in cast[:8] if m.get("name")) or "N/A"
     guest_names = ", ".join(
@@ -129,7 +314,7 @@ async def _generate_episode_insights(
             repo=repo,
         )
         if result.provider != "gemini" or not result.text:
-            return fallback_summary, [], fallback_expanded, False
+            return await _non_ai_fallback()
 
         parsed = _parse_ai_episode_json(result.text)
         if not parsed:
@@ -139,16 +324,28 @@ async def _generate_episode_insights(
                 season_number,
                 episode_number,
             )
-            return fallback_summary, [], fallback_expanded, False
+            return await _non_ai_fallback()
 
         summary = str(parsed.get("summary") or "").strip() or fallback_summary
-        expanded = str(parsed.get("expanded_description") or "").strip() or fallback_expanded
+        expanded = str(parsed.get("expanded_description") or "").strip()
         raw_eggs = parsed.get("easter_eggs")
         easter_eggs = (
             [str(item).strip() for item in raw_eggs if str(item).strip()]
             if isinstance(raw_eggs, list)
             else []
         )
+        if not expanded or expanded == summary:
+            _, wiki_eggs = (None, []) if easter_eggs else await _fetch_wikipedia_episode_info(show_title, episode_name)
+            if not easter_eggs and wiki_eggs:
+                easter_eggs = wiki_eggs
+            expanded = _build_metadata_expanded_description(
+                base_overview=base_overview,
+                air_date=air_date,
+                runtime=runtime,
+                directors=directors,
+                writers=writers,
+                guest_stars=guest_stars,
+            )
         return summary, easter_eggs, expanded, True
     except Exception as exc:
         logger.warning(
@@ -158,7 +355,7 @@ async def _generate_episode_insights(
             episode_number,
             exc,
         )
-        return fallback_summary, [], fallback_expanded, False
+        return await _non_ai_fallback()
 
 
 async def get_seasons(
@@ -209,8 +406,12 @@ async def get_episode_detail(
     ai_available = bool(config.ENABLE_AI_CALLS and config.GEMINI_API_KEY)
     if repo and not force_refresh:
         cached = await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
-        if cached and (cached.get("ai_enriched") or not ai_available):
-            return {**cached, "cached": True}
+        if cached:
+            cached_summary = (cached.get("summary") or "").strip()
+            cached_expanded = (cached.get("expanded_description") or "").strip()
+            has_distinct_expanded = bool(cached_expanded and cached_expanded != cached_summary)
+            if cached.get("ai_enriched") or (not ai_available and has_distinct_expanded):
+                return {**cached, "cached": True}
 
     ep_data, show_details = await asyncio.gather(
         tmdb.get_tv_episode_details(tmdb_id, season_number, episode_number),
@@ -224,9 +425,12 @@ async def get_episode_detail(
         episode_number=episode_number,
         episode_name=ep_data.get("name") or f"Episode {episode_number}",
         air_date=ep_data.get("air_date"),
+        runtime=ep_data.get("runtime"),
         overview=ep_data.get("overview") or "",
         cast=ep_data.get("cast") or [],
         guest_stars=ep_data.get("guest_stars") or [],
+        directors=ep_data.get("directors") or [],
+        writers=ep_data.get("writers") or [],
         repo=repo,
         user_id=user_id,
     )

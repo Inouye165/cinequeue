@@ -639,6 +639,18 @@ class TmdbClient:
             "order": person.get("order"),
         }
 
+    @staticmethod
+    def _extract_crew_names(crew_list: list[dict[str, Any]], jobs: set[str]) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for member in crew_list:
+            job = (member.get("job") or "").strip()
+            name = (member.get("name") or "").strip()
+            if job in jobs and name and name.lower() not in seen:
+                seen.add(name.lower())
+                names.append(name)
+        return names
+
     async def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any]:
         """Fetch full episode list and metadata for a TV season from TMDB."""
         cache_key = f"tv_season:{tmdb_id}:{season_number}"
@@ -749,6 +761,11 @@ class TmdbClient:
                 "still_url": poster_url(data.get("still_path"), "w780"),
                 "cast": cast,
                 "guest_stars": merged_guests,
+                "directors": self._extract_crew_names(credits.get("crew") or data.get("crew") or [], {"Director"}),
+                "writers": self._extract_crew_names(
+                    credits.get("crew") or data.get("crew") or [],
+                    {"Writer", "Teleplay", "Story", "Screenplay"},
+                ),
             }
             self._set_cached(cache_key, res)
             return res

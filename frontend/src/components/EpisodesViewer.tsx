@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api";
 import type {
   EpisodeCastMember,
@@ -213,6 +214,150 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
   };
 
   const detailStillUrl = safeImageUrl(episodeDetail?.still_url);
+  const hasExpandedDescription = Boolean(
+    episodeDetail?.expanded_description?.trim() &&
+      episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
+  );
+
+  useEffect(() => {
+    if (selectedEpisodeNum === null) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setSelectedEpisodeNum(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [selectedEpisodeNum]);
+
+  const closeEpisodePopup = () => {
+    setSelectedEpisodeNum(null);
+  };
+
+  const episodePopupNode =
+    selectedEpisodeNum !== null ? (
+      <div
+        className="episode-popup-overlay"
+        onClick={(e) => {
+          e.stopPropagation();
+          closeEpisodePopup();
+        }}
+      >
+        <div
+          className="episode-popup-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={episodeDetail ? `${episodeDetail.name} details` : "Episode details"}
+          aria-live="polite"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="episode-popup-topbar">
+            <span className="episode-popup-kicker">{showTitle}</span>
+            <button
+              type="button"
+              className="icon-button episode-popup-close-btn"
+              onClick={closeEpisodePopup}
+              aria-label="Close episode details"
+            >
+              × Close
+            </button>
+          </div>
+          {episodeLoading ? (
+            <p className="episodes-status-msg">Loading episode summary, easter eggs &amp; full cast…</p>
+          ) : episodeError ? (
+            <p className="episodes-error-msg">{episodeError}</p>
+          ) : episodeDetail ? (
+            <>
+              <div className="episode-detail-header">
+                {detailStillUrl ? (
+                  <img
+                    className="episode-detail-still"
+                    src={detailStillUrl}
+                    alt={`${episodeDetail.name} cover`}
+                  />
+                ) : null}
+                <div className="episode-detail-title-block">
+                  <div className="episode-detail-badges">
+                    <span className="episode-detail-code">
+                      {formatCode(episodeDetail.season_number, episodeDetail.episode_number)}
+                    </span>
+                    {episodeDetail.cached ? (
+                      <span className="episode-cached-badge" title="Loaded instantly from saved database">
+                        ⚡ Saved in DB
+                      </span>
+                    ) : null}
+                  </div>
+                  <h5 className="episode-detail-title">{episodeDetail.name}</h5>
+                  <div className="episode-detail-meta">
+                    {episodeDetail.air_date ? <span>Aired: {episodeDetail.air_date}</span> : null}
+                    {episodeDetail.runtime ? <span>{episodeDetail.runtime} min</span> : null}
+                    {episodeDetail.vote_average ? <span>★ {episodeDetail.vote_average.toFixed(1)}</span> : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="episode-detail-section">
+                <h6>Summary</h6>
+                <p className="episode-summary-text">{episodeDetail.summary}</p>
+                {hasExpandedDescription ? (
+                  <div className="episode-expanded-controls">
+                    <button
+                      type="button"
+                      className="pill-button secondary episode-expand-btn"
+                      aria-expanded={showExpanded}
+                      onClick={() => setShowExpanded((prev) => !prev)}
+                    >
+                      {showExpanded ? "Hide Expanded Description" : "Show Expanded Description"}
+                    </button>
+                    {showExpanded ? (
+                      <div className="episode-expanded-box">
+                        {episodeDetail.expanded_description.split(/\n{2,}/).map((para, idx) => (
+                          <p key={idx}>{para}</p>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="episode-detail-section">
+                <h6>Easter Eggs &amp; Trivia</h6>
+                {episodeDetail.easter_eggs.length > 0 ? (
+                  <ul className="episode-easter-eggs">
+                    {episodeDetail.easter_eggs.map((egg, idx) => (
+                      <li key={idx}>{egg}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="episodes-status-msg">No easter eggs recorded for this episode yet.</p>
+                )}
+              </div>
+
+              <div className="episode-detail-section">
+                <h6>Guest Actors ({episodeDetail.guest_stars.length})</h6>
+                {episodeDetail.guest_stars.length > 0 ? (
+                  <CastAvatarGrid members={episodeDetail.guest_stars} />
+                ) : (
+                  <p className="episodes-status-msg">No guest actors credited for this episode.</p>
+                )}
+              </div>
+
+              <div className="episode-detail-section">
+                <h6>Main Cast ({episodeDetail.cast.length})</h6>
+                {episodeDetail.cast.length > 0 ? (
+                  <CastAvatarGrid members={episodeDetail.cast} />
+                ) : (
+                  <p className="episodes-status-msg">No main cast credits listed.</p>
+                )}
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <section className="panel episodes-viewer" aria-label={`${showTitle} Episodes Viewer`}>
@@ -323,100 +468,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
         </div>
       )}
 
-      {selectedEpisodeNum !== null && (
-        <div className="episode-detail-panel" aria-live="polite">
-          {episodeLoading ? (
-            <p className="episodes-status-msg">Loading episode summary, easter eggs & full cast…</p>
-          ) : episodeError ? (
-            <p className="episodes-error-msg">{episodeError}</p>
-          ) : episodeDetail ? (
-            <>
-              <div className="episode-detail-header">
-                {detailStillUrl ? (
-                  <img
-                    className="episode-detail-still"
-                    src={detailStillUrl}
-                    alt={`${episodeDetail.name} cover`}
-                  />
-                ) : null}
-                <div className="episode-detail-title-block">
-                  <div className="episode-detail-badges">
-                    <span className="episode-detail-code">
-                      {formatCode(episodeDetail.season_number, episodeDetail.episode_number)}
-                    </span>
-                    {episodeDetail.cached ? (
-                      <span className="episode-cached-badge" title="Loaded instantly from saved database">
-                        ⚡ Saved in DB
-                      </span>
-                    ) : null}
-                  </div>
-                  <h5 className="episode-detail-title">{episodeDetail.name}</h5>
-                  <div className="episode-detail-meta">
-                    {episodeDetail.air_date ? <span>Aired: {episodeDetail.air_date}</span> : null}
-                    {episodeDetail.runtime ? <span>{episodeDetail.runtime} min</span> : null}
-                    {episodeDetail.vote_average ? <span>★ {episodeDetail.vote_average.toFixed(1)}</span> : null}
-                  </div>
-                </div>
-              </div>
-
-              <div className="episode-detail-section">
-                <h6>Summary</h6>
-                <p className="episode-summary-text">{episodeDetail.summary}</p>
-                {episodeDetail.expanded_description ? (
-                  <div className="episode-expanded-controls">
-                    <button
-                      type="button"
-                      className="pill-button secondary episode-expand-btn"
-                      aria-expanded={showExpanded}
-                      onClick={() => setShowExpanded((prev) => !prev)}
-                    >
-                      {showExpanded ? "Hide Expanded Description" : "Show Expanded Description"}
-                    </button>
-                    {showExpanded ? (
-                      <div className="episode-expanded-box">
-                        {episodeDetail.expanded_description.split(/\n{2,}/).map((para, idx) => (
-                          <p key={idx}>{para}</p>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="episode-detail-section">
-                <h6>Easter Eggs &amp; Trivia</h6>
-                {episodeDetail.easter_eggs.length > 0 ? (
-                  <ul className="episode-easter-eggs">
-                    {episodeDetail.easter_eggs.map((egg, idx) => (
-                      <li key={idx}>{egg}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="episodes-status-msg">No easter eggs recorded for this episode yet.</p>
-                )}
-              </div>
-
-              <div className="episode-detail-section">
-                <h6>Guest Actors ({episodeDetail.guest_stars.length})</h6>
-                {episodeDetail.guest_stars.length > 0 ? (
-                  <CastAvatarGrid members={episodeDetail.guest_stars} />
-                ) : (
-                  <p className="episodes-status-msg">No guest actors credited for this episode.</p>
-                )}
-              </div>
-
-              <div className="episode-detail-section">
-                <h6>Main Cast ({episodeDetail.cast.length})</h6>
-                {episodeDetail.cast.length > 0 ? (
-                  <CastAvatarGrid members={episodeDetail.cast} />
-                ) : (
-                  <p className="episodes-status-msg">No main cast credits listed.</p>
-                )}
-              </div>
-            </>
-          ) : null}
-        </div>
-      )}
+      {episodePopupNode
+        ? typeof document !== "undefined"
+          ? createPortal(episodePopupNode, document.body)
+          : episodePopupNode
+        : null}
     </section>
   );
 }
