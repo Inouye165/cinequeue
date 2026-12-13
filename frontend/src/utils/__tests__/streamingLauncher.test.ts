@@ -153,4 +153,28 @@ describe("streamingLauncher", () => {
     );
     vi.unstubAllGlobals();
   });
+
+  it("ignores spoofed Android user agents on Windows or macOS platforms", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const androidUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8)";
+
+    expect(isAndroidDevice(androidUa, "Win32")).toBe(false);
+    expect(isAndroidDevice(androidUa, "MacIntel")).toBe(false);
+    expect(isAndroidDevice(androidUa, "Windows")).toBe(false);
+    expect(isAndroidDevice(androidUa, "Linux armv8l")).toBe(true);
+    expect(isAndroidDevice(androidUa, "Android")).toBe(true);
+
+    vi.stubGlobal("navigator", {
+      userAgent: androidUa,
+      platform: "Win32",
+    });
+
+    expect(launchStreamUrl("https://www.netflix.com/search?q=Dune", "com.netflix.mediaclient")).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://www.netflix.com/search?q=Dune",
+      "_blank",
+      "noopener,noreferrer"
+    );
+    vi.unstubAllGlobals();
+  });
 });

@@ -168,9 +168,24 @@ function toSafeHttpUrl(raw?: string | null): string | null {
   }
 }
 
-export function isAndroidDevice(userAgent?: string): boolean {
+export function isAndroidDevice(userAgent?: string, platform?: string): boolean {
   const ua = userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
-  return /Android/i.test(ua);
+  if (!/Android/i.test(ua)) return false;
+
+  if (platform !== undefined) {
+    return !/^(Win|Mac)/i.test(platform);
+  }
+
+  if (typeof navigator !== "undefined") {
+    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const uaDataPlatform = nav.userAgentData?.platform ?? "";
+    const navPlatform = nav.platform ?? "";
+    if (/^(Win|Mac)/i.test(uaDataPlatform) || /^(Win|Mac)/i.test(navPlatform)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
