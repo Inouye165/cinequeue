@@ -299,6 +299,8 @@ async def load_show_metadata_and_seasons(
     tmdb_id: int,
     *,
     include_specials: bool = False,
+    required_season: int | None = None,
+    refresh_incomplete_summary: bool = False,
 ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     """Fetch show title, status, and all season episode lists using DB cache first."""
     show_title: str | None = None
@@ -306,17 +308,40 @@ async def load_show_metadata_and_seasons(
     seasons_summary: list[dict[str, Any]] = []
 
     if repo:
-        seasons_summary = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
+        try:
+            seasons_summary = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
+        except Exception as exc:
+            logger.warning("Could not read cached TV seasons for %s: %s", tmdb_id, exc)
 
     if tmdb is not None:
         try:
             details = await tmdb.get_details("tv", tmdb_id)
             show_title = details.get("title") or details.get("name")
             show_status = details.get("status")
-            if not seasons_summary:
-                seasons_summary = episode_service._normalize_seasons(details.get("seasons") or [])
-                if repo and seasons_summary:
-                    await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons_summary)
+            fresh_seasons = episode_service._normalize_seasons(details.get("seasons") or [])
+            if fresh_seasons:
+                existing_nums = {
+                    int(s["season_number"])
+                    for s in seasons_summary
+                    if s.get("season_number") is not None
+                }
+                fresh_nums = {int(s["season_number"]) for s in fresh_seasons}
+                needs_refresh = (
+                    not seasons_summary
+                    or (refresh_incomplete_summary and not fresh_nums.issubset(existing_nums))
+                    or (
+                        required_season is not None
+                        and required_season not in existing_nums
+                        and required_season in fresh_nums
+                    )
+                )
+                if needs_refresh:
+                    seasons_summary = fresh_seasons
+                    if repo:
+                        try:
+                            await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons_summary)
+                        except Exception as cache_exc:
+                            logger.warning("Could not cache TV seasons summary for %s: %s", tmdb_id, cache_exc)
         except Exception as exc:
             logger.debug("Could not fetch TMDB TV details for %s: %s", tmdb_id, exc)
 
@@ -328,22 +353,31 @@ async def load_show_metadata_and_seasons(
         if include_specials or int(s.get("season_number") or 0) > 0
     ]
 
+    season_sem = asyncio.Semaphore(6)
+
     async def _load_one(s_info: dict[str, Any]) -> dict[str, Any] | None:
         s_num = int(s_info["season_number"])
         if repo:
-            cached = await asyncio.to_thread(repo.get_tv_season, tmdb_id, s_num)
-            if cached:
-                return cached
+            try:
+                cached = await asyncio.to_thread(repo.get_tv_season, tmdb_id, s_num)
+                if cached:
+                    return cached
+            except Exception as cache_exc:
+                logger.warning("Failed reading cached season %s S%s: %s", tmdb_id, s_num, cache_exc)
         if tmdb is None:
             return None
         try:
-            fetched = await tmdb.get_tv_season(tmdb_id, s_num)
-            if repo and fetched:
-                await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, s_num, fetched)
-            return fetched
+            async with season_sem:
+                fetched = await tmdb.get_tv_season(tmdb_id, s_num)
         except Exception as exc:
             logger.debug("Failed loading season %s S%s: %s", tmdb_id, s_num, exc)
             return None
+        if repo and fetched:
+            try:
+                await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, s_num, fetched)
+            except Exception as cache_exc:
+                logger.warning("Failed caching season %s S%s: %s", tmdb_id, s_num, cache_exc)
+        return fetched
 
     loaded = await asyncio.gather(*(_load_one(s) for s in target_seasons))
     seasons_episodes = [item for item in loaded if isinstance(item, dict)]
@@ -489,103 +523,123 @@ async def initialize_progress(
     if mode not in {"beginning", "midway", "completed"}:
         raise HTTPException(status_code=400, detail="Invalid initialization mode")
 
-    existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
-    existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
-    previous_state = _snapshot_for_undo(existing_series, existing_map)
-
-    fetched_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
-        tmdb, repo, tmdb_id, include_specials=True
-    )
-    effective_title = series_title or fetched_title
-    regular_seasons = sorted(
-        [s for s in seasons_episodes if int(s.get("season_number") or 0) > 0],
-        key=lambda s: int(s.get("season_number") or 0),
-    )
-
     if mode == "midway":
         if season_number is None or episode_number is None or season_number <= 0 or episode_number <= 0:
             raise HTTPException(status_code=400, detail="season_number and episode_number are required for midway setup")
 
-    now = utc_now_iso()
-    current_run = int((existing_series or {}).get("current_rewatch_number") or 0)
-    episode_updates: list[dict[str, Any]] = []
+    async with _get_progress_lock(user_id, tmdb_id):
+        existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
+        existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+        previous_state = _snapshot_for_undo(existing_series, existing_map)
 
-    for season in regular_seasons:
-        s_num = int(season.get("season_number") or 0)
-        for ep in sorted(season.get("episodes") or [], key=lambda e: int(e.get("episode_number") or 0)):
-            e_num = int(ep.get("episode_number") or 0)
-            if e_num <= 0:
-                continue
-            released = is_episode_released(ep.get("air_date"))
-            prev_ep = existing_map.get((s_num, e_num))
-            if mode == "beginning":
-                target_status = "unwatched"
-            elif mode == "completed":
-                target_status = "watched" if released else "unwatched"
-            else:  # midway
-                if _episode_sort_key(s_num, e_num) <= _episode_sort_key(season_number, episode_number):
-                    if not released:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Cannot mark an unreleased episode as watched",
-                        )
-                    target_status = "watched"
-                else:
-                    target_status = "unwatched"
+        fetched_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
+            tmdb,
+            repo,
+            tmdb_id,
+            include_specials=True,
+            refresh_incomplete_summary=True,
+        )
+        effective_title = series_title or fetched_title
+        regular_seasons = sorted(
+            [s for s in seasons_episodes if int(s.get("season_number") or 0) > 0],
+            key=lambda s: int(s.get("season_number") or 0),
+        )
 
-            episode_updates.append(
-                _build_episode_update(
-                    prev_ep,
-                    season_number=s_num,
-                    episode_number=e_num,
-                    status=target_status,
-                    current_run=current_run,
-                    now=now,
+        if mode in {"midway", "completed"} and not regular_seasons:
+            raise HTTPException(status_code=502, detail="Unable to load series episodes right now")
+
+        if mode == "midway":
+            target_ep: dict[str, Any] | None = None
+            for s in regular_seasons:
+                if int(s.get("season_number") or 0) == season_number:
+                    for ep in s.get("episodes") or []:
+                        if int(ep.get("episode_number") or 0) == episode_number:
+                            target_ep = ep
+                            break
+                    break
+            if target_ep is None:
+                raise HTTPException(status_code=404, detail="Target episode not found")
+            if not is_episode_released(target_ep.get("air_date")):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot mark an unreleased episode as watched",
                 )
-            )
 
-    new_map = {**existing_map}
-    for upd in episode_updates:
-        new_map[(upd["season_number"], upd["episode_number"])] = upd
+        now = utc_now_iso()
+        current_run = int((existing_series or {}).get("current_rewatch_number") or 0)
+        episode_updates: list[dict[str, Any]] = []
 
-    provisional_series = {
-        **(existing_series or {}),
-        "tracking_initialized": True,
-        "on_hold": False,
-        "current_rewatch_number": current_run,
-        "series_title": effective_title,
-    }
-    provisional_progress = compute_series_progress(
-        tmdb_id=tmdb_id,
-        series_state=provisional_series,
-        episode_map=new_map,
-        seasons_episodes=seasons_episodes,
-        show_status=show_status,
-        series_title=effective_title,
-    )
-    caught_up = _caught_up_fields(provisional_progress, existing_series, now)
-    saved_series = await asyncio.to_thread(
-        repo.save_tv_series_progress_atomic,
-        user_id,
-        tmdb_id,
-        {
+        for season in regular_seasons:
+            s_num = int(season.get("season_number") or 0)
+            for ep in sorted(season.get("episodes") or [], key=lambda e: int(e.get("episode_number") or 0)):
+                e_num = int(ep.get("episode_number") or 0)
+                if e_num <= 0:
+                    continue
+                released = is_episode_released(ep.get("air_date"))
+                prev_ep = existing_map.get((s_num, e_num))
+                if mode == "beginning":
+                    target_status = "unwatched"
+                elif mode == "completed":
+                    target_status = "watched" if released else "unwatched"
+                else:  # midway
+                    if _episode_sort_key(s_num, e_num) <= _episode_sort_key(season_number, episode_number):
+                        target_status = "watched" if released else "unwatched"
+                    else:
+                        target_status = "unwatched"
+
+                episode_updates.append(
+                    _build_episode_update(
+                        prev_ep,
+                        season_number=s_num,
+                        episode_number=e_num,
+                        status=target_status,
+                        current_run=current_run,
+                        now=now,
+                    )
+                )
+
+        new_map = {**existing_map}
+        for upd in episode_updates:
+            new_map[(upd["season_number"], upd["episode_number"])] = upd
+
+        provisional_series = {
+            **(existing_series or {}),
             "tracking_initialized": True,
             "on_hold": False,
+            "current_rewatch_number": current_run,
             "series_title": effective_title,
-            **caught_up,
-        },
-        episode_updates,
-        False,
-    )
-    final_progress = compute_series_progress(
-        tmdb_id=tmdb_id,
-        series_state=saved_series,
-        episode_map=new_map,
-        seasons_episodes=seasons_episodes,
-        show_status=show_status,
-        series_title=effective_title,
-    )
-    return {"progress": final_progress, "previous_state": previous_state}
+        }
+        provisional_progress = compute_series_progress(
+            tmdb_id=tmdb_id,
+            series_state=provisional_series,
+            episode_map=new_map,
+            seasons_episodes=seasons_episodes,
+            show_status=show_status,
+            series_title=effective_title,
+        )
+        caught_up = _caught_up_fields(provisional_progress, existing_series, now)
+        saved_series = await asyncio.to_thread(
+            repo.save_tv_series_progress_atomic,
+            user_id,
+            tmdb_id,
+            {
+                "tracking_initialized": True,
+                "on_hold": False,
+                "series_title": effective_title,
+                **caught_up,
+            },
+            episode_updates,
+            False,
+        )
+        final_progress = compute_series_progress(
+            tmdb_id=tmdb_id,
+            series_state=saved_series,
+            episode_map=new_map,
+            seasons_episodes=seasons_episodes,
+            show_status=show_status,
+            series_title=effective_title,
+        )
+        return {"progress": final_progress, "previous_state": previous_state}
 
 
 async def set_episode_status(
@@ -607,16 +661,23 @@ async def set_episode_status(
 
     async with _get_progress_lock(user_id, tmdb_id):
         if idempotency_key:
-            receipt = await asyncio.to_thread(repo.get_tv_progress_receipt, user_id, idempotency_key)
-            if receipt is not None:
-                return receipt
+            try:
+                receipt = await asyncio.to_thread(repo.get_tv_progress_receipt, user_id, idempotency_key)
+                if isinstance(receipt, dict) and isinstance(receipt.get("progress"), dict):
+                    return receipt
+            except Exception as receipt_exc:
+                logger.warning("Failed reading TV progress receipt for %s/%s: %s", user_id, tmdb_id, receipt_exc)
 
         existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
         existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
         previous_state = _snapshot_for_undo(existing_series, existing_map)
 
         fetched_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
-            tmdb, repo, tmdb_id, include_specials=True
+            tmdb,
+            repo,
+            tmdb_id,
+            include_specials=True,
+            required_season=season_number,
         )
         effective_title = series_title or fetched_title
 
@@ -687,7 +748,10 @@ async def set_episode_status(
         )
         result = {"progress": final_progress, "previous_state": previous_state}
         if idempotency_key:
-            await asyncio.to_thread(repo.save_tv_progress_receipt, user_id, idempotency_key, result)
+            try:
+                await asyncio.to_thread(repo.save_tv_progress_receipt, user_id, idempotency_key, result)
+            except Exception as receipt_exc:
+                logger.warning("Failed saving TV progress receipt for %s/%s: %s", user_id, tmdb_id, receipt_exc)
         return result
 
 
@@ -704,99 +768,104 @@ async def mark_watched_through(
     if season_number <= 0 or episode_number <= 0:
         raise HTTPException(status_code=400, detail="Bulk mark-through applies to regular seasons only")
 
-    existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
-    existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
-    previous_state = _snapshot_for_undo(existing_series, existing_map)
+    async with _get_progress_lock(user_id, tmdb_id):
+        existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
+        existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+        previous_state = _snapshot_for_undo(existing_series, existing_map)
 
-    fetched_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
-        tmdb, repo, tmdb_id, include_specials=True
-    )
-    effective_title = series_title or fetched_title
+        fetched_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
+            tmdb,
+            repo,
+            tmdb_id,
+            include_specials=True,
+            refresh_incomplete_summary=True,
+        )
+        effective_title = series_title or fetched_title
 
-    regular_seasons = sorted(
-        [s for s in seasons_episodes if int(s.get("season_number") or 0) > 0],
-        key=lambda s: int(s.get("season_number") or 0),
-    )
+        regular_seasons = sorted(
+            [s for s in seasons_episodes if int(s.get("season_number") or 0) > 0],
+            key=lambda s: int(s.get("season_number") or 0),
+        )
 
-    target_ep: dict[str, Any] | None = None
-    for s in regular_seasons:
-        if int(s.get("season_number") or 0) == season_number:
-            for ep in s.get("episodes") or []:
-                if int(ep.get("episode_number") or 0) == episode_number:
-                    target_ep = ep
-                    break
-            break
-    if target_ep is None:
-        raise HTTPException(status_code=404, detail="Target episode not found")
-    if not is_episode_released(target_ep.get("air_date")):
-        raise HTTPException(status_code=400, detail="Cannot mark an unreleased episode as watched")
+        target_ep: dict[str, Any] | None = None
+        for s in regular_seasons:
+            if int(s.get("season_number") or 0) == season_number:
+                for ep in s.get("episodes") or []:
+                    if int(ep.get("episode_number") or 0) == episode_number:
+                        target_ep = ep
+                        break
+                break
+        if target_ep is None:
+            raise HTTPException(status_code=404, detail="Target episode not found")
+        if not is_episode_released(target_ep.get("air_date")):
+            raise HTTPException(status_code=400, detail="Cannot mark an unreleased episode as watched")
 
-    now = utc_now_iso()
-    current_run = int((existing_series or {}).get("current_rewatch_number") or 0)
-    episode_updates: list[dict[str, Any]] = []
-    target_key = _episode_sort_key(season_number, episode_number)
+        now = utc_now_iso()
+        current_run = int((existing_series or {}).get("current_rewatch_number") or 0)
+        episode_updates: list[dict[str, Any]] = []
+        target_key = _episode_sort_key(season_number, episode_number)
 
-    for season in regular_seasons:
-        s_num = int(season.get("season_number") or 0)
-        for ep in sorted(season.get("episodes") or [], key=lambda e: int(e.get("episode_number") or 0)):
-            e_num = int(ep.get("episode_number") or 0)
-            if e_num <= 0:
-                continue
-            if _episode_sort_key(s_num, e_num) <= target_key and is_episode_released(ep.get("air_date")):
-                prev_ep = existing_map.get((s_num, e_num))
-                episode_updates.append(
-                    _build_episode_update(
-                        prev_ep,
-                        season_number=s_num,
-                        episode_number=e_num,
-                        status="watched",
-                        current_run=current_run,
-                        now=now,
+        for season in regular_seasons:
+            s_num = int(season.get("season_number") or 0)
+            for ep in sorted(season.get("episodes") or [], key=lambda e: int(e.get("episode_number") or 0)):
+                e_num = int(ep.get("episode_number") or 0)
+                if e_num <= 0:
+                    continue
+                if _episode_sort_key(s_num, e_num) <= target_key and is_episode_released(ep.get("air_date")):
+                    prev_ep = existing_map.get((s_num, e_num))
+                    episode_updates.append(
+                        _build_episode_update(
+                            prev_ep,
+                            season_number=s_num,
+                            episode_number=e_num,
+                            status="watched",
+                            current_run=current_run,
+                            now=now,
+                        )
                     )
-                )
 
-    new_map = {**existing_map}
-    for upd in episode_updates:
-        new_map[(upd["season_number"], upd["episode_number"])] = upd
+        new_map = {**existing_map}
+        for upd in episode_updates:
+            new_map[(upd["season_number"], upd["episode_number"])] = upd
 
-    provisional_series = {
-        **(existing_series or {}),
-        "tracking_initialized": True,
-        "on_hold": False,
-        "current_rewatch_number": current_run,
-        "series_title": effective_title,
-    }
-    provisional_progress = compute_series_progress(
-        tmdb_id=tmdb_id,
-        series_state=provisional_series,
-        episode_map=new_map,
-        seasons_episodes=seasons_episodes,
-        show_status=show_status,
-        series_title=effective_title,
-    )
-    caught_up = _caught_up_fields(provisional_progress, existing_series, now)
-    saved_series = await asyncio.to_thread(
-        repo.save_tv_series_progress_atomic,
-        user_id,
-        tmdb_id,
-        {
+        provisional_series = {
+            **(existing_series or {}),
             "tracking_initialized": True,
             "on_hold": False,
+            "current_rewatch_number": current_run,
             "series_title": effective_title,
-            **caught_up,
-        },
-        episode_updates,
-        False,
-    )
-    final_progress = compute_series_progress(
-        tmdb_id=tmdb_id,
-        series_state=saved_series,
-        episode_map=new_map,
-        seasons_episodes=seasons_episodes,
-        show_status=show_status,
-        series_title=effective_title,
-    )
-    return {"progress": final_progress, "previous_state": previous_state}
+        }
+        provisional_progress = compute_series_progress(
+            tmdb_id=tmdb_id,
+            series_state=provisional_series,
+            episode_map=new_map,
+            seasons_episodes=seasons_episodes,
+            show_status=show_status,
+            series_title=effective_title,
+        )
+        caught_up = _caught_up_fields(provisional_progress, existing_series, now)
+        saved_series = await asyncio.to_thread(
+            repo.save_tv_series_progress_atomic,
+            user_id,
+            tmdb_id,
+            {
+                "tracking_initialized": True,
+                "on_hold": False,
+                "series_title": effective_title,
+                **caught_up,
+            },
+            episode_updates,
+            False,
+        )
+        final_progress = compute_series_progress(
+            tmdb_id=tmdb_id,
+            series_state=saved_series,
+            episode_map=new_map,
+            seasons_episodes=seasons_episodes,
+            show_status=show_status,
+            series_title=effective_title,
+        )
+        return {"progress": final_progress, "previous_state": previous_state}
 
 
 async def undo_progress(
@@ -953,27 +1022,27 @@ async def update_series_settings(
     if spoiler_override is not None and spoiler_override not in VALID_SPOILER_OVERRIDES:
         raise HTTPException(status_code=400, detail="Invalid spoiler_override")
 
-    existing_series = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
-    existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+    async with _get_progress_lock(user_id, tmdb_id):
+        existing_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
 
-    series_patch: dict[str, Any] = {}
-    if on_hold is not None:
-        series_patch["on_hold"] = bool(on_hold)
-        if on_hold:
-            series_patch["tracking_initialized"] = True
-    if spoiler_override is not None:
-        series_patch["spoiler_override"] = spoiler_override
-    if series_title:
-        series_patch["series_title"] = series_title
+        series_patch: dict[str, Any] = {}
+        if on_hold is not None:
+            series_patch["on_hold"] = bool(on_hold)
+            if on_hold:
+                series_patch["tracking_initialized"] = True
+        if spoiler_override is not None:
+            series_patch["spoiler_override"] = spoiler_override
+        if series_title:
+            series_patch["series_title"] = series_title
 
-    saved_series = await asyncio.to_thread(
-        repo.save_tv_series_progress_atomic,
-        user_id,
-        tmdb_id,
-        series_patch,
-        [],
-        False,
-    )
+        saved_series = await asyncio.to_thread(
+            repo.save_tv_series_progress_atomic,
+            user_id,
+            tmdb_id,
+            series_patch,
+            [],
+            False,
+        )
     show_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
         tmdb, repo, tmdb_id, include_specials=True
     )
@@ -1008,33 +1077,42 @@ async def get_continue_watching(
 
     async def _build_one(series_state: dict[str, Any]) -> dict[str, Any] | None:
         async with cw_sem:
-            tmdb_id = int(series_state["tmdb_id"])
-            wl_item = watchlist_tv.get(tmdb_id)
-            if not series_state.get("tracking_initialized") and not wl_item:
+            try:
+                tmdb_id = int(series_state["tmdb_id"])
+                wl_item = watchlist_tv.get(tmdb_id)
+                if not series_state.get("tracking_initialized") and not wl_item:
+                    return None
+                episode_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+                show_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
+                    tmdb, repo, tmdb_id, include_specials=False
+                )
+                title = series_state.get("series_title") or show_title or (wl_item or {}).get("title") or f"Show #{tmdb_id}"
+                progress = compute_series_progress(
+                    tmdb_id=tmdb_id,
+                    series_state=series_state,
+                    episode_map=episode_map,
+                    seasons_episodes=seasons_episodes,
+                    show_status=show_status,
+                    series_title=title,
+                )
+                if progress["status"] == "not_started":
+                    return None
+                return {
+                    "tmdb_id": tmdb_id,
+                    "media_type": "tv",
+                    "title": title,
+                    "poster_url": (wl_item or {}).get("poster_url"),
+                    "poster_path": (wl_item or {}).get("poster_path"),
+                    "progress": progress,
+                }
+            except Exception as exc:
+                logger.warning(
+                    "Skipping broken Continue Watching entry for user=%s series=%s: %s",
+                    user_id,
+                    series_state.get("tmdb_id"),
+                    exc,
+                )
                 return None
-            episode_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
-            show_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
-                tmdb, repo, tmdb_id, include_specials=False
-            )
-            title = series_state.get("series_title") or show_title or (wl_item or {}).get("title") or f"Show #{tmdb_id}"
-            progress = compute_series_progress(
-                tmdb_id=tmdb_id,
-                series_state=series_state,
-                episode_map=episode_map,
-                seasons_episodes=seasons_episodes,
-                show_status=show_status,
-                series_title=title,
-            )
-            if progress["status"] == "not_started":
-                return None
-            return {
-                "tmdb_id": tmdb_id,
-                "media_type": "tv",
-                "title": title,
-                "poster_url": (wl_item or {}).get("poster_url"),
-                "poster_path": (wl_item or {}).get("poster_path"),
-                "progress": progress,
-            }
 
     built = await asyncio.gather(*(_build_one(s) for s in all_progress[:30]))
     items = [b for b in built if b is not None]

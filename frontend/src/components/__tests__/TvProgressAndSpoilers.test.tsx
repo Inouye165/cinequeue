@@ -575,4 +575,83 @@ describe("TV Episode Tracking & Automatic Spoiler Protection", () => {
       expect(screen.getByRole("dialog", { name: "The Iron Gate details" })).toBeTruthy();
     });
   });
+
+  it("preserves episode dialog UI with inline alert when marking watched fails with 500", async () => {
+    vi.spyOn(api, "getSpoilerPreferences").mockResolvedValue({ ...defaultPrefs, enabled: false });
+    vi.spyOn(api, "tvSeasonEpisodes").mockResolvedValue({
+      tmdb_id: AURELIA_ID,
+      season_number: 1,
+      name: "Season 1",
+      episode_count: 1,
+      episodes: [
+        {
+          episode_number: 1,
+          season_number: 1,
+          name: "The Iron Gate",
+          air_date: "2020-01-10",
+          runtime: 48,
+          still_url: "https://image.tmdb.org/t/p/w500/s1e1.jpg",
+          spoiler_protected: false,
+        },
+      ],
+    });
+    vi.spyOn(api, "tvEpisodeDetail").mockResolvedValue({
+      tmdb_id: AURELIA_ID,
+      season_number: 1,
+      episode_number: 1,
+      name: "The Iron Gate",
+      air_date: "2020-01-10",
+      summary: "Episode 1 summary.",
+      expanded_description: "",
+      easter_eggs: [],
+      cast: [],
+      guest_stars: [],
+      spoiler_protected: false,
+    });
+    vi.spyOn(api, "setTvEpisodeStatus").mockRejectedValue(new Error("Internal server error"));
+
+    render(
+      <SpoilerProvider ownerId="user_err_500" isCloudActive={true}>
+        <DetailModal {...detailCallbacks} details={aureliaDetails} />
+      </SpoilerProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /📺 Episodes/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /2020/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /The Iron Gate/i })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /The Iron Gate/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "The Iron Gate details" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark watched" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Internal server error");
+    });
+
+    // Episode summary and Mark watched button remain rendered inside the dialog
+    expect(screen.getByText("Episode 1 summary.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Mark watched" })).toBeTruthy();
+  });
+
+  it("rejects progress mutations when signed out without calling API", async () => {
+    const initSpy = vi.spyOn(api, "initializeTvProgress");
+    const statusSpy = vi.spyOn(api, "setTvEpisodeStatus");
+
+    render(
+      <SpoilerProvider ownerId="local_guest" isCloudActive={false}>
+        <DetailModal {...detailCallbacks} details={aureliaDetails} />
+      </SpoilerProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save progress" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Sign in to save TV episode progress.");
+    });
+
+    expect(initSpy).not.toHaveBeenCalled();
+    expect(statusSpy).not.toHaveBeenCalled();
+  });
 });

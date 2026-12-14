@@ -1709,10 +1709,10 @@ class AiAgentService:
         def _redact_chat_tv_entry(entry: dict[str, Any]) -> None:
             if entry.get("media_type") != "tv":
                 return
-            tid = entry.get("tmdb_id") or entry.get("id")
+            tid = spoiler_policy._extract_tv_tmdb_id(entry)
             pol = (
-                tv_policy_by_id.get(int(tid))
-                if tid and int(tid) in tv_policy_by_id
+                tv_policy_by_id.get(tid)
+                if tid is not None and tid in tv_policy_by_id
                 else spoiler_policy.resolve_effective_policy(spoiler_prefs, "default")
             )
             if not pol.active:
