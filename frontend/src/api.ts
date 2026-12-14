@@ -8,9 +8,6 @@ import {
   detectPrematureMeRequest,
 } from "./utils/authPerformanceMonitor";
 import { authLog } from "./utils/authDebugLog";
-import { getAuthToken, setAuthToken } from "./utils/authTokenStore";
-
-export { getAuthToken as getApiAuthToken, setAuthToken as setApiAuthToken };
 
 export interface FirebaseConfig {
   apiKey: string;
@@ -47,17 +44,6 @@ let adminMeRequestCount = 0;
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const reqInit = { ...init };
   reqInit.credentials = "include"; // Ensure cookies are sent
-
-  const bearerToken = getAuthToken();
-  if (bearerToken) {
-    const existingHeaders = (reqInit.headers as Record<string, string>) || {};
-    if (!("Authorization" in existingHeaders) && !("authorization" in existingHeaders)) {
-      reqInit.headers = {
-        ...existingHeaders,
-        Authorization: `Bearer ${bearerToken}`,
-      };
-    }
-  }
   
   const method = reqInit.method?.toUpperCase() || "GET";
   if (["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
