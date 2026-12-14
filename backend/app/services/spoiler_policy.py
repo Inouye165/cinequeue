@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -333,6 +336,21 @@ def redact_episode_detail(
     return out
 
 
+def _extract_tv_tmdb_id(item: dict[str, Any]) -> int | None:
+    """Extract canonical positive integer TMDB ID from a media or watchlist item."""
+    for field in ("tmdb_id", "id"):
+        raw = item.get(field)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            return val
+    return None
+
+
 async def redact_tv_items_for_user(
     repo: Any,
     user_id: str | None,
@@ -344,16 +362,44 @@ async def redact_tv_items_for_user(
     if not items or not any(item.get("media_type") == "tv" for item in items):
         return items
 
+    async def _safe_get_prefs() -> dict[str, Any] | None:
+        if not repo or not user_id:
+            return None
+        try:
+            return await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
+        except Exception as exc:
+            logger.warning("Failed loading spoiler preferences for %s; failing closed: %s", user_id, exc)
+            return None
+
+    async def _safe_list_progress() -> list[dict[str, Any]]:
+        if not repo or not user_id:
+            return []
+        try:
+            return await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+        except Exception as exc:
+            logger.warning("Failed listing TV series progress for %s; failing closed: %s", user_id, exc)
+            return []
+
     global_prefs, series_list = await asyncio.gather(
-        asyncio.to_thread(repo.get_spoiler_preferences, user_id) if repo and user_id else asyncio.sleep(0, result=None),
-        asyncio.to_thread(repo.list_tv_series_progress, user_id) if repo and user_id else asyncio.sleep(0, result=[]),
+        _safe_get_prefs(),
+        _safe_list_progress(),
     )
-    series_by_id = {int(s["tmdb_id"]): s for s in (series_list or []) if s.get("tmdb_id")}
+    series_by_id: dict[int, dict[str, Any]] = {}
+    for s in series_list or []:
+        raw_tid = s.get("tmdb_id")
+        if raw_tid is None or isinstance(raw_tid, bool):
+            continue
+        try:
+            tid_val = int(raw_tid)
+        except (TypeError, ValueError):
+            continue
+        if tid_val > 0:
+            series_by_id[tid_val] = s
 
     unique_tv_ids = {
-        int(item.get("id") or item.get("tmdb_id"))
+        tid
         for item in items
-        if item.get("media_type") == "tv" and (item.get("id") or item.get("tmdb_id"))
+        if item.get("media_type") == "tv" and (tid := _extract_tv_tmdb_id(item)) is not None
     }
 
     async def _build_ctx(tid_int: int) -> tuple[int, EffectiveSpoilerPolicy, dict[str, Any] | None]:
@@ -363,34 +409,43 @@ async def redact_tv_items_for_user(
         if not policy.active or not repo or not user_id or not series_state or not series_state.get("tracking_initialized"):
             return tid_int, policy, None
 
-        ep_map, seasons_summary = await asyncio.gather(
-            asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tid_int),
-            asyncio.to_thread(repo.list_tv_seasons, tid_int),
-        )
-        regular_seasons = [s for s in seasons_summary if int(s.get("season_number") or 0) > 0]
-        season_results = await asyncio.gather(
-            *(asyncio.to_thread(repo.get_tv_season, tid_int, int(s["season_number"])) for s in regular_seasons)
-        )
-        seasons_eps = [cs for cs in season_results if cs]
-        if seasons_eps:
-            progress = episode_progress_service.compute_series_progress(
-                tmdb_id=tid_int,
-                series_state=series_state,
-                episode_map=ep_map,
-                seasons_episodes=seasons_eps,
+        try:
+            ep_map, seasons_summary = await asyncio.gather(
+                asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tid_int),
+                asyncio.to_thread(repo.list_tv_seasons, tid_int),
             )
-        else:
-            current_run = int(series_state.get("current_rewatch_number") or 0)
-            progress = {
-                "tmdb_id": tid_int,
-                "watched_episodes": [
-                    {"season_number": s, "episode_number": e}
-                    for (s, e), rec in ep_map.items()
-                    if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
-                ],
-                "is_series_completed": False,
-            }
-        return tid_int, policy, progress
+            regular_seasons = [s for s in seasons_summary if int(s.get("season_number") or 0) > 0]
+            expected_seasons = [s for s in regular_seasons if int(s.get("episode_count") or 0) > 0]
+            season_results = await asyncio.gather(
+                *(asyncio.to_thread(repo.get_tv_season, tid_int, int(s["season_number"])) for s in regular_seasons)
+            )
+            seasons_eps = [cs for cs in season_results if cs]
+            if seasons_eps:
+                progress = episode_progress_service.compute_series_progress(
+                    tmdb_id=tid_int,
+                    series_state=series_state,
+                    episode_map=ep_map,
+                    seasons_episodes=seasons_eps,
+                )
+                loaded_season_nums = {int(cs.get("season_number") or 0) for cs in seasons_eps}
+                expected_season_nums = {int(s["season_number"]) for s in expected_seasons}
+                if not expected_season_nums or not expected_season_nums.issubset(loaded_season_nums):
+                    progress["is_series_completed"] = False
+            else:
+                current_run = int(series_state.get("current_rewatch_number") or 0)
+                progress = {
+                    "tmdb_id": tid_int,
+                    "watched_episodes": [
+                        {"season_number": s, "episode_number": e}
+                        for (s, e), rec in ep_map.items()
+                        if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
+                    ],
+                    "is_series_completed": False,
+                }
+            return tid_int, policy, progress
+        except Exception as exc:
+            logger.warning("Failed building TV spoiler context for %s/%s; failing closed: %s", user_id, tid_int, exc)
+            return tid_int, policy, None
 
     ctx_results = await asyncio.gather(*(_build_ctx(tid) for tid in unique_tv_ids))
     progress_cache = {tid: (pol, prog) for tid, pol, prog in ctx_results}
@@ -400,11 +455,11 @@ async def redact_tv_items_for_user(
         if item.get("media_type") != "tv":
             out.append(item)
             continue
-        tid = item.get("id") or item.get("tmdb_id")
-        if not tid or int(tid) not in progress_cache:
+        tid = _extract_tv_tmdb_id(item)
+        if tid is None or tid not in progress_cache:
             policy = resolve_effective_policy(global_prefs, "default")
             out.append(redact_tv_media_item(item, policy, None))
             continue
-        policy, progress = progress_cache[int(tid)]
+        policy, progress = progress_cache[tid]
         out.append(redact_tv_media_item(item, policy, progress))
     return out

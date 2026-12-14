@@ -351,13 +351,16 @@ export function SpoilerProvider({
         series_title?: string;
       }
     ): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
         const res = await api.initializeTvProgress(tmdbId, payload);
         return handleMutationResponse(gen, tmdbId, res, "Progress updated");
       });
     },
-    [handleMutationResponse, runWithShowLock]
+    [handleMutationResponse, isCloudActive, runWithShowLock]
   );
 
   const markEpisodeStatus = useCallback(
@@ -371,6 +374,9 @@ export function SpoilerProvider({
         undoLabel?: string;
       }
     ): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
         const res = await api.setTvEpisodeStatus(tmdbId, {
@@ -389,7 +395,7 @@ export function SpoilerProvider({
         return handleMutationResponse(gen, tmdbId, res, payload.undoLabel ?? defaultLabel);
       });
     },
-    [handleMutationResponse, runWithShowLock]
+    [handleMutationResponse, isCloudActive, runWithShowLock]
   );
 
   const markWatchedThrough = useCallback(
@@ -397,6 +403,9 @@ export function SpoilerProvider({
       tmdbId: number,
       payload: { season_number: number; episode_number: number; series_title?: string }
     ): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
         const res = await api.markTvWatchedThrough(tmdbId, payload);
@@ -408,11 +417,14 @@ export function SpoilerProvider({
         );
       });
     },
-    [handleMutationResponse, runWithShowLock]
+    [handleMutationResponse, isCloudActive, runWithShowLock]
   );
 
   const undoLastProgressChange = useCallback(
     async (tmdbId: number): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const entry = undoByTmdbId[tmdbId];
       if (!entry) return null;
       const gen = generationRef.current;
@@ -428,7 +440,7 @@ export function SpoilerProvider({
         return res.progress;
       });
     },
-    [commitProgressUpdate, ownerId, refreshContinueWatching, runWithShowLock, undoByTmdbId]
+    [commitProgressUpdate, isCloudActive, ownerId, refreshContinueWatching, runWithShowLock, undoByTmdbId]
   );
 
   const dismissUndo = useCallback((tmdbId: number) => {
@@ -441,13 +453,16 @@ export function SpoilerProvider({
 
   const startSeriesRewatch = useCallback(
     async (tmdbId: number): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
         const res = await api.startTvRewatch(tmdbId);
         return handleMutationResponse(gen, tmdbId, res, "Started rewatch");
       });
     },
-    [handleMutationResponse, runWithShowLock]
+    [handleMutationResponse, isCloudActive, runWithShowLock]
   );
 
   const updateSeriesSettings = useCallback(
@@ -455,6 +470,9 @@ export function SpoilerProvider({
       tmdbId: number,
       payload: { on_hold?: boolean; spoiler_override?: TvSeriesOverride; series_title?: string }
     ): Promise<TvSeriesProgress | null> => {
+      if (!isCloudActive) {
+        throw new Error("Sign in to save TV episode progress.");
+      }
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
         const prog = await api.updateTvSeriesSettings(tmdbId, payload);
@@ -463,7 +481,7 @@ export function SpoilerProvider({
         return prog;
       });
     },
-    [commitProgressUpdate, ownerId, refreshContinueWatching, runWithShowLock]
+    [commitProgressUpdate, isCloudActive, ownerId, refreshContinueWatching, runWithShowLock]
   );
 
   const getEffectivePolicy = useCallback(

@@ -326,51 +326,71 @@ async def media_details(
         }
         if media_type == "tv":
             user_id = getattr(current_user, "uid", str(current_user)) if current_user else None
-            global_prefs = (
-                await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
-                if repo and user_id
-                else None
-            )
-            series_state = (
-                await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
-                if repo and user_id
-                else None
-            )
-            policy = spoiler_policy.resolve_effective_policy(
-                global_prefs,
-                (series_state or {}).get("spoiler_override", "default"),
-            )
+            policy = spoiler_policy.resolve_effective_policy(None, "default")
             progress = None
-            if repo and user_id and series_state and series_state.get("tracking_initialized"):
-                ep_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
-                seasons_eps = []
-                for s in details.get("seasons") or []:
-                    s_num = s.get("season_number")
-                    if s_num is not None and int(s_num) > 0:
-                        cs = await asyncio.to_thread(repo.get_tv_season, tmdb_id, int(s_num))
-                        if cs:
-                            seasons_eps.append(cs)
-                if seasons_eps:
-                    progress = episode_progress_service.compute_series_progress(
-                        tmdb_id=tmdb_id,
-                        series_state=series_state,
-                        episode_map=ep_map,
-                        seasons_episodes=seasons_eps,
-                        show_status=details.get("status"),
-                        series_title=details.get("title"),
+            if repo and user_id:
+                try:
+                    global_prefs, series_state = await asyncio.gather(
+                        asyncio.to_thread(repo.get_spoiler_preferences, user_id),
+                        asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id),
                     )
-                else:
-                    current_run = int(series_state.get("current_rewatch_number") or 0)
-                    progress = {
-                        "tmdb_id": tmdb_id,
-                        "spoiler_override": series_state.get("spoiler_override", "default"),
-                        "watched_episodes": [
-                            {"season_number": s, "episode_number": e}
-                            for (s, e), rec in ep_map.items()
-                            if rec.get("status") == "watched" and int(rec.get("rewatch_watched_run", -1)) >= current_run
-                        ],
-                        "is_series_completed": False,
-                    }
+                    policy = spoiler_policy.resolve_effective_policy(
+                        global_prefs,
+                        (series_state or {}).get("spoiler_override", "default"),
+                    )
+                    if series_state and series_state.get("tracking_initialized"):
+                        regular_seasons_meta = [
+                            s
+                            for s in (details.get("seasons") or [])
+                            if s.get("season_number") is not None and int(s["season_number"]) > 0
+                        ]
+                        expected_regular_seasons = [
+                            s for s in regular_seasons_meta if int(s.get("episode_count") or 0) > 0
+                        ]
+                        ep_map, *season_results = await asyncio.gather(
+                            asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id),
+                            *(
+                                asyncio.to_thread(repo.get_tv_season, tmdb_id, int(s["season_number"]))
+                                for s in regular_seasons_meta
+                            ),
+                        )
+                        seasons_eps = [cs for cs in season_results if cs]
+                        if seasons_eps:
+                            loaded_nums = {int(cs.get("season_number") or 0) for cs in seasons_eps}
+                            expected_nums = {int(s["season_number"]) for s in expected_regular_seasons}
+                            all_seasons_cached = bool(expected_nums) and expected_nums.issubset(loaded_nums)
+                            progress = episode_progress_service.compute_series_progress(
+                                tmdb_id=tmdb_id,
+                                series_state=series_state,
+                                episode_map=ep_map,
+                                seasons_episodes=seasons_eps,
+                                show_status=details.get("status") if all_seasons_cached else None,
+                                series_title=details.get("title"),
+                            )
+                            if not all_seasons_cached:
+                                progress["is_series_completed"] = False
+                        else:
+                            current_run = int(series_state.get("current_rewatch_number") or 0)
+                            progress = {
+                                "tmdb_id": tmdb_id,
+                                "spoiler_override": series_state.get("spoiler_override", "default"),
+                                "watched_episodes": [
+                                    {"season_number": s, "episode_number": e}
+                                    for (s, e), rec in ep_map.items()
+                                    if rec.get("status") == "watched"
+                                    and int(rec.get("rewatch_watched_run", -1)) >= current_run
+                                ],
+                                "is_series_completed": False,
+                            }
+                except Exception as sp_exc:
+                    logger.warning(
+                        "Failed resolving TV spoiler context for %s/%s; failing closed: %s",
+                        user_id,
+                        tmdb_id,
+                        sp_exc,
+                    )
+                    policy = spoiler_policy.resolve_effective_policy(None, "default")
+                    progress = None
             payload = spoiler_policy.redact_tv_details(payload, policy, progress)
         return payload
     except HTTPException:

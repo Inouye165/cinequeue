@@ -469,9 +469,21 @@ async def _resolve_user_spoiler_context(
     if not repo or not user_id:
         return spoiler_policy.resolve_effective_policy(None, "default"), None
 
-    global_prefs = await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
-    series_state = await asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id)
-    episode_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
+    try:
+        global_prefs, series_state, episode_map = await asyncio.gather(
+            asyncio.to_thread(repo.get_spoiler_preferences, user_id),
+            asyncio.to_thread(repo.get_tv_series_progress, user_id, tmdb_id),
+            asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed loading user spoiler context for %s/%s; failing closed: %s",
+            user_id,
+            tmdb_id,
+            exc,
+        )
+        return spoiler_policy.resolve_effective_policy(None, "default"), None
+
     policy = spoiler_policy.resolve_effective_policy(
         global_prefs,
         (series_state or {}).get("spoiler_override", "default"),
@@ -515,28 +527,51 @@ async def get_seasons(
     cached = False
     seasons: list[dict[str, Any]] = []
     if repo and not force_refresh:
-        cached_seasons = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
-        if cached_seasons:
-            seasons = cached_seasons
-            cached = True
+        try:
+            cached_seasons = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
+            if cached_seasons:
+                seasons = cached_seasons
+                cached = True
+        except Exception as exc:
+            logger.warning("Failed reading cached TV seasons for %s: %s", tmdb_id, exc)
 
     if not seasons:
         details = await tmdb.get_details("tv", tmdb_id)
         seasons = _normalize_seasons(details.get("seasons") or [])
         if repo and seasons:
-            await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons)
+            try:
+                await asyncio.to_thread(repo.save_tv_seasons_summary, tmdb_id, seasons)
+            except Exception as exc:
+                logger.warning("Failed caching TV seasons summary for %s: %s", tmdb_id, exc)
+
+    regular_seasons = [s for s in seasons if int(s.get("season_number") or 0) > 0]
+    expected_regular = [s for s in regular_seasons if int(s.get("episode_count") or 0) > 0]
+
+    async def _safe_get_season(s_num: int) -> dict[str, Any] | None:
+        if not repo:
+            return None
+        try:
+            return await asyncio.to_thread(repo.get_tv_season, tmdb_id, s_num)
+        except Exception as exc:
+            logger.warning("Failed reading cached TV season %s S%s: %s", tmdb_id, s_num, exc)
+            return None
 
     seasons_episodes: list[dict[str, Any]] = []
-    if repo:
-        for s in seasons:
-            if int(s.get("season_number") or 0) > 0:
-                cached_s = await asyncio.to_thread(repo.get_tv_season, tmdb_id, int(s["season_number"]))
-                if cached_s:
-                    seasons_episodes.append(cached_s)
+    if repo and regular_seasons:
+        season_results = await asyncio.gather(
+            *(_safe_get_season(int(s["season_number"])) for s in regular_seasons)
+        )
+        seasons_episodes = [cs for cs in season_results if cs]
 
     policy, progress = await _resolve_user_spoiler_context(
         repo, user_id, tmdb_id, seasons_episodes=seasons_episodes if seasons_episodes else None
     )
+    if progress is not None:
+        loaded_nums = {int(cs.get("season_number") or 0) for cs in seasons_episodes}
+        expected_nums = {int(s["season_number"]) for s in expected_regular}
+        if not expected_nums or not expected_nums.issubset(loaded_nums):
+            progress["is_series_completed"] = False
+
     completed_seasons = {
         int(sp["season_number"])
         for sp in (progress or {}).get("season_progress", [])
@@ -574,18 +609,44 @@ async def get_season_episodes(
     cached = False
     season_data: dict[str, Any] | None = None
     if repo and not force_refresh:
-        cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
-        if cached_season:
-            season_data = cached_season
-            cached = True
+        try:
+            cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
+            if cached_season:
+                season_data = cached_season
+                cached = True
+        except Exception as exc:
+            logger.warning("Failed reading cached TV season %s S%s: %s", tmdb_id, season_number, exc)
 
     if season_data is None:
         season_data = await tmdb.get_tv_season(tmdb_id, season_number)
         if repo:
-            await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, season_number, season_data)
+            try:
+                await asyncio.to_thread(repo.save_tv_season_episodes, tmdb_id, season_number, season_data)
+            except Exception as exc:
+                logger.warning("Failed caching TV season %s S%s: %s", tmdb_id, season_number, exc)
+
+    all_seasons_episodes: list[dict[str, Any]] = [season_data]
+    if repo:
+        try:
+            known_seasons = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
+            other_regular_nums = [
+                int(s["season_number"])
+                for s in known_seasons
+                if int(s.get("season_number") or 0) > 0 and int(s.get("season_number") or 0) != season_number
+            ]
+            if other_regular_nums:
+                others = await asyncio.gather(
+                    *(asyncio.to_thread(repo.get_tv_season, tmdb_id, sn) for sn in other_regular_nums),
+                    return_exceptions=True,
+                )
+                for other in others:
+                    if isinstance(other, dict):
+                        all_seasons_episodes.append(other)
+        except Exception as exc:
+            logger.warning("Failed loading sibling cached seasons for %s: %s", tmdb_id, exc)
 
     policy, progress = await _resolve_user_spoiler_context(
-        repo, user_id, tmdb_id, seasons_episodes=[season_data]
+        repo, user_id, tmdb_id, seasons_episodes=all_seasons_episodes
     )
     redacted = spoiler_policy.redact_season_episodes(season_data, policy, progress)
     redacted["cached"] = cached
@@ -606,9 +667,12 @@ async def get_episode_detail(
 
     seasons_episodes: list[dict[str, Any]] = []
     if repo:
-        cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
-        if cached_season:
-            seasons_episodes = [cached_season]
+        try:
+            cached_season = await asyncio.to_thread(repo.get_tv_season, tmdb_id, season_number)
+            if cached_season:
+                seasons_episodes = [cached_season]
+        except Exception as exc:
+            logger.warning("Failed reading cached TV season %s S%s: %s", tmdb_id, season_number, exc)
 
     policy, progress = await _resolve_user_spoiler_context(
         repo, user_id, tmdb_id, seasons_episodes=seasons_episodes if seasons_episodes else None
@@ -617,11 +681,12 @@ async def get_episode_detail(
 
     if policy.active and not is_watched and not allow_reveal:
         # Return a spoiler-safe shell immediately without triggering Gemini AI or Wikipedia!
-        cached_ep = (
-            await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
-            if repo
-            else None
-        )
+        cached_ep = None
+        if repo:
+            try:
+                cached_ep = await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
+            except Exception as exc:
+                logger.warning("Failed reading cached episode detail %s S%sE%s: %s", tmdb_id, season_number, episode_number, exc)
         base_ep = cached_ep
         if base_ep is None and seasons_episodes:
             base_ep = next(
@@ -683,7 +748,11 @@ async def get_episode_detail(
 
     ai_available = bool(config.ENABLE_AI_CALLS and config.GEMINI_API_KEY)
     if repo and not force_refresh:
-        cached = await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
+        try:
+            cached = await asyncio.to_thread(repo.get_tv_episode_detail, tmdb_id, season_number, episode_number)
+        except Exception as exc:
+            logger.warning("Failed reading cached episode detail %s S%sE%s: %s", tmdb_id, season_number, episode_number, exc)
+            cached = None
         if cached:
             version_ok = int(cached.get("enrichment_version") or 1) >= EPISODE_ENRICHMENT_VERSION
             if version_ok and (cached.get("ai_enriched") or not ai_available):
@@ -738,13 +807,16 @@ async def get_episode_detail(
     }
 
     if repo:
-        await asyncio.to_thread(
-            repo.save_tv_episode_detail,
-            tmdb_id,
-            season_number,
-            episode_number,
-            detail,
-        )
+        try:
+            await asyncio.to_thread(
+                repo.save_tv_episode_detail,
+                tmdb_id,
+                season_number,
+                episode_number,
+                detail,
+            )
+        except Exception as exc:
+            logger.warning("Failed caching episode detail %s S%sE%s: %s", tmdb_id, season_number, episode_number, exc)
 
     redacted = spoiler_policy.redact_episode_detail(
         detail, policy, progress, allow_reveal=allow_reveal
