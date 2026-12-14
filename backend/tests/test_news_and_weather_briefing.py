@@ -102,9 +102,24 @@ async def test_severe_weather_alert_not_a_joke():
     settings = {"location": "Concord, CA"}
     items = [{"summary": "Movie A is releasing soon.", "title": "Movie A"}]
 
-    briefing_text = await AiAgentService._format_structured_llm_briefing(
-        settings=settings, weather_data=wx_data, briefing_items=items
+    from app.services.agent_service import AgentResult
+
+    mock_result = AgentResult(
+        text="",
+        provider="mock",
+        model_requested="mock",
+        model_used="mock",
+        gemini_called=False,
+        fallback_used=True,
+        fallback_reason="unit_test",
+        http_status=None,
+        request_duration_ms=0,
+        actions_taken=[],
     )
+    with patch("app.services.agent_service.AiAgentService._call_gemini_api", new=AsyncMock(return_value=mock_result)):
+        briefing_text = await AiAgentService._format_structured_llm_briefing(
+            settings=settings, weather_data=wx_data, briefing_items=items
+        )
     assert any(term in briefing_text.lower() for term in ["good morning", "good afternoon", "good evening", "movie a", "heads-up", "update"])
 
 
