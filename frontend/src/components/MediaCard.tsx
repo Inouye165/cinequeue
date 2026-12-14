@@ -4,6 +4,9 @@ import { StarRating } from "./StarRating";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { buildQueueAvailabilityStatus } from "../utils/queueStatusUtils";
 import { launchStreamUrl, resolveMediaPlayTarget } from "../utils/streamingLauncher";
+import { useSpoilerContext } from "../context/SpoilerContext";
+import { canShowTvArtwork, canShowTvOverview, resolveEffectivePolicy } from "../utils/spoilerPolicy";
+import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 
 interface Props {
   item: MediaItem;
@@ -69,8 +72,20 @@ export const MediaCard = memo(function MediaCard({
   const menuRef = useRef<HTMLDivElement>(null);
 
   const watchItem = item as WatchlistItem;
+  const spoiler = useSpoilerContext();
+  const isTv = item.media_type === "tv";
+  const tmdbId = watchItem.tmdb_id ?? item.id;
+  const tvProgress = isTv ? spoiler?.getSeriesProgress(tmdbId) : undefined;
+  const tvPolicy = isTv
+    ? spoiler
+      ? spoiler.getEffectivePolicy(tmdbId)
+      : resolveEffectivePolicy(null, "default", item.spoiler_protection)
+    : null;
+  const showArtwork = !isTv || (tvPolicy ? canShowTvArtwork(tvPolicy, tvProgress, item.artwork_protected) : false);
+  const showOverview = !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, item.overview_protected) : false);
+
   const rawPoster = item.poster_url || watchItem.poster_path;
-  const posterUrl = formatPosterUrl(rawPoster);
+  const posterUrl = showArtwork ? formatPosterUrl(rawPoster) : null;
 
   const status = buildQueueAvailabilityStatus(item);
   const playTarget = resolveMediaPlayTarget(item, userServices);
@@ -139,7 +154,9 @@ export const MediaCard = memo(function MediaCard({
         aria-label={`Open details for ${item.title}`}
       >
         <div className="poster-wrap">
-          {posterUrl && !imageError ? (
+          {isTv && !showArtwork ? (
+            <SpoilerSafeArtwork variant="poster" label={item.title} />
+          ) : posterUrl && !imageError ? (
             <img
               src={posterUrl}
               alt={`Poster for ${item.title}`}
@@ -198,7 +215,7 @@ export const MediaCard = memo(function MediaCard({
         </div>
 
         {/* 5. Optional Line-Clamped Overview */}
-        {item.overview ? <p className="overview-snippet">{item.overview}</p> : null}
+        {showOverview && item.overview ? <p className="overview-snippet">{item.overview}</p> : null}
 
         {/* Star Rating Control */}
         <div className="card-user-rating">

@@ -195,6 +195,28 @@ class BriefingService:
                 pass
             return {"enabled": False, "briefing": None, "updates": []}
 
+        # Step 1b: Load spoiler protection preferences (fail-safe to protected) and per-series overrides
+        spoiler_prefs = (
+            await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
+            if hasattr(repo, "get_spoiler_preferences")
+            else {"enabled": True, "protect_ai_content": True}
+        )
+        protect_ai = bool(
+            (spoiler_prefs or {}).get("enabled", True)
+            and (spoiler_prefs or {}).get("protect_ai_content", True)
+        )
+        tv_progress_rows = (
+            await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+            if hasattr(repo, "list_tv_series_progress")
+            else []
+        )
+        tv_override_by_id = {
+            int(r["tmdb_id"]): str(r.get("spoiler_override") or "default")
+            for r in (tv_progress_rows or [])
+            if r.get("tmdb_id")
+        }
+        has_series_override_on = any(ov == "on" for ov in tv_override_by_id.values())
+
         # Step 2: Resolve user timezone & stable daily cache key
         user_tz = settings.get("timezone") or settings.get("user_timezone")
         local_date_str, resolved_tz, tz_src, tz_err = resolve_user_local_date(user_tz)
@@ -202,7 +224,12 @@ class BriefingService:
         run_ctx.timezone_resolution_source = tz_src
         run_ctx.timezone_resolution_error = tz_err
         run_ctx.resolved_local_date = local_date_str
-        stable_cache_key = build_stable_daily_cache_key(user_id, local_date_str, version=STARTUP_BRIEFING_CACHE_VERSION)
+        stable_cache_key = build_stable_daily_cache_key(
+            user_id,
+            local_date_str,
+            version=STARTUP_BRIEFING_CACHE_VERSION,
+            spoiler_protected=protect_ai or has_series_override_on,
+        )
         run_ctx.daily_cache_key = stable_cache_key
 
         existing_completed_record = None
@@ -445,6 +472,13 @@ class BriefingService:
 
                 if air_date:
                     season_str = f" Season {next_season_num}" if next_season_num else ""
+                    if media_type == "tv":
+                        from app.services import spoiler_policy
+                        tv_ov = tv_override_by_id.get(int(tmdb_id), "default") if tmdb_id else "default"
+                        tv_pol = spoiler_policy.resolve_effective_policy(spoiler_prefs, tv_ov)
+                        if tv_pol.active and tv_pol.protect_ai_content:
+                            # Under AI spoiler protection, only surface safe release-date facts without season/episode plot hints
+                            season_str = " new episodes" if next_season_num else ""
                     key = generate_item_key("newly_available", title_id, air_date or "available")
 
                     if key in presented_keys:

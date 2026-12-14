@@ -11,6 +11,10 @@ import { SyncStatusBar } from "../components/SyncStatusBar";
 import { Tabs, TabType } from "../components/Tabs";
 import { MobileBottomNav } from "../components/MobileBottomNav";
 import { useAuth } from "../context/AuthContext";
+import { SpoilerProvider, useSpoilerContext } from "../context/SpoilerContext";
+import { ContinueWatchingSection } from "../components/ContinueWatchingSection";
+import { SpoilerSafeArtwork } from "../components/SpoilerSafeArtwork";
+import { canShowTvArtwork } from "../utils/spoilerPolicy";
 import { StarRating } from "../components/StarRating";
 import { BatchRateModal } from "../components/BatchRateModal";
 import { SportsTab, SportsGameCard, SportsSetupModal } from "../components/SportsTab";
@@ -57,6 +61,20 @@ const TABS: { id: TabType; label: string }[] = [
 const DROP_TARGET_TABS: TabType[] = ["watchlist", "to-watch", "following"];
 
 export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
+  const existingSpoiler = useSpoilerContext();
+  const { user, sessionReady, localOwnerId } = useAuth();
+  if (!existingSpoiler) {
+    return (
+      <SpoilerProvider key={localOwnerId} ownerId={localOwnerId} isCloudActive={Boolean(user && sessionReady)}>
+        <CinequeueDashboardInner onSignIn={onSignIn} />
+      </SpoilerProvider>
+    );
+  }
+  return <CinequeueDashboardInner onSignIn={onSignIn} />;
+}
+
+function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
+  const spoiler = useSpoilerContext();
   const { user: cloudUser, firebaseUser, authInitialized, logout, localOwnerId, sessionReady, error: authError, useDeviceWorkspace } = useAuth();
   const ownerId = localOwnerId;
   const user = sessionReady && cloudUser?.uid === ownerId ? cloudUser : null;
@@ -318,7 +336,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
 
     const fetchRemoteData = async () => {
       if (isDiscoveryTab) {
-        const cached = await movieService.getCachedDiscoveryFeed<MediaItem>(tab);
+        const cached = await movieService.getCachedDiscoveryFeed<MediaItem>(tab, ownerId);
         if (active && cached?.items?.length) {
           setRemoteItems(cached.items);
           const updatedMs = cached.updatedAt ? Date.parse(cached.updatedAt) : NaN;
@@ -384,7 +402,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         if (active && !controller.signal.aborted) {
           setRemoteItems(data);
           if (isDiscoveryTab && data.length > 0) {
-            void movieService.cacheDiscoveryFeed(tab, data);
+            void movieService.cacheDiscoveryFeed(tab, data, ownerId);
           }
         }
       } catch (err) {
@@ -416,7 +434,24 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
       // local tab opened mid-fetch shows its items instead of a permanent skeleton.
       setLoading(false);
     };
-  }, [tab, user, query, searchFilters]);
+  }, [tab, user, query, searchFilters, ownerId, spoiler?.preferences.enabled, spoiler?.preferences.hide_future_season_artwork, spoiler?.preferences.hide_future_summaries]);
+
+  // Refresh open TV DetailModal if spoiler protection is unlocked (e.g., series completed or protection disabled)
+  const selectedId = selected?.id;
+  const selectedType = selected?.media_type;
+  const selectedPolicyActive = selectedId && selectedType === "tv" && spoiler ? spoiler.getEffectivePolicy(selectedId).active : null;
+  const selectedCompleted = selectedId && selectedType === "tv" && spoiler ? spoiler.getSeriesProgress(selectedId)?.is_series_completed : null;
+  useEffect(() => {
+    if (!selected || selectedType !== "tv" || !user || !navigator.onLine) return;
+    if (selectedPolicyActive === false || selectedCompleted === true) {
+      if (selected.artwork_protected || selected.overview_protected || selected.cast_changes_protected || selected.trailers_protected) {
+        void api.details("tv", selected.id).then((fresh) => {
+          setSelected((curr) => (curr && curr.id === fresh.id && curr.media_type === "tv" ? fresh : curr));
+          void movieService.cacheDetails(ownerId, fresh);
+        }).catch(() => {});
+      }
+    }
+  }, [selected, selectedType, selectedPolicyActive, selectedCompleted, user, ownerId]);
 
   const handleSearch = (event: FormEvent) => {
     event.preventDefault();
@@ -468,7 +503,7 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId: item.id,
           mediaType: item.media_type,
           title: item.title,
-          posterPath: normalizePosterPath(item.poster_url),
+          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url),
           releaseDate: item.release_date ?? undefined,
           status: "queue",
           details: selected?.id === item.id ? selected : undefined,
@@ -526,9 +561,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId,
           mediaType: item.media_type,
           title: item.title,
-          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
           releaseDate: item.release_date ?? undefined,
-          overview: item.overview ?? undefined,
+          overview: item.overview_protected ? undefined : (item.overview ?? undefined),
           status: "to_watch",
           isOwned: false,
           details: selected?.id === item.id ? selected : undefined,
@@ -550,9 +585,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId,
           mediaType: item.media_type,
           title: item.title,
-          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
           releaseDate: item.release_date ?? undefined,
-          overview: item.overview ?? undefined,
+          overview: item.overview_protected ? undefined : (item.overview ?? undefined),
           status: "following",
           isOwned: false,
         },
@@ -573,9 +608,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
           tmdbId,
           mediaType: item.media_type,
           title: item.title,
-          posterPath: normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
           releaseDate: item.release_date ?? undefined,
-          overview: item.overview ?? undefined,
+          overview: item.overview_protected ? undefined : (item.overview ?? undefined),
           status: "queue",
           isOwned: false,
         },
@@ -1079,6 +1114,10 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         )}
       </div>
 
+      {tab === "watchlist" && (activeQueueFilter === "all" || activeQueueFilter === "tv") && (
+        <ContinueWatchingSection onSelectShow={(item) => void openDetails(item)} />
+      )}
+
       {tab === "sports" ? (
         <SportsTab
           catalog={sportsCatalog}
@@ -1097,7 +1136,11 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
         ratedMovies.length ? (
           <div className="media-grid">
             {ratedMovies.map((movie) => {
-              const posterUrl = formatPosterUrl(movie.poster_url || movie.poster_path);
+              const isTvRated = movie.media_type === "tv";
+              const ratedPolicy = isTvRated && spoiler ? spoiler.getEffectivePolicy(movie.tmdb_id) : null;
+              const ratedProg = isTvRated && spoiler ? spoiler.getSeriesProgress(movie.tmdb_id) : undefined;
+              const showRatedPoster = !isTvRated || (ratedPolicy ? canShowTvArtwork(ratedPolicy, ratedProg) : false);
+              const posterUrl = showRatedPoster ? formatPosterUrl(movie.poster_url || movie.poster_path) : null;
               const watchMatch = watchlistByKey.get(`${movie.media_type}:${movie.tmdb_id}`);
               const playTarget = resolveMediaPlayTarget(
                 {
@@ -1115,7 +1158,9 @@ export function CinequeueDashboard({ onSignIn }: { onSignIn?: () => void }) {
                     onClick={() => void openDetails({ id: movie.tmdb_id, media_type: movie.media_type, title: movie.title })}
                     style={{ cursor: "pointer" }}
                   >
-                    {posterUrl ? (
+                    {isTvRated && !showRatedPoster ? (
+                      <SpoilerSafeArtwork variant="poster" label={movie.title} />
+                    ) : posterUrl ? (
                       <img src={posterUrl} alt={movie.title} className="poster-img" />
                     ) : (
                       <div className="poster-fallback">

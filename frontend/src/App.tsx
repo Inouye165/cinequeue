@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { AuthProvider, useAuth } from "./context/AuthContext";
+import { SpoilerProvider } from "./context/SpoilerContext";
 import { AdminDashboard } from "./pages/AdminDashboard";
 import { AdminLogin } from "./pages/AdminLogin";
 import { UserLogin } from "./pages/UserLogin";
@@ -195,7 +196,11 @@ function CinequeueApp() {
   }
 
   // 3. Render Main Cinequeue Watchlist App
-  return <CinequeueDashboard key={localOwnerId} onSignIn={() => setShowUserLogin(true)} />;
+  return (
+    <SpoilerProvider key={localOwnerId} ownerId={localOwnerId} isCloudActive={Boolean(user && sessionReady)}>
+      <CinequeueDashboard key={localOwnerId} onSignIn={() => setShowUserLogin(true)} />
+    </SpoilerProvider>
+  );
 }
 
 export default function App() {

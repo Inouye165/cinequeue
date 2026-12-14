@@ -92,6 +92,9 @@ export interface MediaItem {
   status?: string | null;
   next_episode_to_air?: TVEpisodeDetails | null;
   last_episode_to_air?: TVEpisodeDetails | null;
+  artwork_protected?: boolean;
+  overview_protected?: boolean;
+  spoiler_protection?: EffectiveSpoilerPolicy;
   seasons?: Array<{
     id?: number;
     name?: string;
@@ -317,6 +320,10 @@ export interface MediaDetails extends MediaItem {
   news: NewsArticle[];
   trailers?: Trailer[];
   cast_changes?: CastChanges | null;
+  cast_changes_protected?: boolean;
+  trailers_protected?: boolean;
+  reviews_protected?: boolean;
+  news_protected?: boolean;
 }
 
 export type YearFilterType = "any" | "exact" | "before" | "after" | "range";
@@ -395,4 +402,183 @@ export interface SportsPreferences {
   show_in_queue: boolean;
   setup_completed: boolean;
   updated_at?: string | null;
+}
+
+export interface TvSeasonSummary {
+  season_number: number;
+  name: string;
+  air_date?: string | null;
+  year?: string | null;
+  episode_count: number;
+  poster_url?: string | null;
+}
+
+export interface EpisodeCastMember {
+  id?: number | null;
+  name: string;
+  character?: string | null;
+  profile_url?: string | null;
+  order?: number | null;
+}
+
+export interface TvEpisodeSummary {
+  episode_number: number;
+  season_number: number;
+  name: string;
+  overview?: string;
+  air_date?: string | null;
+  runtime?: number | null;
+  vote_average?: number | null;
+  still_url?: string | null;
+  guest_stars?: EpisodeCastMember[];
+  watched?: boolean;
+  skipped?: boolean;
+  released?: boolean;
+  is_up_next?: boolean;
+  spoiler_protected?: boolean;
+}
+
+export interface TvSeasonResponse {
+  tmdb_id: number;
+  season_number: number;
+  name: string;
+  air_date?: string | null;
+  year?: string | null;
+  episode_count: number;
+  poster_url?: string | null;
+  artwork_protected?: boolean;
+  episodes: TvEpisodeSummary[];
+  cached?: boolean;
+  spoiler_protection?: EffectiveSpoilerPolicy;
+}
+
+export interface TvEpisodeDetail {
+  tmdb_id: number;
+  season_number: number;
+  episode_number: number;
+  name: string;
+  air_date?: string | null;
+  runtime?: number | null;
+  vote_average?: number | null;
+  still_url?: string | null;
+  summary: string;
+  expanded_description: string;
+  easter_eggs: string[];
+  funny_lines?: string[];
+  future_references?: string[];
+  contradictions?: string[];
+  production_notes?: string;
+  enrichment_version?: number;
+  cast: EpisodeCastMember[];
+  guest_stars: EpisodeCastMember[];
+  ai_enriched?: boolean;
+  cached?: boolean;
+  watched?: boolean;
+  spoiler_protected?: boolean;
+  can_reveal?: boolean;
+  revealed?: boolean;
+  future_ai_suppressed?: boolean;
+  spoiler_protection?: EffectiveSpoilerPolicy;
+}
+
+export type TvSeriesOverride = "default" | "on" | "off";
+
+export type TvSeriesProgressStatus =
+  | "not_started"
+  | "watching"
+  | "caught_up"
+  | "new_episode_available"
+  | "completed"
+  | "on_hold";
+
+export interface SpoilerPreferences {
+  user_id?: string;
+  enabled: boolean;
+  hide_unwatched_images: boolean;
+  hide_unwatched_titles: boolean;
+  hide_future_summaries: boolean;
+  hide_future_season_artwork: boolean;
+  hide_future_cast: boolean;
+  protect_ai_content: boolean;
+  updated_at?: string | null;
+}
+
+export interface EffectiveSpoilerPolicy {
+  active: boolean;
+  hide_unwatched_images: boolean;
+  hide_unwatched_titles: boolean;
+  hide_future_summaries: boolean;
+  hide_future_season_artwork: boolean;
+  hide_future_cast: boolean;
+  protect_ai_content: boolean;
+  series_override: TvSeriesOverride;
+}
+
+export interface TvEpisodeCoord {
+  season_number: number;
+  episode_number: number;
+  air_date?: string | null;
+  runtime?: number | null;
+}
+
+export interface TvSeasonProgress {
+  season_number: number;
+  name: string;
+  total_episodes: number;
+  released_episodes: number;
+  watched_episodes: number;
+  skipped_episodes: number;
+  completed: boolean;
+}
+
+export interface TvSeriesProgress {
+  tmdb_id: number;
+  series_title?: string | null;
+  show_status?: string | null;
+  tracking_initialized: boolean;
+  status: TvSeriesProgressStatus;
+  on_hold: boolean;
+  spoiler_override: TvSeriesOverride;
+  rewatch_count: number;
+  current_rewatch_number: number;
+  revision: number;
+  last_completed_episode: TvEpisodeCoord | null;
+  next_episode: TvEpisodeCoord | null;
+  current_season_progress: TvSeasonProgress | null;
+  season_progress: TvSeasonProgress[];
+  overall_progress: {
+    total_episodes: number;
+    released_episodes: number;
+    watched_episodes: number;
+    skipped_episodes: number;
+    unreleased_episodes: number;
+    percent_released: number;
+  };
+  specials_progress: {
+    total_episodes: number;
+    released_episodes: number;
+    watched_episodes: number;
+  };
+  watched_episodes: TvEpisodeCoord[];
+  skipped_episodes: TvEpisodeCoord[];
+  ever_watched_episodes: TvEpisodeCoord[];
+  is_series_completed: boolean;
+  effective_spoiler_policy?: EffectiveSpoilerPolicy;
+  updated_at?: string | null;
+}
+
+export interface TvProgressMutationResponse {
+  progress: TvSeriesProgress;
+  previous_state?: Record<string, unknown>;
+}
+
+export interface ContinueWatchingItem {
+  tmdb_id: number;
+  media_type: "tv";
+  title: string;
+  poster_url?: string | null;
+  poster_path?: string | null;
+  artwork_protected?: boolean;
+  spoiler_protection?: EffectiveSpoilerPolicy;
+  progress: TvSeriesProgress;
 }

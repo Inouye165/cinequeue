@@ -3,6 +3,9 @@ import { api } from "../api";
 import { db } from "../db/cinequeueDb";
 import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { StarRating } from "./StarRating";
+import { useSpoilerContext } from "../context/SpoilerContext";
+import { canShowTvArtwork } from "../utils/spoilerPolicy";
+import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 import type { MediaItem } from "../types";
 
 interface DraftRatingItem {
@@ -36,6 +39,7 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const spoiler = useSpoilerContext();
 
   // Debounced search logic
   useEffect(() => {
@@ -233,7 +237,11 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
                   <div style={{ padding: "12px", textAlign: "center", color: "#8a94a6" }}>Searching...</div>
                 ) : (
                   searchResults.map((item) => {
-                    const posterPath = "poster_path" in item ? (item as any).poster_path : null;
+                    const isTv = item.media_type === "tv";
+                    const pol = isTv && spoiler ? spoiler.getEffectivePolicy(item.id) : null;
+                    const prog = isTv && spoiler ? spoiler.getSeriesProgress(item.id) : undefined;
+                    const showPoster = !isTv || (pol ? canShowTvArtwork(pol, prog, item.artwork_protected) : false);
+                    const posterPath = showPoster && "poster_path" in item ? (item as any).poster_path : null;
                     return (
                       <div
                         key={`${item.media_type}:${item.id}`}
@@ -248,7 +256,11 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
                           borderBottom: "1px solid rgba(255,255,255,0.05)",
                         }}
                       >
-                        {posterPath ? (
+                        {isTv && !showPoster ? (
+                          <div style={{ width: "32px", height: "48px", flexShrink: 0 }}>
+                            <SpoilerSafeArtwork variant="compact" />
+                          </div>
+                        ) : posterPath ? (
                           <img
                             src={`https://image.tmdb.org/t/p/w92${posterPath}`}
                             alt={item.title}
@@ -296,7 +308,12 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
               </div>
             ) : (
               <div className="draft-items-list" style={{ display: "flex", flexDirection: "column", gap: "10px", maxHeight: "280px", overflowY: "auto" }}>
-                {draftItems.map((item, idx) => (
+                {draftItems.map((item, idx) => {
+                  const isTvDraft = item.media_type === "tv";
+                  const draftPol = isTvDraft && spoiler ? spoiler.getEffectivePolicy(item.tmdb_id) : null;
+                  const draftProg = isTvDraft && spoiler ? spoiler.getSeriesProgress(item.tmdb_id) : undefined;
+                  const showDraftPoster = !isTvDraft || (draftPol ? canShowTvArtwork(draftPol, draftProg) : false);
+                  return (
                   <div
                     key={`${item.media_type}:${item.tmdb_id}`}
                     className="draft-item-card"
@@ -310,7 +327,11 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
                       border: "1px solid var(--color-border, #2e3650)",
                     }}
                   >
-                    {item.poster_url || item.poster_path ? (
+                    {isTvDraft && !showDraftPoster ? (
+                      <div style={{ width: "36px", height: "54px", flexShrink: 0 }}>
+                        <SpoilerSafeArtwork variant="compact" />
+                      </div>
+                    ) : item.poster_url || item.poster_path ? (
                       <img
                         src={item.poster_url || `https://image.tmdb.org/t/p/w92${item.poster_path}`}
                         alt={item.title}
@@ -360,7 +381,8 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

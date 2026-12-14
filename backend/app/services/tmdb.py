@@ -629,6 +629,148 @@ class TmdbClient:
             "written_out": written_out
         }
 
+    @staticmethod
+    def _format_episode_person(person: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": person.get("id"),
+            "name": person.get("name") or "",
+            "character": person.get("character") or "",
+            "profile_url": poster_url(person.get("profile_path"), "w185"),
+            "order": person.get("order"),
+        }
+
+    @staticmethod
+    def _extract_crew_names(crew_list: list[dict[str, Any]], jobs: set[str]) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for member in crew_list:
+            job = (member.get("job") or "").strip()
+            name = (member.get("name") or "").strip()
+            if job in jobs and name and name.lower() not in seen:
+                seen.add(name.lower())
+                names.append(name)
+        return names
+
+    async def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any]:
+        """Fetch full episode list and metadata for a TV season from TMDB."""
+        cache_key = f"tv_season:{tmdb_id}:{season_number}"
+        cached = self._get_cached(cache_key, 21600.0)
+        if cached is not None:
+            return cached
+
+        async def _load() -> dict[str, Any]:
+            data = await self._get(
+                f"/tv/{tmdb_id}/season/{season_number}",
+                language="en-US",
+            )
+            raw_episodes = data.get("episodes") or []
+            episodes: list[dict[str, Any]] = []
+            for ep in raw_episodes:
+                ep_num = ep.get("episode_number")
+                if ep_num is None:
+                    continue
+                guest_stars = [
+                    self._format_episode_person(gs)
+                    for gs in (ep.get("guest_stars") or [])
+                    if gs.get("name")
+                ]
+                episodes.append({
+                    "episode_number": ep_num,
+                    "season_number": ep.get("season_number", season_number),
+                    "name": ep.get("name") or f"Episode {ep_num}",
+                    "overview": ep.get("overview") or "",
+                    "air_date": ep.get("air_date"),
+                    "runtime": ep.get("runtime"),
+                    "vote_average": ep.get("vote_average"),
+                    "still_url": poster_url(ep.get("still_path"), "w500"),
+                    "guest_stars": guest_stars,
+                })
+
+            air_date = data.get("air_date")
+            year = air_date[:4] if isinstance(air_date, str) and len(air_date) >= 4 else None
+            if not year:
+                for ep in episodes:
+                    ep_air = ep.get("air_date")
+                    if isinstance(ep_air, str) and len(ep_air) >= 4:
+                        year = ep_air[:4]
+                        break
+
+            res = {
+                "tmdb_id": tmdb_id,
+                "season_number": data.get("season_number", season_number),
+                "name": data.get("name") or f"Season {season_number}",
+                "air_date": air_date,
+                "year": year,
+                "episode_count": len(episodes),
+                "poster_url": poster_url(data.get("poster_path")),
+                "episodes": episodes,
+            }
+            self._set_cached(cache_key, res)
+            return res
+
+        return await self._singleflight(cache_key, _load)
+
+    async def get_tv_episode_details(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        episode_number: int,
+    ) -> dict[str, Any]:
+        """Fetch full TMDB details and complete credits (including all guest stars) for an episode."""
+        cache_key = f"tv_episode:{tmdb_id}:{season_number}:{episode_number}"
+        cached = self._get_cached(cache_key, 21600.0)
+        if cached is not None:
+            return cached
+
+        async def _load() -> dict[str, Any]:
+            data = await self._get(
+                f"/tv/{tmdb_id}/season/{season_number}/episode/{episode_number}",
+                language="en-US",
+                append_to_response="credits",
+            )
+            credits = data.get("credits") or {}
+            cast = [
+                self._format_episode_person(member)
+                for member in (credits.get("cast") or [])
+                if member.get("name")
+            ]
+
+            merged_guests: list[dict[str, Any]] = []
+            seen_guests: set[tuple[Any, str, str]] = set()
+            for source_list in (credits.get("guest_stars") or [], data.get("guest_stars") or []):
+                for gs in source_list:
+                    name = (gs.get("name") or "").strip()
+                    if not name:
+                        continue
+                    char = (gs.get("character") or "").strip()
+                    dedup_key = (gs.get("id"), name.lower(), char.lower())
+                    if dedup_key in seen_guests:
+                        continue
+                    seen_guests.add(dedup_key)
+                    merged_guests.append(self._format_episode_person(gs))
+
+            res = {
+                "tmdb_id": tmdb_id,
+                "season_number": data.get("season_number", season_number),
+                "episode_number": data.get("episode_number", episode_number),
+                "name": data.get("name") or f"Episode {episode_number}",
+                "overview": data.get("overview") or "",
+                "air_date": data.get("air_date"),
+                "runtime": data.get("runtime"),
+                "vote_average": data.get("vote_average"),
+                "still_url": poster_url(data.get("still_path"), "w780"),
+                "cast": cast,
+                "guest_stars": merged_guests,
+                "directors": self._extract_crew_names(credits.get("crew") or data.get("crew") or [], {"Director"}),
+                "writers": self._extract_crew_names(
+                    credits.get("crew") or data.get("crew") or [],
+                    {"Writer", "Teleplay", "Story", "Screenplay"},
+                ),
+            }
+            self._set_cached(cache_key, res)
+            return res
+
+        return await self._singleflight(cache_key, _load)
 
     async def get_watch_providers(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
         from app.decision_models import get_current_run_context

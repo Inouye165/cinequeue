@@ -75,6 +75,8 @@ def reload_all_app_modules():
     import app.routers.agent
     importlib.reload(app.routers.agent)
     app.routers.agent.reset_agent_rate_limits()
+    import app.routers.episodes
+    importlib.reload(app.routers.episodes)
     import app.routers.movies
     importlib.reload(app.routers.movies)
     import app.routers.ratings
