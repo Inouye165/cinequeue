@@ -16,7 +16,6 @@ import {
 } from "../utils/authPerformanceMonitor";
 import { authLog, clearAuthDebugLogs } from "../utils/authDebugLog";
 import { syncService } from "../services/syncService";
-import { setAuthToken } from "../utils/authTokenStore";
 
 export interface UserInfo {
   uid: string;
@@ -226,7 +225,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               try {
                 const refreshedToken = await firebaseUser.getIdToken();
                 if (!active || generation !== generationRef.current || establishedUidRef.current !== firebaseUser.uid) return;
-                setAuthToken(refreshedToken);
                 setIdToken(refreshedToken);
                 recordEvent("id_token_refreshed", "success");
               } catch (err: any) {
@@ -281,7 +279,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 // Fast Auth Resolution: set core state immediately and clear global loading!
                 authLog.info("setting fast-auth states: authInitialized=true, authorizationReady=false");
                 recordEvent("auth_context_state_update_started", "start");
-                setAuthToken(token);
                 try {
                   localStorage.setItem("cinequeue_cached_user", JSON.stringify(uInfo));
                 } catch {}
@@ -492,7 +489,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               if (!isCurrent()) return;
 
               recordEvent("auth_context_state_update_started", "start");
-              setAuthToken(null);
               try {
                 localStorage.removeItem("cinequeue_cached_user");
               } catch {}
@@ -564,7 +560,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       authSequenceRef.current++;
       establishedUidRef.current = null;
       adminMePromiseRef.current = null;
-      setAuthToken(null);
       syncService.setAuthenticatedOwner(null);
       setIdToken(null);
       setFirebaseUser(null);
@@ -635,7 +630,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const seq = ++authSequenceRef.current;
     establishedUidRef.current = null;
     adminMePromiseRef.current = null;
-    setAuthToken(null);
     syncService.setAuthenticatedOwner(null);
     localStorage.removeItem("cinequeue_local_owner");
     localStorage.removeItem("cinequeue_cached_user");
@@ -717,7 +711,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const token = await currentUser.getIdToken(true);
         if (!isCurrent()) return;
-        setAuthToken(token);
         setIdToken(token);
         const csrfData = await api.csrf();
         if (!isCurrent()) return;
@@ -787,5 +780,4 @@ export function useAuth() {
 export function __resetFirebaseAuthForTests() {
   firebaseAuthInstance = null;
   firebaseAuthPromise = null;
-  setAuthToken(null);
 }
