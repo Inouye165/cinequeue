@@ -128,6 +128,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
   const [episodeDetail, setEpisodeDetail] = useState<TvEpisodeDetail | null>(null);
   const [episodeLoading, setEpisodeLoading] = useState(false);
   const [episodeError, setEpisodeError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   const [showExpanded, setShowExpanded] = useState(false);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [confirmMarkThrough, setConfirmMarkThrough] = useState<{
@@ -163,6 +164,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setSelectedEpisodeNum(null);
     setEpisodeDetail(null);
     setEpisodeError(null);
+    setMutationError(null);
     setShowExpanded(false);
     setRevealedKey(null);
     setConfirmMarkThrough(null);
@@ -202,6 +204,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setSelectedEpisodeNum(null);
     setEpisodeDetail(null);
     setEpisodeError(null);
+    setMutationError(null);
     setShowExpanded(false);
     setRevealedKey(null);
     setConfirmMarkThrough(null);
@@ -243,10 +246,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     }
   };
 
-  const handleSelectEpisode = async (ep: TvEpisodeSummary) => {
-    const sNum = ep.season_number ?? selectedSeasonNum;
-    if (sNum === null || sNum === undefined) return;
-    const epNum = ep.episode_number;
+  const loadEpisodeDetail = async (sNum: number, epNum: number, watchedHint?: boolean) => {
     const cacheKey = `${sNum}:${epNum}`;
     const reqId = ++episodeReqIdRef.current;
 
@@ -254,6 +254,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setShowExpanded(false);
     setConfirmMarkThrough(null);
     setEpisodeError(null);
+    setMutationError(null);
     if (revealedKey && revealedKey !== cacheKey) {
       setRevealedKey(null);
     }
@@ -261,8 +262,9 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     const memCached = episodeCacheRef.current.get(cacheKey);
     const epWatched = progress
       ? isEpisodeWatchedInProgress(progress, sNum, epNum)
-      : Boolean(ep.watched);
-    if (memCached && (!memCached.spoiler_protected || !policy.active || epWatched)) {
+      : Boolean(watchedHint);
+    const shouldBeProtected = policy.active && !epWatched;
+    if (memCached && Boolean(memCached.spoiler_protected) === shouldBeProtected) {
       setEpisodeDetail(memCached);
       setEpisodeLoading(false);
       return;
@@ -285,21 +287,37 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     }
   };
 
+  const handleSelectEpisode = async (ep: TvEpisodeSummary) => {
+    const sNum = ep.season_number ?? selectedSeasonNum;
+    if (sNum === null || sNum === undefined) return;
+    await loadEpisodeDetail(sNum, ep.episode_number, ep.watched);
+  };
+
   const handleRevealEpisode = async () => {
     const sNum = episodeDetail?.season_number ?? selectedSeasonNum;
     const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
     if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
     const key = `${sNum}:${epNum}`;
+    const reqId = ++episodeReqIdRef.current;
     setEpisodeError(null);
+    setMutationError(null);
     setEpisodeLoading(true);
     try {
       const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, false, true);
+      if (episodeReqIdRef.current !== reqId) return;
       setRevealedKey(key);
       setEpisodeDetail(detail);
     } catch (err: any) {
-      setEpisodeError(err?.message || "Failed to reveal episode details.");
+      if (episodeReqIdRef.current !== reqId) return;
+      if (episodeDetail) {
+        setMutationError(err?.message || "Failed to reveal episode details.");
+      } else {
+        setEpisodeError(err?.message || "Failed to reveal episode details.");
+      }
     } finally {
-      setEpisodeLoading(false);
+      if (episodeReqIdRef.current === reqId) {
+        setEpisodeLoading(false);
+      }
     }
   };
 
@@ -309,16 +327,26 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
     const cacheKey = `${sNum}:${epNum}`;
     const isRevealed = revealedKey === cacheKey;
+    const reqId = ++episodeReqIdRef.current;
     setEpisodeError(null);
+    setMutationError(null);
     setEpisodeLoading(true);
     try {
       const detail = await api.tvEpisodeDetail(tmdbId, sNum, epNum, true, isRevealed);
+      if (episodeReqIdRef.current !== reqId) return;
       episodeCacheRef.current.set(cacheKey, detail);
       setEpisodeDetail(detail);
     } catch (err: any) {
-      setEpisodeError(err?.message || "Failed to refresh episode details.");
+      if (episodeReqIdRef.current !== reqId) return;
+      if (episodeDetail) {
+        setMutationError(err?.message || "Failed to refresh episode details.");
+      } else {
+        setEpisodeError(err?.message || "Failed to refresh episode details.");
+      }
     } finally {
-      setEpisodeLoading(false);
+      if (episodeReqIdRef.current === reqId) {
+        setEpisodeLoading(false);
+      }
     }
   };
 
@@ -328,7 +356,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     status: "watched" | "unwatched" | "skipped"
   ) => {
     if (!spoiler || isMutating) return;
-    setEpisodeError(null);
+    setMutationError(null);
     try {
       await spoiler.markEpisodeStatus(tmdbId, {
         season_number: sNum,
@@ -336,43 +364,74 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
         status,
         series_title: showTitle,
       });
-      seasonCacheRef.current.delete(sNum);
-      episodeCacheRef.current.delete(`${sNum}:${epNum}`);
-      if (selectedSeasonNum === sNum) {
-        void refreshSeasonQuietly(sNum);
-      }
-      if (selectedEpisodeNum === epNum) {
-        const refreshed = await api.tvEpisodeDetail(tmdbId, sNum, epNum, false, revealedKey === `${sNum}:${epNum}`);
+    } catch (err: any) {
+      setMutationError(err?.message || "Could not update episode progress.");
+      return;
+    }
+
+    seasonCacheRef.current.delete(sNum);
+    episodeCacheRef.current.delete(`${sNum}:${epNum}`);
+    if (selectedSeasonNum === sNum) {
+      void refreshSeasonQuietly(sNum);
+    }
+    if (selectedEpisodeNum === epNum && (episodeDetail?.season_number ?? selectedSeasonNum) === sNum) {
+      const reqId = ++episodeReqIdRef.current;
+      try {
+        const refreshed = await api.tvEpisodeDetail(
+          tmdbId,
+          sNum,
+          epNum,
+          false,
+          revealedKey === `${sNum}:${epNum}`
+        );
+        if (episodeReqIdRef.current !== reqId) return;
         episodeCacheRef.current.set(`${sNum}:${epNum}`, refreshed);
         setEpisodeDetail(refreshed);
+      } catch {
+        // Progress mutation already succeeded; keep current popup detail rendered.
       }
-    } catch (err: any) {
-      setEpisodeError(err?.message || "Could not update episode progress.");
     }
   };
 
   const handleConfirmMarkThrough = async () => {
     if (!spoiler || !confirmMarkThrough || isMutating) return;
     const { seasonNumber: sNum, episodeNumber: epNum } = confirmMarkThrough;
-    setEpisodeError(null);
+    setMutationError(null);
     try {
       await spoiler.markWatchedThrough(tmdbId, {
         season_number: sNum,
         episode_number: epNum,
         series_title: showTitle,
       });
-      setConfirmMarkThrough(null);
-      seasonCacheRef.current.clear();
-      episodeCacheRef.current.clear();
-      if (selectedSeasonNum !== null) {
-        void refreshSeasonQuietly(selectedSeasonNum);
-      }
-      if (selectedEpisodeNum !== null && selectedSeasonNum !== null) {
-        const refreshed = await api.tvEpisodeDetail(tmdbId, selectedSeasonNum, selectedEpisodeNum);
-        setEpisodeDetail(refreshed);
-      }
     } catch (err: any) {
-      setEpisodeError(err?.message || "Could not mark episodes watched.");
+      setMutationError(err?.message || "Could not mark episodes watched.");
+      return;
+    }
+
+    setConfirmMarkThrough(null);
+    seasonCacheRef.current.clear();
+    episodeCacheRef.current.clear();
+    if (selectedSeasonNum !== null) {
+      void refreshSeasonQuietly(selectedSeasonNum);
+    }
+    if (selectedEpisodeNum !== null && selectedSeasonNum !== null) {
+      const reqId = ++episodeReqIdRef.current;
+      const targetSeason = selectedSeasonNum;
+      const targetEp = selectedEpisodeNum;
+      try {
+        const refreshed = await api.tvEpisodeDetail(
+          tmdbId,
+          targetSeason,
+          targetEp,
+          false,
+          revealedKey === `${targetSeason}:${targetEp}`
+        );
+        if (episodeReqIdRef.current !== reqId) return;
+        episodeCacheRef.current.set(`${targetSeason}:${targetEp}`, refreshed);
+        setEpisodeDetail(refreshed);
+      } catch {
+        // Progress mutation already succeeded; keep current popup detail rendered.
+      }
     }
   };
 
@@ -381,9 +440,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        episodeReqIdRef.current++;
         setSelectedEpisodeNum(null);
         setRevealedKey(null);
         setConfirmMarkThrough(null);
+        setMutationError(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown, true);
@@ -393,9 +454,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
   }, [selectedEpisodeNum]);
 
   const closeEpisodePopup = () => {
+    episodeReqIdRef.current++;
     setSelectedEpisodeNum(null);
     setRevealedKey(null);
     setConfirmMarkThrough(null);
+    setMutationError(null);
   };
 
   const activePopupSeason = episodeDetail?.season_number ?? selectedSeasonNum;
@@ -503,7 +566,20 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
           {episodeLoading ? (
             <p className="episodes-status-msg">Loading episode information…</p>
           ) : episodeError ? (
-            <p className="episodes-error-msg">{episodeError}</p>
+            <div className="episodes-error-block">
+              <p className="episodes-error-msg" role="alert">
+                {episodeError}
+              </p>
+              {selectedSeasonNum !== null && selectedEpisodeNum !== null ? (
+                <button
+                  type="button"
+                  className="pill-button secondary"
+                  onClick={() => void loadEpisodeDetail(selectedSeasonNum, selectedEpisodeNum)}
+                >
+                  Retry
+                </button>
+              ) : null}
+            </div>
           ) : episodeDetail ? (
             <>
               <div className="episode-detail-header">
@@ -550,6 +626,12 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
                   </div>
                 </div>
               </div>
+
+              {mutationError ? (
+                <p className="episodes-error-msg" role="alert">
+                  {mutationError}
+                </p>
+              ) : null}
 
               {spoiler ? (
                 <div className="episode-progress-controls">

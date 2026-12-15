@@ -90,11 +90,11 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         if count > 0:
             batch.commit()
 
-    def _run_tx(self, tx_fn):
+    def _run_tx(self, tx_fn, *args, **kwargs):
         """Run a transactional callable with jittered backoff when contention aborts exhaust SDK retries."""
         for attempt in range(4):
             try:
-                return tx_fn(self._db.transaction())
+                return tx_fn(self._db.transaction(), *args, **kwargs)
             except ValueError as exc:
                 if not isinstance(getattr(exc, "__cause__", None), Aborted) or attempt == 3:
                     raise
@@ -1696,14 +1696,19 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         if not doc.exists:
             return {}
         data = doc.to_dict() or {}
-        episodes = data.get("episodes") or {}
+        episodes = data.get("episodes")
+        if not isinstance(episodes, dict):
+            return {}
         out: dict[tuple[int, int], dict[str, Any]] = {}
         for ep in episodes.values():
             if not isinstance(ep, dict):
                 continue
-            s_num = int(ep.get("season_number") or 0)
-            e_num = int(ep.get("episode_number") or 0)
-            if e_num <= 0:
+            try:
+                s_num = int(ep.get("season_number") or 0)
+                e_num = int(ep.get("episode_number") or 0)
+            except (TypeError, ValueError):
+                continue
+            if s_num < 0 or e_num <= 0:
                 continue
             out[(s_num, e_num)] = {
                 "user_id": user_id,
@@ -1741,12 +1746,15 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             existing = snap.to_dict() or {} if snap.exists else {}
             now = self.utc_now_iso()
             next_revision = int(existing.get("revision") or 0) + 1
-            episodes = {} if replace_episodes else dict(existing.get("episodes") or {})
+            raw_episodes = existing.get("episodes")
+            episodes = {} if replace_episodes or not isinstance(raw_episodes, dict) else dict(raw_episodes)
             for ep in episode_updates:
                 s_num = int(ep["season_number"])
                 e_num = int(ep["episode_number"])
                 key = self._episode_doc_key(s_num, e_num)
-                prev_ep = episodes.get(key) or {}
+                prev_ep = episodes.get(key)
+                if not isinstance(prev_ep, dict):
+                    prev_ep = {}
                 episodes[key] = {
                     "season_number": s_num,
                     "episode_number": e_num,
