@@ -14,6 +14,7 @@ TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SERVER_API_KEY = os.getenv("SERVER_API_KEY", "").strip() or GEMINI_API_KEY
 GEMINI_PRIMARY_MODEL = os.getenv("GEMINI_PRIMARY_MODEL", "gemini-3.6-flash").strip()
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash").strip()
 ENABLE_AI_CALLS = os.getenv("ENABLE_AI_CALLS", "false").strip().lower() == "true"
@@ -35,8 +36,12 @@ DB_PATH = DATA_DIR / "watchlist.db"
 # Watchlist storage backend: "sqlite" (default for local dev) or "firestore"
 WATCHLIST_BACKEND = os.getenv("WATCHLIST_BACKEND", "sqlite")
 
-# Google Cloud project ID — used by the Firestore client when set
+# Episode cache storage backend: "firestore" (default when WATCHLIST_BACKEND=firestore) or "memory"
+EPISODE_CACHE_BACKEND = os.getenv("EPISODE_CACHE_BACKEND", "").strip().lower()
+
+# Google Cloud project ID & Firestore database — used by the Firestore client when set
 GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+FIRESTORE_DATABASE = os.getenv("FIRESTORE_DATABASE", "(default)").strip() or "(default)"
 
 PORT = int(os.getenv("PORT", "8080"))
 

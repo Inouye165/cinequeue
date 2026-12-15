@@ -82,8 +82,37 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("TMDB_API_KEY not configured")
         app.state.tmdb = None
+
+    # -- Two-Layer Shared Episode Cache ---------------------------------------
+    from app.episode_cache_repo import create_episode_cache_repository
+    from app.services.episode_cache_service import EpisodeCacheService
+    from app.services.episode_metadata_provider import CinequeueMetadataProvider
+
+    effective_cache_backend = config.EPISODE_CACHE_BACKEND or (
+        "firestore" if WATCHLIST_BACKEND == "firestore" else "memory"
+    )
+    shared_firestore_client = getattr(app.state.watchlist_repo, "_db", None)
+    try:
+        app.state.episode_cache_repo = create_episode_cache_repository(
+            project=GOOGLE_CLOUD_PROJECT or None,
+            database=config.FIRESTORE_DATABASE,
+            backend=effective_cache_backend,
+            firestore_client=shared_firestore_client if effective_cache_backend == "firestore" else None,
+        )
+    except Exception as e:
+        if ENVIRONMENT == "production":
+            raise
+        logger.warning("Falling back to in-memory episode cache repository in development: %s", e)
+        app.state.episode_cache_repo = create_episode_cache_repository(backend="memory")
+
+    app.state.episode_cache_service = EpisodeCacheService(
+        repo=app.state.episode_cache_repo,
+        provider=CinequeueMetadataProvider(
+            tmdb_getter=lambda: getattr(app.state, "tmdb", None),
+            watchlist_repo=app.state.watchlist_repo,
+        ),
+    )
     # -- Initialize Admin User -------------------------------------------------
-    import app.config as config
     repo = app.state.watchlist_repo
     from app.services.admin_auth import hash_password, generate_salt
     _PLACEHOLDER_ADMIN_PASSWORDS = {
@@ -122,6 +151,9 @@ async def lifespan(app: FastAPI):
     app.state.bg_refresh_tasks = set()
 
     yield
+    episode_cache_svc = getattr(app.state, "episode_cache_service", None)
+    if episode_cache_svc is not None:
+        await episode_cache_svc.drain_background_tasks()
     bg_tasks = getattr(app.state, "bg_refresh_tasks", None)
     if bg_tasks:
         pending = [t for t in list(bg_tasks) if not t.done()]
@@ -166,6 +198,7 @@ app.add_middleware(
         "X-Auth-Trace-Id",
         "X-Correlation-Id",
         "X-Request-Id",
+        "X-User-Api-Key",
     ],
     expose_headers=["X-Auth-Trace-Id", "X-Auth-Perf-Token-Verification-Ms", "X-Auth-Perf-Admin-Lookup-Ms"],
 )
@@ -224,6 +257,7 @@ async def add_security_headers(request, call_next):
         or req_path.startswith("/api/agent/")
         or req_path.startswith("/api/sports/preferences")
         or req_path.startswith("/api/tv/")
+        or req_path.startswith("/api/episodes")
         or req_path.startswith("/api/spoiler-preferences")
     )
     if is_sensitive_api and req_path != "/api/auth/config" and "Cache-Control" not in response.headers:
@@ -443,6 +477,7 @@ app.include_router(sync.router)
 app.include_router(sports.router)
 app.include_router(tv_progress.router)
 app.include_router(episodes.router)
+app.include_router(episodes.cache_router)
 app.include_router(movies.router)
 
 

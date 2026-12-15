@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { DetailModal } from "../DetailModal";
 import type { MediaDetails } from "../../types";
 import { api } from "../../api";
+import { sanitizeAttributionHtml } from "../../utils/attributionSanitizer";
 
 const tvDetails: MediaDetails = {
   id: 1418,
@@ -58,6 +59,10 @@ const baseProps = {
 describe("EpisodesViewer in DetailModal", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("shows Episodes pill for TV series and hides it for movies", () => {
@@ -231,5 +236,179 @@ describe("EpisodesViewer in DetailModal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Sign in to sync" }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders permanent summary immediately while refreshing, polls metadata-status, preserves attribution, and cancels polling on close", async () => {
+    vi.spyOn(api, "tvSeasons").mockResolvedValue({
+      tmdb_id: 1418,
+      seasons: [{ season_number: 5, name: "Season 5", air_date: "2011-09-22", year: "2011", episode_count: 24 }],
+      cached: true,
+    });
+    vi.spyOn(api, "tvSeasonEpisodes").mockResolvedValue({
+      tmdb_id: 1418,
+      season_number: 5,
+      name: "Season 5",
+      air_date: "2011-09-22",
+      year: "2011",
+      episode_count: 1,
+      episodes: [
+        {
+          episode_number: 3,
+          season_number: 5,
+          name: "The Pulled Groin Extrapolation",
+          overview: "",
+          air_date: "2011-09-29",
+          runtime: 20,
+          still_url: null,
+        },
+      ],
+      cached: true,
+    });
+
+    vi.spyOn(api, "tvEpisodeDetail").mockResolvedValue({
+      tmdb_id: 1418,
+      season_number: 5,
+      episode_number: 3,
+      name: "The Pulled Groin Extrapolation",
+      air_date: "2011-09-29",
+      runtime: 20,
+      still_url: null,
+      summary: "",
+      expanded_description: "",
+      canonical_key: "tv:the-big-bang-theory:s05e03",
+      extended_summary_own: "Original CineQueue guide available immediately without blocking.",
+      cache_status: "refreshing",
+      external_metadata: null,
+      easter_eggs: [],
+      cast: [],
+      guest_stars: [],
+      cached: true,
+    });
+
+    const statusSpy = vi.spyOn(api, "episodeMetadataStatus").mockResolvedValue({
+      canonical_key: "tv:the-big-bang-theory:s05e03",
+      cache_status: "fresh",
+      external_metadata: {
+        synopsis: "External synopsis refreshed in background.",
+        still_url: "https://image.tmdb.org/t/p/w780/s05e03.jpg",
+        streaming_providers: [{ name: "Max", type: "streaming" }],
+        citations_html: '<ul><li><a href="https://example.com/cite" onclick="alert(1)">Wiki Cite</a><script>evil()</script></li></ul>',
+        search_suggestions_html: '<div class="suggestions"><a href="https://www.google.com/search?q=tbbt">Search TBBT</a></div>',
+        provider_name: "tmdb+gemini",
+      },
+    });
+
+    render(<DetailModal {...baseProps} details={tvDetails} />);
+    fireEvent.click(screen.getByRole("button", { name: /📺 Episodes/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /2011/i })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("tab", { name: /2011/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Episode 3/i })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Episode 3/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Reveal episode details/i })).toBeTruthy();
+    });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(screen.getByRole("button", { name: /Reveal episode details/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("The Pulled Groin Extrapolation")).toBeTruthy();
+      expect(screen.getByText("Aired: 2011-09-29")).toBeTruthy();
+      expect(screen.getByText("Original CineQueue guide available immediately without blocking.")).toBeTruthy();
+      expect(screen.getByText("Updating episode details...")).toBeTruthy();
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2050);
+    });
+
+    await waitFor(() => {
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("Updating episode details...")).toBeNull();
+      expect(screen.getByText("External synopsis refreshed in background.")).toBeTruthy();
+      expect(screen.getByText("Max")).toBeTruthy();
+      expect(screen.getByText("Metadata via tmdb+gemini")).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Wiki Cite" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Search TBBT" })).toBeTruthy();
+    });
+
+    // Verify XSS stripping in rendered attribution HTML
+    const citeLink = screen.getByRole("link", { name: "Wiki Cite" });
+    expect(citeLink.getAttribute("onclick")).toBeNull();
+    expect(document.querySelector(".episode-citations-html script")).toBeNull();
+  });
+
+  it("cancels background polling cleanly if user closes episode popup before poll fires", async () => {
+    vi.spyOn(api, "tvSeasons").mockResolvedValue({
+      tmdb_id: 1418,
+      seasons: [{ season_number: 5, name: "Season 5", air_date: "2011-09-22", year: "2011", episode_count: 24 }],
+      cached: true,
+    });
+    vi.spyOn(api, "tvSeasonEpisodes").mockResolvedValue({
+      tmdb_id: 1418,
+      season_number: 5,
+      name: "Season 5",
+      air_date: "2011-09-22",
+      year: "2011",
+      episode_count: 1,
+      episodes: [{ episode_number: 3, season_number: 5, name: "Ep 3", air_date: "2011-09-29" }],
+      cached: true,
+    });
+    vi.spyOn(api, "tvEpisodeDetail").mockResolvedValue({
+      tmdb_id: 1418,
+      season_number: 5,
+      episode_number: 3,
+      name: "Ep 3",
+      air_date: "2011-09-29",
+      summary: "",
+      expanded_description: "",
+      canonical_key: "tv:the-big-bang-theory:s05e03",
+      extended_summary_own: "Immediate permanent guide.",
+      cache_status: "refreshing",
+      external_metadata: null,
+      easter_eggs: [],
+      cast: [],
+      guest_stars: [],
+    });
+    const statusSpy = vi.spyOn(api, "episodeMetadataStatus").mockResolvedValue({
+      canonical_key: "tv:the-big-bang-theory:s05e03",
+      cache_status: "refreshing",
+      external_metadata: null,
+    });
+
+    render(<DetailModal {...baseProps} details={tvDetails} />);
+    fireEvent.click(screen.getByRole("button", { name: /📺 Episodes/i }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /2011/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("tab", { name: /2011/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Episode 3/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Episode 3/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Reveal episode details/i })).toBeTruthy());
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(screen.getByRole("button", { name: /Reveal episode details/i }));
+    await waitFor(() => expect(screen.getByText("Updating episode details...")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Close episode details" }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6500);
+    });
+    expect(statusSpy).not.toHaveBeenCalled();
+
+    // Direct sanitizer check
+    const sanitized = sanitizeAttributionHtml(
+      '<p>Good <a href="javascript:alert(1)">bad</a> <a href="https://example.com" onclick="x()">ok</a></p><script>1</script>'
+    );
+    expect(sanitized).not.toContain("script");
+    expect(sanitized).not.toContain("javascript:");
+    expect(sanitized).not.toContain("onclick");
+    expect(sanitized).toContain('href="https://example.com"');
   });
 });

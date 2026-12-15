@@ -40,6 +40,19 @@ def setup_database():
     repo = SqliteWatchlistRepository()
     app.state.watchlist_repo = repo
     repo.clear_all("local_test_user")
+    from app.episode_cache_repo import InMemoryEpisodeCacheRepository
+    from app.services.episode_cache_service import EpisodeCacheService
+    from app.services.episode_metadata_provider import CinequeueMetadataProvider
+
+    cache_repo = InMemoryEpisodeCacheRepository()
+    app.state.episode_cache_repo = cache_repo
+    app.state.episode_cache_service = EpisodeCacheService(
+        repo=cache_repo,
+        provider=CinequeueMetadataProvider(
+            tmdb=getattr(app.state, "tmdb", None),
+            watchlist_repo=repo,
+        ),
+    )
     yield
     reset_admin_login_rate_limits()
     from app.auth import reset_user_login_rate_limits

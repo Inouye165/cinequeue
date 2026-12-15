@@ -20,6 +20,7 @@ import {
   isEpisodeWatchedInProgress,
   resolveEffectivePolicy,
 } from "../utils/spoilerPolicy";
+import { sanitizeAttributionHtml } from "../utils/attributionSanitizer";
 import { SpoilerSafeArtwork } from "./SpoilerSafeArtwork";
 
 interface Props {
@@ -547,12 +548,123 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
 
   const detailStillUrl =
     popupCanShowDetails && (!policy.active || !policy.hide_unwatched_images || popupWatched || popupRevealed)
-      ? safeImageUrl(episodeDetail?.still_url)
+      ? safeImageUrl(episodeDetail?.still_url || episodeDetail?.external_metadata?.still_url)
       : null;
+
+  const isMetadataRefreshing = Boolean(
+    popupCanShowDetails && episodeDetail?.cache_status === "refreshing"
+  );
+  const activeCanonicalKey = episodeDetail?.canonical_key || "";
+
+  useEffect(() => {
+    if (!isMetadataRefreshing || !activeCanonicalKey || !cloudActive || !navigator.onLine) {
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+    const MAX_POLL_ATTEMPTS = 3;
+    const POLL_INTERVAL_MS = 2000;
+
+    const runPoll = async () => {
+      if (cancelled || attempts >= MAX_POLL_ATTEMPTS) return;
+      attempts += 1;
+      try {
+        const statusRes = await api.episodeMetadataStatus(activeCanonicalKey, {
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        if (statusRes.cache_status === "fresh" && statusRes.external_metadata) {
+          setEpisodeDetail((prev) => {
+            if (!prev || prev.canonical_key !== activeCanonicalKey) return prev;
+            const updated: TvEpisodeDetail = {
+              ...prev,
+              cache_status: "fresh",
+              external_metadata: statusRes.external_metadata,
+              still_url: prev.still_url || statusRes.external_metadata?.still_url || null,
+            };
+            const key = `${prev.season_number}:${prev.episode_number}`;
+            episodeCacheRef.current.set(key, updated);
+            return updated;
+          });
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+      }
+
+      if (!cancelled && attempts < MAX_POLL_ATTEMPTS) {
+        timerId = setTimeout(() => {
+          void runPoll();
+        }, POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = setTimeout(() => {
+      void runPoll();
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    };
+  }, [isMetadataRefreshing, activeCanonicalKey, cloudActive]);
 
   const suppressFutureAi = Boolean(
     episodeDetail?.future_ai_suppressed ||
       (policy.active && policy.protect_ai_content && !progress?.is_series_completed)
+  );
+
+  const primarySummaryText = popupCanShowDetails
+    ? (episodeDetail?.summary || "").trim() || (episodeDetail?.extended_summary_own || "").trim()
+    : "";
+  const ownGuideText =
+    popupCanShowDetails &&
+    episodeDetail?.extended_summary_own?.trim() &&
+    episodeDetail.extended_summary_own.trim() !== primarySummaryText &&
+    episodeDetail.extended_summary_own.trim() !== (episodeDetail.expanded_description || "").trim()
+      ? episodeDetail.extended_summary_own.trim()
+      : "";
+  const externalSynopsis =
+    popupCanShowDetails &&
+    episodeDetail?.external_metadata?.synopsis?.trim() &&
+    episodeDetail.external_metadata.synopsis.trim() !== primarySummaryText &&
+    episodeDetail.external_metadata.synopsis.trim() !== (episodeDetail?.extended_summary_own || "").trim()
+      ? episodeDetail.external_metadata.synopsis.trim()
+      : "";
+  const externalProviders = popupCanShowDetails
+    ? episodeDetail?.external_metadata?.streaming_providers ?? []
+    : [];
+  const externalProviderName = popupCanShowDetails
+    ? (episodeDetail?.external_metadata?.provider_name || "").trim()
+    : "";
+  const sanitizedCitationsHtml = useMemo(
+    () =>
+      popupCanShowDetails
+        ? sanitizeAttributionHtml(episodeDetail?.external_metadata?.citations_html)
+        : "",
+    [popupCanShowDetails, episodeDetail?.external_metadata?.citations_html]
+  );
+  const sanitizedSearchSuggestionsHtml = useMemo(
+    () =>
+      popupCanShowDetails
+        ? sanitizeAttributionHtml(episodeDetail?.external_metadata?.search_suggestions_html)
+        : "",
+    [popupCanShowDetails, episodeDetail?.external_metadata?.search_suggestions_html]
+  );
+  const hasExternalAttribution = Boolean(
+    popupCanShowDetails &&
+      episodeDetail?.external_metadata &&
+      (externalSynopsis ||
+        externalProviders.length > 0 ||
+        externalProviderName ||
+        sanitizedCitationsHtml ||
+        sanitizedSearchSuggestionsHtml)
   );
 
   const distinctSpoilerRecap =
@@ -674,6 +786,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
                     {popupCanShowDetails && episodeDetail.cached ? (
                       <span className="episode-cached-badge" title="Loaded instantly from saved database">
                         ⚡ Saved in DB
+                      </span>
+                    ) : null}
+                    {isMetadataRefreshing ? (
+                      <span className="episode-refreshing-badge" role="status">
+                        Updating episode details...
                       </span>
                     ) : null}
                   </div>
@@ -813,7 +930,49 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
                 <>
                   <div className="episode-detail-section">
                     <h6>Summary</h6>
-                    <p className="episode-summary-text">{episodeDetail.summary}</p>
+                    <p className="episode-summary-text">{primarySummaryText}</p>
+                    {ownGuideText ? (
+                      <div className="episode-own-guide">
+                        {ownGuideText.split(/\n{2,}/).map((para, idx) => (
+                          <p key={idx} className="episode-summary-text">
+                            {para}
+                          </p>
+                        ))}
+                      </div>
+                    ) : null}
+                    {hasExternalAttribution ? (
+                      <div className="episode-attribution-block">
+                        {externalSynopsis ? (
+                          <p className="episode-external-synopsis">{externalSynopsis}</p>
+                        ) : null}
+                        {externalProviders.length > 0 ? (
+                          <div className="episode-streaming-providers">
+                            {externalProviders.map((prov, idx) => (
+                              <span key={`${prov.name}-${prov.type ?? idx}`} className="episode-provider-pill">
+                                {prov.name}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                        {externalProviderName ? (
+                          <div className="episode-provider-attribution">
+                            <span className="episode-provider-badge">Metadata via {externalProviderName}</span>
+                          </div>
+                        ) : null}
+                        {sanitizedCitationsHtml ? (
+                          <div
+                            className="episode-citations-html"
+                            dangerouslySetInnerHTML={{ __html: sanitizedCitationsHtml }}
+                          />
+                        ) : null}
+                        {sanitizedSearchSuggestionsHtml ? (
+                          <div
+                            className="episode-search-suggestions-html"
+                            dangerouslySetInnerHTML={{ __html: sanitizedSearchSuggestionsHtml }}
+                          />
+                        ) : null}
+                      </div>
+                    ) : null}
                     {hasExpandedContent ? (
                       <div className="episode-expanded-controls">
                         <button

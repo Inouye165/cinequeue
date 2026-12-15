@@ -452,6 +452,46 @@ export interface TvSeasonResponse {
   spoiler_protection?: EffectiveSpoilerPolicy;
 }
 
+export type EpisodeCacheStatus = "fresh" | "refreshing" | "created" | "missing";
+
+export interface EpisodeExternalMetadata {
+  synopsis?: string;
+  poster_url?: string | null;
+  still_url?: string | null;
+  streaming_providers?: Array<{
+    name: string;
+    type?: string;
+    logo_url?: string | null;
+  }>;
+  citations_html?: string | null;
+  search_suggestions_html?: string | null;
+  provider_name?: string;
+  fetched_at?: string;
+  expires_at?: string;
+}
+
+export interface EpisodeMetadataStatusResponse {
+  canonical_key: string;
+  cache_status: "fresh" | "refreshing" | "missing";
+  external_metadata: EpisodeExternalMetadata | null;
+}
+
+export interface ShowEpisodeIndexEntry {
+  canonical_key: string;
+  season_number: number;
+  episode_number: number;
+  episode_title: string;
+  air_date?: string | null;
+}
+
+export interface ShowIndexResponse {
+  show_slug: string;
+  show_id?: number | string | null;
+  show_title: string;
+  episodes: ShowEpisodeIndexEntry[];
+  updated_at?: string;
+}
+
 export interface TvEpisodeDetail {
   tmdb_id: number;
   season_number: number;
@@ -463,6 +503,10 @@ export interface TvEpisodeDetail {
   still_url?: string | null;
   summary: string;
   expanded_description: string;
+  canonical_key?: string;
+  extended_summary_own?: string;
+  cache_status?: EpisodeCacheStatus;
+  external_metadata?: EpisodeExternalMetadata | null;
   easter_eggs: string[];
   funny_lines?: string[];
   future_references?: string[];
