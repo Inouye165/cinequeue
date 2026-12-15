@@ -85,7 +85,7 @@ export const MediaCard = memo(function MediaCard({
   const showOverview = !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, item.overview_protected) : false);
 
   const rawPoster = item.poster_url || watchItem.poster_path;
-  const posterUrl = showArtwork ? formatPosterUrl(rawPoster) : null;
+  const posterUrl = formatPosterUrl(rawPoster);
 
   const status = buildQueueAvailabilityStatus(item);
   const playTarget = resolveMediaPlayTarget(item, userServices);
@@ -154,9 +154,7 @@ export const MediaCard = memo(function MediaCard({
         aria-label={`Open details for ${item.title}`}
       >
         <div className="poster-wrap">
-          {isTv && !showArtwork ? (
-            <SpoilerSafeArtwork variant="poster" label={item.title} />
-          ) : posterUrl && !imageError ? (
+          {posterUrl && !imageError ? (
             <img
               src={posterUrl}
               alt={`Poster for ${item.title}`}
@@ -164,6 +162,8 @@ export const MediaCard = memo(function MediaCard({
               draggable={false}
               onError={() => setImageError(true)}
             />
+          ) : isTv && !showArtwork ? (
+            <SpoilerSafeArtwork variant="poster" label={item.title} />
           ) : (
             <div className="poster-placeholder" aria-label={`Poster unavailable for ${item.title}`}>
               <div className="placeholder-icon" aria-hidden="true">🎬</div>

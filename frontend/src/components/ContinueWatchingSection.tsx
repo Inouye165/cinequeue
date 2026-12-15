@@ -66,7 +66,7 @@ export function ContinueWatchingSection({ onSelectShow }: Props) {
         {spoiler.continueWatching.map((item) => {
           const policy = spoiler.getEffectivePolicy(item.tmdb_id);
           const showArtwork = canShowTvArtwork(policy, item.progress, item.artwork_protected);
-          const posterUrl = showArtwork ? formatPosterUrl(item.poster_url || item.poster_path) : null;
+          const posterUrl = formatPosterUrl(item.poster_url || item.poster_path);
           const nextEp = item.progress.next_episode;
           const overall = item.progress.overall_progress;
           const isMutating = Boolean(spoiler.mutatingShowIds[item.tmdb_id]);
@@ -83,7 +83,7 @@ export function ContinueWatchingSection({ onSelectShow }: Props) {
                     media_type: "tv",
                     title: item.title,
                     poster_url: posterUrl,
-                    poster_path: showArtwork ? item.poster_path : null,
+                    poster_path: item.poster_path ?? null,
                     artwork_protected: !showArtwork,
                   })
                 }

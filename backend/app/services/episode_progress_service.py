@@ -1097,12 +1097,21 @@ async def get_continue_watching(
                 )
                 if progress["status"] == "not_started":
                     return None
+                season1_poster_url = next(
+                    (
+                        s.get("poster_url")
+                        for s in seasons_episodes
+                        if isinstance(s, dict) and s.get("season_number") == 1 and s.get("poster_url")
+                    ),
+                    None,
+                )
                 return {
                     "tmdb_id": tmdb_id,
                     "media_type": "tv",
                     "title": title,
-                    "poster_url": (wl_item or {}).get("poster_url"),
+                    "poster_url": season1_poster_url or (wl_item or {}).get("poster_url"),
                     "poster_path": (wl_item or {}).get("poster_path"),
+                    "season1_poster_url": season1_poster_url,
                     "progress": progress,
                 }
             except Exception as exc:

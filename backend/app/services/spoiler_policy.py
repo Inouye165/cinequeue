@@ -132,6 +132,36 @@ def _redact_episode_teaser(
     return redacted
 
 
+def _resolve_safe_cover_poster(item: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return a non-spoiler cover poster (Season 1 poster if available, else the series main poster)."""
+    from app.models import poster_url as build_poster_url
+
+    s1_url = item.get("season1_poster_url")
+    s1_path = item.get("season1_poster_path")
+    if s1_url or s1_path:
+        return s1_url or build_poster_url(s1_path), s1_path
+
+    seasons = item.get("seasons")
+    if isinstance(seasons, list):
+        for s in seasons:
+            if not isinstance(s, dict):
+                continue
+            try:
+                s_num = int(s.get("season_number"))
+            except (TypeError, ValueError):
+                continue
+            if s_num == 1:
+                p_path = s.get("poster_path")
+                p_url = s.get("poster_url") or (build_poster_url(p_path) if p_path else None)
+                if p_url or p_path:
+                    return p_url, p_path
+                break
+
+    fallback_path = item.get("poster_path")
+    fallback_url = item.get("poster_url") or (build_poster_url(fallback_path) if fallback_path else None)
+    return fallback_url, fallback_path
+
+
 def redact_tv_media_item(
     item: dict[str, Any],
     policy: EffectiveSpoilerPolicy,
@@ -144,8 +174,9 @@ def redact_tv_media_item(
     completed = is_series_completed(progress)
     out = dict(item)
     if policy.hide_future_season_artwork and not completed:
-        out["poster_url"] = None
-        out["poster_path"] = None
+        safe_url, safe_path = _resolve_safe_cover_poster(item)
+        out["poster_url"] = safe_url
+        out["poster_path"] = safe_path
         out["backdrop_url"] = None
         out["artwork_protected"] = True
     if policy.hide_future_summaries and not completed:
