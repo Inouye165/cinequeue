@@ -559,7 +559,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                     lineHeight: "1.4",
                   }}
                 >
-                  ⚡ <strong>AI API Calls Disabled (Dev Mode)</strong>: External AI calls are currently paused to save API costs (<code>ENABLE_AI_CALLS=false</code>). Instant deterministic fallbacks are active.
+                  ⚡ <strong>Basic Mode</strong>: AI-powered responses are temporarily unavailable. Standard assistant features remain active.
                 </div>
               )}
               {/* Messages Area */}

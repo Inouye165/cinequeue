@@ -879,8 +879,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
 
                             {!episodeDetail.ai_enriched ? (
                               <p className="episode-ai-hint">
-                                Tip: Enable <code>GEMINI_API_KEY</code> and <code>ENABLE_AI_CALLS=true</code> in your server
-                                config, then click <strong>↻ Refresh</strong> for AI-searched funny lines and trivia.
+                                Extended trivia and highlights aren&apos;t available for this episode yet.
                               </p>
                             ) : null}
                           </div>
