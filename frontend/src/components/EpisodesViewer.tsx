@@ -818,8 +818,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
 
                             {!episodeDetail.ai_enriched ? (
                               <p className="episode-ai-hint">
-                                Tip: Enable <code>GEMINI_API_KEY</code> and <code>ENABLE_AI_CALLS=true</code> in your server
-                                config, then click <strong>↻ Refresh</strong> for AI-searched funny lines and trivia.
+                                AI trivia isn&apos;t loaded for this episode yet. Click <strong>↻ Refresh</strong> to try generating AI funny lines and trivia.
                               </p>
                             ) : null}
                           </div>
