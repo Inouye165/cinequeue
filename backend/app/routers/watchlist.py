@@ -225,6 +225,7 @@ async def list_watchlist(
             if show_status:
                 enriched["show_status"] = show_status
                 enriched["media_status"] = show_status
+            enriched.pop("details_cached", None)
             return enriched
 
         tasks = [enrich_item(item) for item in rows]
@@ -316,7 +317,8 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
     try:
         repo = request.app.state.watchlist_repo
         try:
-            added = repo.add_item(
+            added = await asyncio.to_thread(
+                repo.add_item,
                 current_user.uid,
                 media_type,
                 tmdb_id,
@@ -352,7 +354,8 @@ async def add_to_watchlist(request: Request, body: dict[str, Any], current_user:
             }
         except DuplicateItemError:
             logger.info(f"Item already on watchlist, updating status to {status}: {media_type}/{tmdb_id}")
-            updated = repo.update_item(
+            updated = await asyncio.to_thread(
+                repo.update_item,
                 current_user.uid,
                 media_type,
                 tmdb_id,
@@ -441,7 +444,8 @@ async def update_watchlist_item(
 
     try:
         repo = request.app.state.watchlist_repo
-        updated = repo.update_item(
+        updated = await asyncio.to_thread(
+            repo.update_item,
             current_user.uid,
             media_type,
             tmdb_id,
@@ -483,7 +487,7 @@ async def remove_from_watchlist(media_type: str, tmdb_id: int, request: Request,
         raise HTTPException(status_code=400, detail="Invalid media_type or tmdb_id")
     try:
         repo = request.app.state.watchlist_repo
-        removed = repo.remove_item(current_user.uid, media_type, tmdb_id)
+        removed = await asyncio.to_thread(repo.remove_item, current_user.uid, media_type, tmdb_id)
         if not removed:
             logger.warning(f"Item not found for removal: {media_type}/{tmdb_id}")
             raise HTTPException(status_code=404, detail="Not found")

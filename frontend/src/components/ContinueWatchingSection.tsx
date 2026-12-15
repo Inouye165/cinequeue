@@ -66,7 +66,7 @@ export function ContinueWatchingSection({ onSelectShow }: Props) {
         {spoiler.continueWatching.map((item) => {
           const policy = spoiler.getEffectivePolicy(item.tmdb_id);
           const showArtwork = canShowTvArtwork(policy, item.progress, item.artwork_protected);
-          const posterUrl = formatPosterUrl(item.poster_url || item.poster_path);
+          const posterUrl = formatPosterUrl(item.poster_url || item.poster_path, "w185");
           const nextEp = item.progress.next_episode;
           const overall = item.progress.overall_progress;
           const isMutating = Boolean(spoiler.mutatingShowIds[item.tmdb_id]);

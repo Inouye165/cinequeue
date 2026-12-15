@@ -1,13 +1,7 @@
-import React, { createContext, useContext, useEffect, useState, useRef } from "react";
-import { initializeApp, getApps, getApp } from "firebase/app";
-import {
-  getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut as firebaseSignOut,
-  Auth as FirebaseAuth
-} from "firebase/auth";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import type { Auth as FirebaseAuth } from "firebase/auth";
 import { api, type UserMe } from "../api";
+import { registerAuthDiagnosticStateGetter } from "../utils/authDiagnosticBridge";
 import {
   startTrace,
   recordEvent,
@@ -112,6 +106,10 @@ async function getFirebaseAuth(): Promise<FirebaseAuth> {
     let app;
     incrementCount("initAttempts");
     recordEvent("firebase_initialization_started", "start");
+    const [{ initializeApp, getApps, getApp }, { getAuth }] = await Promise.all([
+      import("firebase/app"),
+      import("firebase/auth"),
+    ]);
     if (getApps().length === 0) {
       authLog.info("initializeApp: creating new Firebase app");
       app = initializeApp(config);
@@ -124,6 +122,10 @@ async function getFirebaseAuth(): Promise<FirebaseAuth> {
     recordEvent("firebase_initialization_completed", "success");
     
     firebaseAuthInstance = getAuth(app);
+    registerAuthDiagnosticStateGetter(() => ({
+      firebaseUserExists: Boolean(firebaseAuthInstance?.currentUser),
+      authInitializationComplete: Boolean(firebaseAuthInstance),
+    }));
     authLog.info("firebase Auth instance created");
     recordEvent("firebase_auth_instance_ready", "success");
     return firebaseAuthInstance;
@@ -647,7 +649,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     try {
       authLog.info("loginWithGoogle: getting firebase auth instance");
-      const auth = await getFirebaseAuth();
+      const [auth, { GoogleAuthProvider, signInWithPopup }] = await Promise.all([
+        getFirebaseAuth(),
+        import("firebase/auth"),
+      ]);
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: "select_account" });
       
@@ -705,7 +710,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const runLogout = (async () => {
       try {
-        const auth = await getFirebaseAuth();
+        const [auth, { signOut: firebaseSignOut }] = await Promise.all([
+          getFirebaseAuth(),
+          import("firebase/auth"),
+        ]);
         await firebaseSignOut(auth);
         if (seq === authSequenceRef.current) {
           const csrfData = await api.csrf();
@@ -795,13 +803,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const clearError = () => setError(null);
-  const useDeviceWorkspace = () => {
+  const clearError = useCallback(() => setError(null), []);
+  const useDeviceWorkspace = useCallback(() => {
     void logout();
-  };
+  }, [logout]);
 
-  return (
-    <AuthContext.Provider value={{
+  const contextValue = useMemo(
+    () => ({
       localOwnerId,
       useDeviceWorkspace,
       user,
@@ -821,8 +829,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       roleLoading,
       role,
       authorizationReady,
-      sessionReady
-    }}>
+      sessionReady,
+    }),
+    [
+      localOwnerId,
+      useDeviceWorkspace,
+      user,
+      isAdmin,
+      authInitialized,
+      loading,
+      error,
+      profileLoading,
+      profile,
+      roleLoading,
+      role,
+      authorizationReady,
+      sessionReady,
+      firebaseUser,
+      idToken,
+    ]
+  );
+
+  return (
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

@@ -15,8 +15,16 @@ export function AuthDiagnosticsPanel() {
   const [history, setHistory] = useState<AuthTrace[]>([]);
   const [copied, setCopied] = useState(false);
 
-  // Poll for updates every 1000ms in development/debug mode
+  const debugEnabled =
+    (import.meta.env.DEV || isAdmin) &&
+    (import.meta.env.VITE_AUTH_PERFORMANCE_DEBUG === "true" ||
+      (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("debug")));
+
+  // Poll for updates every 1000ms only when debug panel is actually enabled
   useEffect(() => {
+    if (!debugEnabled) {
+      return;
+    }
     const updateData = () => {
       setTrace(getActiveTrace());
       setHistory(getTraceHistory());
@@ -24,12 +32,7 @@ export function AuthDiagnosticsPanel() {
     updateData();
     const interval = setInterval(updateData, 1000);
     return () => clearInterval(interval);
-  }, []);
-
-  const debugEnabled =
-    (import.meta.env.DEV || isAdmin) &&
-    (import.meta.env.VITE_AUTH_PERFORMANCE_DEBUG === "true" ||
-      (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("debug")));
+  }, [debugEnabled]);
 
   if (!debugEnabled) {
     return null;

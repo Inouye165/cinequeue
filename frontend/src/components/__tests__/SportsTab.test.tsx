@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { SportsTab } from "../SportsTab";
@@ -93,7 +93,11 @@ const MOCK_GAMES: SportsGame[] = [
 ];
 
 describe("SportsTab Component", () => {
-  it("prompts user to set up streaming services and teams on first visit (setup_completed = false)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("shows non-blocking quick setup banner on first visit and opens setup dialog when Set Up is clicked", () => {
     const prefs: SportsPreferences = {
       streaming_services: [],
       tracked_teams: [],
@@ -112,12 +116,18 @@ describe("SportsTab Component", () => {
       />
     );
 
+    // Games are visible immediately without a blocking modal
+    expect(screen.getByText("Kansas City Chiefs")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Clicking Set Up opens the setup dialog
+    fireEvent.click(screen.getByRole("button", { name: /^Set Up$/i }));
     expect(
       screen.getByRole("dialog", { name: /Set Up Your Sports & Streaming Services/i })
     ).toBeInTheDocument();
   });
 
-  it("renders movie-format game cards with both team logos, current records, and prominent game time between teams", () => {
+  it("renders scoreboard game cards with both team logos, current records, and game time", () => {
     const prefs: SportsPreferences = {
       streaming_services: ["peacock"],
       tracked_teams: ["nfl_kc"],
@@ -146,7 +156,43 @@ describe("SportsTab Component", () => {
     expect(kickoffPills[0].textContent).toMatch(/\d{1,2}:\d{2}/);
   });
 
-  it("allows adding and deleting streaming services and filtering by My Services vs All Services and My Teams vs All Teams", () => {
+  it("pins tracked teams in YOUR TEAMS TONIGHT section and shows loading skeleton when empty and loading", () => {
+    const prefs: SportsPreferences = {
+      streaming_services: ["peacock"],
+      tracked_teams: ["nba_lal"],
+      show_in_queue: true,
+      setup_completed: true,
+    };
+
+    const { rerender } = render(
+      <SportsTab
+        catalog={DEFAULT_CATALOG}
+        games={[]}
+        preferences={prefs}
+        loading={true}
+        onSavePreferences={vi.fn()}
+        onRefreshSchedule={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole("status", { name: /Loading tonight's games/i })).toBeInTheDocument();
+
+    rerender(
+      <SportsTab
+        catalog={DEFAULT_CATALOG}
+        games={MOCK_GAMES}
+        preferences={prefs}
+        loading={false}
+        onSavePreferences={vi.fn()}
+        onRefreshSchedule={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole("region", { name: /YOUR TEAMS TONIGHT/i })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: /TONIGHT'S SLATE/i })).toBeInTheDocument();
+  });
+
+  it("allows adding and deleting streaming services via manager drawer and filtering by My Services vs All Services and My Teams vs All Teams", () => {
     const handleSave = vi.fn().mockResolvedValue(undefined);
     const prefs: SportsPreferences = {
       streaming_services: ["peacock"],
@@ -181,7 +227,8 @@ describe("SportsTab Component", () => {
     expect(screen.getByText("Los Angeles Lakers")).toBeInTheDocument();
     expect(screen.queryByText("Kansas City Chiefs")).not.toBeInTheDocument();
 
-    // Toggle a streaming service chip (delete Peacock)
+    // Expand Teams & Services manager drawer and toggle Peacock off
+    fireEvent.click(screen.getByRole("button", { name: /Teams & Services/i }));
     const peacockChip = screen.getByRole("button", { name: /✓ Peacock/i });
     fireEvent.click(peacockChip);
     expect(handleSave).toHaveBeenCalledWith({

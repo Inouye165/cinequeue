@@ -301,30 +301,42 @@ async def load_show_metadata_and_seasons(
     include_specials: bool = False,
     required_season: int | None = None,
     refresh_incomplete_summary: bool = False,
+    preloaded_summary: list[dict[str, Any]] | None = None,
+    preloaded_seasons: dict[tuple[int, int], dict[str, Any]] | None = None,
+    allow_tmdb_details: bool = True,
 ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     """Fetch show title, status, and all season episode lists using DB cache first."""
     show_title: str | None = None
     show_status: str | None = None
-    seasons_summary: list[dict[str, Any]] = []
+    seasons_summary: list[dict[str, Any]] = list(preloaded_summary) if preloaded_summary is not None else []
 
-    if repo:
+    if preloaded_summary is None and repo:
         try:
             seasons_summary = await asyncio.to_thread(repo.list_tv_seasons, tmdb_id)
         except Exception as exc:
             logger.warning("Could not read cached TV seasons for %s: %s", tmdb_id, exc)
 
-    if tmdb is not None:
+    existing_nums = {
+        int(s["season_number"])
+        for s in seasons_summary
+        if s.get("season_number") is not None
+    }
+    should_query_tmdb = (
+        tmdb is not None
+        and (
+            allow_tmdb_details
+            or not seasons_summary
+            or refresh_incomplete_summary
+            or (required_season is not None and required_season not in existing_nums)
+        )
+    )
+    if should_query_tmdb and tmdb is not None:
         try:
             details = await tmdb.get_details("tv", tmdb_id)
             show_title = details.get("title") or details.get("name")
             show_status = details.get("status")
             fresh_seasons = episode_service._normalize_seasons(details.get("seasons") or [])
             if fresh_seasons:
-                existing_nums = {
-                    int(s["season_number"])
-                    for s in seasons_summary
-                    if s.get("season_number") is not None
-                }
                 fresh_nums = {int(s["season_number"]) for s in fresh_seasons}
                 needs_refresh = (
                     not seasons_summary
@@ -353,17 +365,31 @@ async def load_show_metadata_and_seasons(
         if include_specials or int(s.get("season_number") or 0) > 0
     ]
 
+    cached_by_key: dict[tuple[int, int], dict[str, Any]] = dict(preloaded_seasons or {})
+    if repo and preloaded_seasons is None:
+        keys_needed = [(tmdb_id, int(s["season_number"])) for s in target_seasons]
+        if keys_needed:
+            try:
+                if hasattr(repo, "get_tv_seasons_batch"):
+                    cached_by_key = await asyncio.to_thread(repo.get_tv_seasons_batch, keys_needed)
+                else:
+                    res = await asyncio.gather(
+                        *(asyncio.to_thread(repo.get_tv_season, tid, s_num) for tid, s_num in keys_needed),
+                        return_exceptions=True,
+                    )
+                    for key, item in zip(keys_needed, res):
+                        if isinstance(item, dict):
+                            cached_by_key[key] = item
+            except Exception as cache_exc:
+                logger.warning("Failed batch reading cached seasons for %s: %s", tmdb_id, cache_exc)
+
     season_sem = asyncio.Semaphore(6)
 
     async def _load_one(s_info: dict[str, Any]) -> dict[str, Any] | None:
         s_num = int(s_info["season_number"])
-        if repo:
-            try:
-                cached = await asyncio.to_thread(repo.get_tv_season, tmdb_id, s_num)
-                if cached:
-                    return cached
-            except Exception as cache_exc:
-                logger.warning("Failed reading cached season %s S%s: %s", tmdb_id, s_num, cache_exc)
+        cached = cached_by_key.get((tmdb_id, s_num))
+        if cached:
+            return cached
         if tmdb is None:
             return None
         try:
@@ -1062,16 +1088,48 @@ async def get_continue_watching(
     user_id: str,
 ) -> list[dict[str, Any]]:
     """Build spoiler-safe Continue Watching items for all tracked TV series of a user."""
-    all_progress = await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+    async def _list_progress_with_eps() -> list[dict[str, Any]]:
+        try:
+            return await asyncio.to_thread(repo.list_tv_series_progress, user_id, include_episodes=True)
+        except TypeError:
+            return await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+
+    all_progress, watchlist_items = await asyncio.gather(
+        _list_progress_with_eps(),
+        asyncio.to_thread(repo.list_items, user_id),
+    )
     if not all_progress:
         return []
 
-    watchlist_items = await asyncio.to_thread(repo.list_items, user_id)
     watchlist_tv = {
         int(item["tmdb_id"]): item
         for item in watchlist_items
         if item.get("media_type") == "tv" and item.get("tmdb_id")
     }
+
+    target_progress = all_progress[:30]
+    active_ids = [
+        int(s["tmdb_id"])
+        for s in target_progress
+        if s.get("tmdb_id") and (s.get("tracking_initialized") or int(s["tmdb_id"]) in watchlist_tv)
+    ]
+
+    preloaded_summaries: dict[int, list[dict[str, Any]]] = {}
+    preloaded_seasons: dict[tuple[int, int], dict[str, Any]] = {}
+    if active_ids:
+        try:
+            if hasattr(repo, "list_tv_seasons_batch"):
+                preloaded_summaries = await asyncio.to_thread(repo.list_tv_seasons_batch, active_ids)
+            season_keys = [
+                (tid, int(s["season_number"]))
+                for tid in active_ids
+                for s in preloaded_summaries.get(tid, [])
+                if int(s.get("season_number") or 0) > 0
+            ]
+            if season_keys and hasattr(repo, "get_tv_seasons_batch"):
+                preloaded_seasons = await asyncio.to_thread(repo.get_tv_seasons_batch, season_keys)
+        except Exception as exc:
+            logger.warning("Failed pre-batching Continue Watching seasons for %s: %s", user_id, exc)
 
     cw_sem = asyncio.Semaphore(5)
 
@@ -1082,10 +1140,25 @@ async def get_continue_watching(
                 wl_item = watchlist_tv.get(tmdb_id)
                 if not series_state.get("tracking_initialized") and not wl_item:
                     return None
-                episode_map = await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
-                show_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
-                    tmdb, repo, tmdb_id, include_specials=False
+                embedded_eps = series_state.get("episodes")
+                episode_map = (
+                    embedded_eps
+                    if isinstance(embedded_eps, dict)
+                    else await asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tmdb_id)
                 )
+                pre_summary = preloaded_summaries.get(tmdb_id)
+                show_title, show_status, seasons_episodes = await load_show_metadata_and_seasons(
+                    tmdb,
+                    repo,
+                    tmdb_id,
+                    include_specials=False,
+                    preloaded_summary=pre_summary if pre_summary else None,
+                    preloaded_seasons=preloaded_seasons if pre_summary else None,
+                    allow_tmdb_details=not bool(pre_summary),
+                )
+                if not show_status and wl_item:
+                    cached_det = wl_item.get("details_cached") or {}
+                    show_status = wl_item.get("show_status") or cached_det.get("status")
                 title = series_state.get("series_title") or show_title or (wl_item or {}).get("title") or f"Show #{tmdb_id}"
                 progress = compute_series_progress(
                     tmdb_id=tmdb_id,
@@ -1123,7 +1196,7 @@ async def get_continue_watching(
                 )
                 return None
 
-    built = await asyncio.gather(*(_build_one(s) for s in all_progress[:30]))
+    built = await asyncio.gather(*(_build_one(s) for s in target_progress))
     items = [b for b in built if b is not None]
     status_priority = {
         "new_episode_available": 0,

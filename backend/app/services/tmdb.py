@@ -41,9 +41,10 @@ class TmdbClient:
         self._client = httpx.AsyncClient(
             base_url=TMDB_BASE_URL,
             params={"api_key": api_key},
-            timeout=20.0,
+            timeout=httpx.Timeout(connect=3.0, read=12.0, write=5.0, pool=5.0),
+            limits=httpx.Limits(keepalive_expiry=60.0, max_connections=40, max_keepalive_connections=20),
         )
-        self._max_cache_size = 512
+        self._max_cache_size = 2048
         self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[Any]] = {}
         self._now_playing_ids: tuple[float, frozenset[int]] | None = None
@@ -112,11 +113,7 @@ class TmdbClient:
             logger.warning("TMDB request error on %s: %s", path, sanitized)
             raise TmdbUpstreamError(502, sanitized) from None
 
-    async def get_person_credits(self, name: str) -> list[dict[str, Any]]:
-        person = await self.search_person(name)
-        if not person or not person.get("id"):
-            return []
-        person_id = person["id"]
+    async def get_person_credits_by_id(self, person_id: int, label: str = "") -> list[dict[str, Any]]:
         cache_key = f"credits:actor:{person_id}"
         cached = self._get_cached(cache_key, 21600.0)
         if cached is not None:
@@ -145,14 +142,16 @@ class TmdbClient:
             self._set_cached(cache_key, filtered)
             return filtered
         except Exception as e:
-            logger.warning(f"Error fetching credits for person '{name}': {e}")
+            logger.warning(f"Error fetching credits for person '{label or person_id}': {e}")
             return []
 
-    async def get_director_credits(self, name: str) -> list[dict[str, Any]]:
+    async def get_person_credits(self, name: str) -> list[dict[str, Any]]:
         person = await self.search_person(name)
         if not person or not person.get("id"):
             return []
-        person_id = person["id"]
+        return await self.get_person_credits_by_id(int(person["id"]), label=name)
+
+    async def get_director_credits_by_id(self, person_id: int, label: str = "") -> list[dict[str, Any]]:
         cache_key = f"credits:director:{person_id}"
         cached = self._get_cached(cache_key, 21600.0)
         if cached is not None:
@@ -176,8 +175,14 @@ class TmdbClient:
             self._set_cached(cache_key, filtered)
             return filtered
         except Exception as e:
-            logger.warning(f"Error fetching director credits for '{name}': {e}")
+            logger.warning(f"Error fetching director credits for '{label or person_id}': {e}")
             return []
+
+    async def get_director_credits(self, name: str) -> list[dict[str, Any]]:
+        person = await self.search_person(name)
+        if not person or not person.get("id"):
+            return []
+        return await self.get_director_credits_by_id(int(person["id"]), label=name)
 
     async def search(self, query: str) -> list[dict[str, Any]]:
         from app.decision_models import get_current_run_context
@@ -203,12 +208,14 @@ class TmdbClient:
 
         # 2. If the query also matches an actor/director (e.g. "Chris Pratt"), include their filmography
         try:
-            if person and (person.get("popularity", 0) > 2.0 or len(person.get("known_for", [])) > 0):
+            if person and person.get("id") and (person.get("popularity", 0) > 2.0 or len(person.get("known_for", [])) > 0):
                 dept = person.get("known_for_department")
+                pid = int(person["id"])
+                pname = person.get("name") or query
                 if dept == "Directing":
-                    person_credits = await self.get_director_credits(person.get("name") or query)
+                    person_credits = await self.get_director_credits_by_id(pid, label=pname)
                 else:
-                    person_credits = await self.get_person_credits(person.get("name") or query)
+                    person_credits = await self.get_person_credits_by_id(pid, label=pname)
 
                 seen_keys = {f"{item['media_type']}:{item['id']}" for item in results}
                 for item in person_credits[:12]:
@@ -840,6 +847,10 @@ class TmdbClient:
         return res
 
     async def get_videos(self, media_type: str, tmdb_id: int) -> list[dict[str, Any]]:
+        cache_key = f"videos:{media_type}:{tmdb_id}"
+        cached = self._get_cached(cache_key, 21600.0)
+        if cached is not None:
+            return cached
         try:
             data = await self._get(f"/{media_type}/{tmdb_id}/videos")
             results = data.get("results", [])
@@ -856,6 +867,7 @@ class TmdbClient:
                             "name": v.get("name"),
                         }
                     )
+            self._set_cached(cache_key, official_trailers)
             return official_trailers
         except Exception:
             return []
@@ -870,6 +882,10 @@ class TmdbClient:
         return tmdb_id in ids_set
 
     async def get_reviews(self, media_type: str, tmdb_id: int) -> list[dict[str, Any]]:
+        cache_key = f"reviews:{media_type}:{tmdb_id}"
+        cached = self._get_cached(cache_key, 7200.0)
+        if cached is not None:
+            return cached
         data = await self._get(f"/{media_type}/{tmdb_id}/reviews")
         reviews = []
         for review in data.get("results", [])[:8]:
@@ -882,10 +898,15 @@ class TmdbClient:
                     "created_at": review.get("created_at"),
                 }
             )
+        self._set_cached(cache_key, reviews)
         return reviews
 
     async def get_release_info(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
         if media_type == "movie":
+            cache_key = f"release_info:movie:{tmdb_id}"
+            cached = self._get_cached(cache_key, 21600.0)
+            if cached is not None:
+                return cached
             data = await self._get(f"/movie/{tmdb_id}/release_dates")
             theatrical = None
             digital = None
@@ -899,12 +920,14 @@ class TmdbClient:
                         theatrical = date_value
                     if release_type in {4, 5} and not digital:
                         digital = date_value
-            return {
+            res = {
                 "theatrical": theatrical,
                 "digital": digital,
                 "theatrical_days_away": days_until(theatrical),
                 "digital_days_away": days_until(digital),
             }
+            self._set_cached(cache_key, res)
+            return res
         data = await self.get_details("tv", tmdb_id)
         next_episode = data.get("next_episode_to_air")
         last_episode = data.get("last_episode_to_air")
@@ -965,7 +988,7 @@ _NEWS_HTTP_CLIENT: httpx.AsyncClient | None = None
 def _get_news_http_client() -> httpx.AsyncClient:
     global _NEWS_HTTP_CLIENT
     if _NEWS_HTTP_CLIENT is None or _NEWS_HTTP_CLIENT.is_closed:
-        _NEWS_HTTP_CLIENT = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+        _NEWS_HTTP_CLIENT = httpx.AsyncClient(timeout=2.5, follow_redirects=False)
     return _NEWS_HTTP_CLIENT
 
 
@@ -999,7 +1022,7 @@ async def fetch_news(title: str, limit: int = 6) -> list[dict[str, Any]]:
         client = _get_news_http_client()
         feed = await client.get(url)
         feed.raise_for_status()
-        parsed = feedparser.parse(feed.text)
+        parsed = await asyncio.to_thread(feedparser.parse, feed.text)
         articles = []
         for entry in parsed.entries[:limit]:
             articles.append(

@@ -1,9 +1,7 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { liveQuery } from "dexie";
 import { api } from "../api";
 import { AgentLoginBriefing } from "../components/AgentLoginBriefing";
-import { AgentModal } from "../components/AgentModal";
-import { DetailModal } from "../components/DetailModal";
 import { MediaCard } from "../components/MediaCard";
 import { MediaCardSkeleton } from "../components/MediaCardSkeleton";
 import { SearchHeader } from "../components/SearchHeader";
@@ -16,10 +14,19 @@ import { ContinueWatchingSection } from "../components/ContinueWatchingSection";
 import { SpoilerSafeArtwork } from "../components/SpoilerSafeArtwork";
 import { canShowTvArtwork } from "../utils/spoilerPolicy";
 import { StarRating } from "../components/StarRating";
-import { BatchRateModal } from "../components/BatchRateModal";
-import { SportsTab, SportsGameCard, SportsSetupModal } from "../components/SportsTab";
-import { SportsGameDetailModal } from "../components/SportsGameDetailModal";
-import { movieService, normalizePosterPath } from "../services/movieService";
+import { toLocalDateKey } from "../services/sportsService";
+
+const AgentModal = lazy(() => import("../components/AgentModal").then((m) => ({ default: m.AgentModal })));
+const DetailModal = lazy(() => import("../components/DetailModal").then((m) => ({ default: m.DetailModal })));
+const BatchRateModal = lazy(() => import("../components/BatchRateModal").then((m) => ({ default: m.BatchRateModal })));
+const SportsTab = lazy(() => import("../components/SportsTab").then((m) => ({ default: m.SportsTab })));
+const SportsSetupModal = lazy(() =>
+  import("../components/SportsTab").then((m) => ({ default: m.SportsSetupModal }))
+);
+const SportsGameDetailModal = lazy(() =>
+  import("../components/SportsGameDetailModal").then((m) => ({ default: m.SportsGameDetailModal }))
+);
+import { localMovieToRatedMovie, localMovieToWatchlistItem, movieService, normalizePosterPath } from "../services/movieService";
 import { db } from "../db/cinequeueDb";
 import { DEFAULT_CATALOG, sportsService } from "../services/sportsService";
 import { syncService } from "../services/syncService";
@@ -103,6 +110,11 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
   const detailAbortRef = useRef<AbortController | null>(null);
   const ownerIdRef = useRef(ownerId);
   ownerIdRef.current = ownerId;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const immediateSearchRef = useRef(false);
   const sportsRequestIdRef = useRef(0);
 
   const closeDetails = useCallback(() => {
@@ -142,14 +154,17 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
 
   const reloadFromDb = useCallback(async () => {
     const targetOwner = ownerId;
-    const [localWatch, localRatings, localSportsPrefs] = await Promise.all([
-      movieService.getWatchlistForOwner(targetOwner),
-      movieService.getRatingsForOwner(targetOwner),
+    const [allMovies, localSportsPrefs] = await Promise.all([
+      movieService.getMoviesForOwner(targetOwner),
       sportsService.getLocalPreferences(targetOwner),
     ]);
     if (ownerIdRef.current !== targetOwner) return;
-    setWatchlist(localWatch);
-    setRatedMovies(localRatings);
+    setWatchlist(allMovies.map(localMovieToWatchlistItem));
+    setRatedMovies(
+      allMovies
+        .filter((m) => typeof m.rating === "number" && m.rating > 0)
+        .map(localMovieToRatedMovie)
+    );
     setSportsPrefs(localSportsPrefs);
   }, [ownerId]);
 
@@ -159,16 +174,15 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     setSportsLoading(true);
     try {
       const isCloudAuth = Boolean(user);
-      const prefs = isCloudAuth
-        ? await sportsService.syncPreferencesFromServer(targetOwner)
-        : await sportsService.getLocalPreferences(targetOwner);
-      if (reqId !== sportsRequestIdRef.current || ownerIdRef.current !== targetOwner) return;
-      setSportsPrefs(prefs);
-      const [cat, sched] = await Promise.all([
+      const [prefs, cat, sched] = await Promise.all([
+        isCloudAuth
+          ? sportsService.syncPreferencesFromServer(targetOwner)
+          : sportsService.getLocalPreferences(targetOwner),
         sportsService.getCatalog(isCloudAuth),
         sportsService.getSchedule(undefined, forceRefresh, isCloudAuth, targetOwner),
       ]);
       if (reqId !== sportsRequestIdRef.current || ownerIdRef.current !== targetOwner) return;
+      setSportsPrefs(prefs);
       setSportsCatalog(cat);
       setSportsGames(sched);
     } catch (err) {
@@ -180,9 +194,34 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }
   }, [ownerId, user]);
 
+  const refreshSportsScheduleOnly = useCallback(async (forceRefresh = false) => {
+    const reqId = ++sportsRequestIdRef.current;
+    const targetOwner = ownerId;
+    setSportsLoading(true);
+    try {
+      const isCloudAuth = Boolean(user);
+      const sched = await sportsService.getSchedule(undefined, forceRefresh, isCloudAuth, targetOwner);
+      if (reqId !== sportsRequestIdRef.current || ownerIdRef.current !== targetOwner) return;
+      setSportsGames(sched);
+    } catch (err) {
+      console.warn("Could not refresh sports schedule:", err);
+    } finally {
+      if (reqId === sportsRequestIdRef.current) {
+        setSportsLoading(false);
+      }
+    }
+  }, [ownerId, user]);
+
   useEffect(() => {
     void loadSportsData(false);
   }, [loadSportsData]);
+
+  useEffect(() => {
+    if (tab !== "sports") return;
+    if (sportsService.isScheduleStale(ownerId, 60_000)) {
+      void refreshSportsScheduleOnly(false);
+    }
+  }, [tab, ownerId, refreshSportsScheduleOnly]);
 
   const handleSaveSportsPrefs = useCallback(
     async (
@@ -196,15 +235,25 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     [ownerId, user]
   );
 
+  const prevOwnerEffectRef = useRef<string | null>(ownerId);
   useEffect(() => {
     syncService.setWorkspaceOwner(ownerId);
-    setWatchlist(movieService.getInstantWatchlist(ownerId));
-    setRatedMovies(movieService.getInstantRatings(ownerId));
-    setSportsPrefs(sportsService.getInstantPreferences(ownerId));
-    const subscription = liveQuery(() => Promise.all([
-      movieService.getWatchlistForOwner(ownerId), movieService.getRatingsForOwner(ownerId),
-    ])).subscribe({
-      next: ([localWatch, localRatings]) => { setWatchlist(localWatch); setRatedMovies(localRatings); },
+    if (prevOwnerEffectRef.current !== ownerId) {
+      prevOwnerEffectRef.current = ownerId;
+      setWatchlist(movieService.getInstantWatchlist(ownerId));
+      setRatedMovies(movieService.getInstantRatings(ownerId));
+      setSportsPrefs(sportsService.getInstantPreferences(ownerId));
+      setSportsGames(sportsService.getInstantSchedule(ownerId));
+    }
+    const subscription = liveQuery(() => movieService.getMoviesForOwner(ownerId)).subscribe({
+      next: (allMovies) => {
+        setWatchlist(allMovies.map(localMovieToWatchlistItem));
+        setRatedMovies(
+          allMovies
+            .filter((m) => typeof m.rating === "number" && m.rating > 0)
+            .map(localMovieToRatedMovie)
+        );
+      },
       error: (err) => setError(`Device storage unavailable: ${String(err)}`),
     });
     return () => subscription.unsubscribe();
@@ -220,16 +269,6 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }
   }, [user, ownerId, reloadFromDb]);
 
-  const loadRatedMovies = useCallback(async () => {
-    try {
-      if (user && navigator.onLine) await syncService.triggerSync(ownerId);
-      await reloadFromDb();
-    } catch (err) {
-      console.error("Failed to load ratings from server:", err);
-      await reloadFromDb();
-    }
-  }, [user, ownerId, reloadFromDb]);
-
   // The provider owns cloud startup; local mutations wake the shared worker.
   const userUid = user?.uid ?? null;
   useEffect(() => {
@@ -240,24 +279,19 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
 
   useEffect(() => {
     if (!user || tab !== "rated") return;
-    let active = true;
-    setLoading(true);
-    loadRatedMovies().finally(() => {
-      if (active) setLoading(false);
-    });
-    return () => {
-      active = false;
-      // Leaving the tab mid-load must not strand the skeleton on the next tab.
-      setLoading(false);
-    };
-  }, [tab, user, loadRatedMovies]);
+    if (navigator.onLine) {
+      void syncService.triggerSync(ownerId);
+    }
+  }, [tab, user, ownerId]);
 
-  // Auto-enrich TV series in watchlist with seasons/next_season if missing from offline storage
+  // Auto-enrich TV series in active queue/to-watch with seasons/next_season if missing from offline storage
   useEffect(() => {
     if (!user || !navigator.onLine || !watchlist.length) return;
     const tvShowsNeedingEnrichment = watchlist.filter((item) => {
       const tmdbId = item.tmdb_id ?? item.id;
+      const isActiveStatus = !item.is_owned && (!item.status || item.status === "queue" || item.status === "to_watch" || item.status === "following");
       return (
+        isActiveStatus &&
         item.media_type === "tv" &&
         !enrichedShows.current.has(`${ownerId}:${tmdbId}`) &&
         !item.next_season &&
@@ -268,39 +302,40 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
 
     let active = true;
     const enrichTvShows = async () => {
-      let anyEnriched = false;
-      for (const item of tvShowsNeedingEnrichment) {
-        if (!active) break;
-        const tmdbId = item.tmdb_id ?? item.id;
-        if (!tmdbId) continue;
-        const enrichKey = `${ownerId}:${tmdbId}`;
-        enrichedShows.current.add(enrichKey);
-        try {
-          const details = await api.details("tv", tmdbId);
-          if (!active) break;
-          await movieService.cacheDetails(ownerId, details);
-          anyEnriched = true;
-        } catch (err) {
-          enrichedShows.current.delete(enrichKey);
-          console.warn(`Could not enrich TV show ${item.title}:`, err);
+      const queue = [...tvShowsNeedingEnrichment];
+      const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (active && queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          const tmdbId = item.tmdb_id ?? item.id;
+          if (!tmdbId) continue;
+          const enrichKey = `${ownerId}:${tmdbId}`;
+          if (enrichedShows.current.has(enrichKey)) continue;
+          enrichedShows.current.add(enrichKey);
+          try {
+            const details = await api.details("tv", tmdbId);
+            if (!active) break;
+            await movieService.cacheDetails(ownerId, details);
+          } catch (err) {
+            enrichedShows.current.delete(enrichKey);
+            console.warn(`Could not enrich TV show ${item.title}:`, err);
+          }
         }
-      }
-      if (active && anyEnriched) {
-        await reloadFromDb();
-      }
+      });
+      await Promise.all(workers);
     };
 
     void enrichTvShows();
     return () => {
       active = false;
     };
-  }, [user, watchlist, ownerId, reloadFromDb]);
+  }, [user, watchlist, ownerId]);
 
 
-  const handleSetQuery = (q: string) => {
+  const handleSetQuery = useCallback((q: string) => {
     setQuery(q);
     setSearchFilters((prev) => ({ ...prev, query: q }));
-  };
+  }, []);
 
   const handleUpdateFilters = (newFilters: SearchFilterState) => {
     setSearchFilters(newFilters);
@@ -417,9 +452,15 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     };
 
     if (tab === "search") {
-      searchTimer = window.setTimeout(() => {
+      if (immediateSearchRef.current) {
+        immediateSearchRef.current = false;
+        setLoading(true);
         void fetchRemoteData();
-      }, 280);
+      } else {
+        searchTimer = window.setTimeout(() => {
+          void fetchRemoteData();
+        }, 280);
+      }
     } else {
       void fetchRemoteData();
     }
@@ -453,32 +494,63 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }
   }, [selected, selectedType, selectedPolicyActive, selectedCompleted, user, ownerId]);
 
-  const handleSearch = (event: FormEvent) => {
-    event.preventDefault();
-    const hasContent = Boolean(
-      query.trim() ||
-      searchFilters.actors.length > 0 ||
-      searchFilters.director.trim() ||
-      searchFilters.yearType !== "any" ||
-      searchFilters.mediaType !== "all"
-    );
-    if (!hasContent) return;
-    setTab("search");
-  };
+  const handleSearch = useCallback(
+    (event: FormEvent, submittedQuery?: string) => {
+      event.preventDefault();
+      const effectiveQuery = submittedQuery !== undefined ? submittedQuery : query;
+      if (submittedQuery !== undefined && submittedQuery !== query) {
+        setQuery(submittedQuery);
+        setSearchFilters((prev) => ({ ...prev, query: submittedQuery }));
+      }
+      const hasContent = Boolean(
+        effectiveQuery.trim() ||
+        searchFilters.actors.length > 0 ||
+        searchFilters.director.trim() ||
+        searchFilters.yearType !== "any" ||
+        searchFilters.mediaType !== "all"
+      );
+      if (!hasContent) return;
+      immediateSearchRef.current = true;
+      setLoading(true);
+      setTab("search");
+    },
+    [query, searchFilters]
+  );
 
-
-  const openDetails = async (item: MediaItem) => {
+  const openDetails = useCallback(async (item: MediaItem) => {
     setError(null);
     const reqId = ++detailRequestIdRef.current;
     detailAbortRef.current?.abort();
     const controller = new AbortController();
     detailAbortRef.current = controller;
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
+    const isOnlineCloud = Boolean(user && navigator.onLine);
+    if (isOnlineCloud) {
+      setSelected({
+        id: tmdbId,
+        media_type: item.media_type,
+        title: item.title,
+        overview: item.overview || "",
+        poster_url: item.poster_url ?? null,
+        poster_path: (item as WatchlistItem).poster_path ?? null,
+        backdrop_url: item.backdrop_url ?? null,
+        release_date: item.release_date ?? null,
+        vote_average: item.vote_average ?? undefined,
+        genres: [],
+        watch_providers: item.watch_providers ?? { categories: { streaming: [], free: [], rent: [], buy: [] } },
+        reviews: [],
+        release_info: (item.release_info as Record<string, unknown> | undefined) ?? {},
+        news: [],
+        trailers: [],
+        artwork_protected: item.artwork_protected,
+        overview_protected: item.overview_protected,
+      });
+    }
     try {
       const cached = await movieService.getCachedDetails(ownerId, item.media_type, tmdbId);
       if (detailRequestIdRef.current !== reqId || controller.signal.aborted) return;
       if (cached) setSelected(cached);
-      if (!user || !navigator.onLine) {
+      if (!isOnlineCloud) {
         if (!cached) setError("Details have not been saved on this device.");
         return;
       }
@@ -494,45 +566,7 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         setError(`Could not refresh details; saved details remain available. ${err instanceof Error ? err.message : ""}`);
       }
     }
-  };
-
-  const addToWatchlist = async (item: MediaItem) => {
-    try {
-      await movieService.saveMovie(
-        {
-          tmdbId: item.id,
-          mediaType: item.media_type,
-          title: item.title,
-          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url),
-          releaseDate: item.release_date ?? undefined,
-          status: "queue",
-          details: selected?.id === item.id ? selected : undefined,
-        },
-        ownerId
-      );
-      await reloadFromDb();
-      setQuery("");
-      setTab("watchlist");
-      closeDetails();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not add to queue");
-    }
-  };
-
-  const removeFromWatchlist = async (item: MediaItem) => {
-    const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
-    const itemId = `${item.media_type}_${tmdbId}`;
-    try {
-      await movieService.deleteMovie(itemId, tmdbId, item.media_type, ownerId);
-      await reloadFromDb();
-      const selectedTmdbId = selected ? ("tmdb_id" in selected ? (selected as WatchlistItem).tmdb_id : selected.id) : null;
-      if (selected && (selectedTmdbId === tmdbId || selected.id === item.id)) {
-        closeDetails();
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not remove from watchlist");
-    }
-  };
+  }, [ownerId, user]);
 
   const showStatusToast = useCallback((message: string, targetTab?: TabType) => {
     if (toastTimerRef.current !== null) {
@@ -545,6 +579,50 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }, 3200);
   }, []);
 
+  const addToWatchlist = useCallback(async (item: MediaItem) => {
+    const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
+    const currSelected = selectedRef.current;
+    try {
+      await movieService.saveMovie(
+        {
+          tmdbId,
+          mediaType: item.media_type,
+          title: item.title,
+          posterPath: item.artwork_protected ? undefined : normalizePosterPath(item.poster_url || (item as WatchlistItem).poster_path),
+          releaseDate: item.release_date ?? undefined,
+          overview: item.overview_protected ? undefined : (item.overview ?? undefined),
+          status: "queue",
+          details: currSelected?.id === tmdbId ? currSelected : undefined,
+        },
+        ownerId
+      );
+      if (tabRef.current === "search") {
+        showStatusToast(`Added "${item.title}" to My Queue`, "watchlist");
+      } else {
+        setQuery("");
+        setTab("watchlist");
+      }
+      closeDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add to queue");
+    }
+  }, [ownerId, closeDetails, showStatusToast]);
+
+  const removeFromWatchlist = useCallback(async (item: MediaItem) => {
+    const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
+    const itemId = `${item.media_type}_${tmdbId}`;
+    try {
+      await movieService.deleteMovie(itemId, tmdbId, item.media_type, ownerId);
+      const currSelected = selectedRef.current;
+      const selectedTmdbId = currSelected ? ("tmdb_id" in currSelected ? (currSelected as WatchlistItem).tmdb_id : currSelected.id) : null;
+      if (currSelected && (selectedTmdbId === tmdbId || currSelected.id === item.id)) {
+        closeDetails();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove from watchlist");
+    }
+  }, [ownerId, closeDetails]);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
@@ -553,8 +631,9 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     };
   }, []);
 
-  const moveToWatch = async (item: MediaItem) => {
+  const moveToWatch = useCallback(async (item: MediaItem) => {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
+    const currSelected = selectedRef.current;
     try {
       await movieService.saveMovie(
         {
@@ -566,18 +645,17 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
           overview: item.overview_protected ? undefined : (item.overview ?? undefined),
           status: "to_watch",
           isOwned: false,
-          details: selected?.id === item.id ? selected : undefined,
+          details: currSelected?.id === tmdbId ? currSelected : undefined,
         },
         ownerId
       );
-      await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to To Watch`, "to-watch");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to To Watch");
     }
-  };
+  }, [ownerId, showStatusToast]);
 
-  const moveToFollowing = async (item: MediaItem) => {
+  const moveToFollowing = useCallback(async (item: MediaItem) => {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
     try {
       await movieService.saveMovie(
@@ -593,14 +671,13 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         },
         ownerId
       );
-      await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to Monitoring`, "following");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to following");
     }
-  };
+  }, [ownerId, showStatusToast]);
 
-  const moveToQueue = async (item: MediaItem) => {
+  const moveToQueue = useCallback(async (item: MediaItem) => {
     const tmdbId = "tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id;
     try {
       await movieService.saveMovie(
@@ -616,12 +693,20 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         },
         ownerId
       );
-      await reloadFromDb();
       showStatusToast(`Moved "${item.title}" to My Queue`, "watchlist");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move to queue");
     }
-  };
+  }, [ownerId, showStatusToast]);
+
+  const handleDragStartCard = useCallback((dragItem: MediaItem) => {
+    setDraggedItem(dragItem);
+  }, []);
+
+  const handleDragEndCard = useCallback(() => {
+    setDraggedItem(null);
+    setDragOverDockTab(null);
+  }, []);
 
   const handleDropItemOnTab = useCallback(
     async (targetTab: TabType, event?: React.DragEvent) => {
@@ -889,24 +974,22 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     [handleSaveSportsPrefs]
   );
 
-  const queueSportsGames = useMemo(() => {
+  const tonightTrackedGames = useMemo(() => {
     if (!sportsPrefs.show_in_queue || !sportsPrefs.tracked_teams.length) return [];
     if (activeQueueFilter === "tv" || activeQueueFilter === "movies") return [];
+    const todayKey = toLocalDateKey(new Date());
     return sportsGames
       .filter((g) => {
         if (g.is_completed) return false;
         const isTracked = trackedTeamsSet.has(g.home_team.id) || trackedTeamsSet.has(g.away_team.id);
         if (!isTracked) return false;
-        // Only show games in My Queue that the user can actually watch on their streaming services
-        const isWatchable =
-          g.streaming_service_ids.some((id) => userServicesSet.has(id)) ||
-          g.streaming_services.some((s) => userServicesSet.has(s.id));
-        if (!isWatchable) return false;
         if (activeQueueFilter === "available") return g.is_live;
-        return true;
+        if (g.is_live) return true;
+        const dt = new Date(g.start_time);
+        return isNaN(dt.getTime()) || toLocalDateKey(dt) === todayKey;
       })
       .slice(0, 6);
-  }, [sportsPrefs.show_in_queue, sportsPrefs.tracked_teams, sportsGames, activeQueueFilter, trackedTeamsSet, userServicesSet]);
+  }, [sportsPrefs.show_in_queue, sportsPrefs.tracked_teams, sportsGames, activeQueueFilter, trackedTeamsSet]);
 
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [agentModalTab, setAgentModalTab] = useState<"chat" | "settings" | "logs">("chat");
@@ -976,6 +1059,7 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         query={query}
         setQuery={handleSetQuery}
         onSubmit={handleSearch}
+        isSearchTab={tab === "search"}
         filters={searchFilters}
         onUpdateFilters={handleUpdateFilters}
         onResetFilters={handleResetFilters}
@@ -1031,28 +1115,35 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         />
       </div>
 
-      {user && <AgentModal
-        ownerId={ownerId}
-        isOpen={agentModalOpen}
-        initialTab={agentModalTab}
-        onClose={() => setAgentModalOpen(false)}
-        onWatchlistUpdated={(source) => {
-          if (source === "server") {
-            void loadWatchlist();
-          } else {
-            void reloadFromDb();
-          }
-        }}
-      />}
+      {user && agentModalOpen && (
+        <Suspense fallback={null}>
+          <AgentModal
+            ownerId={ownerId}
+            isOpen={agentModalOpen}
+            initialTab={agentModalTab}
+            onClose={() => setAgentModalOpen(false)}
+            onWatchlistUpdated={(source) => {
+              if (source === "server") {
+                void loadWatchlist();
+              } else {
+                void reloadFromDb();
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-
-      <BatchRateModal
-        ownerId={ownerId}
-        isOpen={isBatchRateModalOpen}
-        onClose={() => setIsBatchRateModalOpen(false)}
-        onRatingsAdded={() => void reloadFromDb()}
-        isCloudActive={Boolean(user && sessionReady)}
-      />
+      {isBatchRateModalOpen && (
+        <Suspense fallback={null}>
+          <BatchRateModal
+            ownerId={ownerId}
+            isOpen={isBatchRateModalOpen}
+            onClose={() => setIsBatchRateModalOpen(false)}
+            onRatingsAdded={() => void reloadFromDb()}
+            isCloudActive={Boolean(user && sessionReady)}
+          />
+        </Suspense>
+      )}
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "12px" }}>
         <h2 className="section-title" style={{ margin: 0 }}>{sectionTitle}</h2>
@@ -1115,22 +1206,92 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         )}
       </div>
 
+      {tab === "watchlist" && (activeQueueFilter === "all" || activeQueueFilter === "sports") && tonightTrackedGames.length > 0 && (
+        <section className="queue-tonight-sports-strip" aria-label="Your teams playing tonight">
+          <div className="queue-tonight-sports-header">
+            <span className="queue-tonight-sports-title">🏈🏀 On Tonight</span>
+            <button
+              type="button"
+              className="queue-tonight-sports-all-btn"
+              onClick={() => setTab("sports")}
+            >
+              All Sports →
+            </button>
+          </div>
+          <div className="queue-tonight-sports-rail">
+            {tonightTrackedGames.map((game) => {
+              const matchingServices = game.streaming_services.filter((s) => userServicesSet.has(s.id));
+              const isWatchable = matchingServices.length > 0;
+              const dt = new Date(game.start_time);
+              const timeLabel = game.is_live
+                ? `● ${game.status_detail || "LIVE"}`
+                : isNaN(dt.getTime())
+                ? game.status_detail || "Tonight"
+                : dt.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+              const channelText = isWatchable
+                ? `✓ Watch on ${matchingServices.map((s) => s.short_name).join(", ")}`
+                : game.broadcasts.length > 0
+                ? `📺 ${game.broadcasts.slice(0, 2).join(" / ")}`
+                : game.streaming_services[0]?.short_name
+                ? `📺 ${game.streaming_services[0].short_name}`
+                : game.league;
+              const awayScore =
+                game.is_live && game.away_team.score !== null && game.away_team.score !== undefined
+                  ? String(typeof game.away_team.score === "object" ? (game.away_team.score as any).displayValue ?? "" : game.away_team.score)
+                  : null;
+              const homeScore =
+                game.is_live && game.home_team.score !== null && game.home_team.score !== undefined
+                  ? String(typeof game.home_team.score === "object" ? (game.home_team.score as any).displayValue ?? "" : game.home_team.score)
+                  : null;
+              return (
+                <button
+                  key={`tonight_${game.id}`}
+                  type="button"
+                  className={`queue-tonight-game-chip ${game.is_live ? "is-live" : ""} ${isWatchable ? "is-watchable" : ""}`}
+                  onClick={() => setSelectedSportsGameId(game.id)}
+                >
+                  <div className="queue-tonight-chip-top">
+                    <span className={`queue-tonight-time ${game.is_live ? "is-live" : ""}`}>{timeLabel}</span>
+                    <span className={`queue-tonight-channel ${isWatchable ? "is-watchable" : ""}`}>{channelText}</span>
+                  </div>
+                  <div className="queue-tonight-chip-matchup">
+                    <span className="queue-tonight-team">
+                      {game.away_team.logo ? <img src={game.away_team.logo} alt="" className="sports-mini-logo" /> : null}
+                      <strong>{game.away_team.abbr}</strong>
+                      {awayScore !== null ? <span className="queue-tonight-score">{awayScore}</span> : null}
+                    </span>
+                    <span className="queue-tonight-at">@</span>
+                    <span className="queue-tonight-team">
+                      {game.home_team.logo ? <img src={game.home_team.logo} alt="" className="sports-mini-logo" /> : null}
+                      <strong>{game.home_team.abbr}</strong>
+                      {homeScore !== null ? <span className="queue-tonight-score">{homeScore}</span> : null}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {tab === "watchlist" && (activeQueueFilter === "all" || activeQueueFilter === "tv") && (
         <ContinueWatchingSection onSelectShow={(item) => void openDetails(item)} />
       )}
 
       {tab === "sports" ? (
-        <SportsTab
-          catalog={sportsCatalog}
-          games={sportsGames}
-          preferences={sportsPrefs}
-          loading={sportsLoading}
-          onSavePreferences={handleSaveSportsPrefs}
-          onRefreshSchedule={() => loadSportsData(true)}
-          isSetupModalOpen={isSportsSetupModalOpen}
-          onSelectGame={(g) => setSelectedSportsGameId(g.id)}
-          onSetSetupModalOpen={setIsSportsSetupModalOpen}
-        />
+        <Suspense fallback={<MediaCardSkeleton count={4} />}>
+          <SportsTab
+            catalog={sportsCatalog}
+            games={sportsGames}
+            preferences={sportsPrefs}
+            loading={sportsLoading}
+            onSavePreferences={handleSaveSportsPrefs}
+            onRefreshSchedule={() => refreshSportsScheduleOnly(true)}
+            isSetupModalOpen={isSportsSetupModalOpen}
+            onSelectGame={(g) => setSelectedSportsGameId(g.id)}
+            onSetSetupModalOpen={setIsSportsSetupModalOpen}
+          />
+        </Suspense>
       ) : loading ? (
         <MediaCardSkeleton count={6} />
       ) : tab === "rated" ? (
@@ -1155,14 +1316,14 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
               return (
                 <div key={`${movie.media_type}:${movie.tmdb_id}`} className="media-card rated-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                   <div
-                    className="poster-wrapper"
+                    className="poster-wrap"
                     onClick={() => void openDetails({ id: movie.tmdb_id, media_type: movie.media_type, title: movie.title })}
                     style={{ cursor: "pointer" }}
                   >
                     {isTvRated && !showRatedPoster ? (
                       <SpoilerSafeArtwork variant="poster" label={movie.title} />
                     ) : posterUrl ? (
-                      <img src={posterUrl} alt={movie.title} className="poster-img" />
+                      <img src={posterUrl} alt={movie.title} className="poster-img" loading="lazy" decoding="async" />
                     ) : (
                       <div className="poster-fallback">
                         <span>{movie.title}</span>
@@ -1234,34 +1395,9 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
             You haven't rated any movies yet. Rate movies when searching, in your Queue, or ask the AI agent to quiz you!
           </div>
         )
-      ) : items.length || (tab === "watchlist" && queueSportsGames.length > 0) ? (
+      ) : items.length ? (
         <div className="media-grid">
-          {tab === "watchlist" &&
-            queueSportsGames.map((game) => (
-              <SportsGameCard
-                key={`queue_${game.id}`}
-                game={game}
-                userServices={userServicesSet}
-                trackedTeams={trackedTeamsSet}
-                compactQueueMode={true}
-                onSelectGame={(g) => setSelectedSportsGameId(g.id)}
-                onOpenSportsTab={() => setTab("sports")}
-                onOpenSetupModal={() => setIsSportsSetupModalOpen(true)}
-                onToggleService={(serviceId) => void handleToggleStreamingService(serviceId)}
-                onToggleTrackTeam={(teamId) => {
-                  void handleSaveSportsPrefs((curr) => {
-                    const next = new Set(curr.tracked_teams);
-                    if (next.has(teamId)) next.delete(teamId);
-                    else next.add(teamId);
-                    return {
-                      tracked_teams: Array.from(next),
-                      setup_completed: true,
-                    };
-                  });
-                }}
-              />
-            ))}
-          {items.map((item) => {
+          {items.map((item, idx) => {
             const key = `${item.media_type}:${"tmdb_id" in item ? (item as WatchlistItem).tmdb_id : item.id}`;
             const isOwned = libraryKeys.has(key);
             const isOnQueue = queueKeys.has(key);
@@ -1274,6 +1410,7 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
               <MediaCard
                 key={key}
                 item={cardItem}
+                eager={idx < 6}
                 onOpen={openDetails}
                 onAdd={addToWatchlist}
                 onRemove={removeFromWatchlist}
@@ -1289,23 +1426,17 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
                 onMoveToFollowing={moveToFollowing}
                 onMoveToQueue={moveToQueue}
                 userServices={userServicesSet}
-                onDragStartItem={isOwned ? undefined : (dragItem) => setDraggedItem(dragItem)}
-                onDragEndItem={() => {
-                  setDraggedItem(null);
-                  setDragOverDockTab(null);
-                }}
+                onDragStartItem={isOwned ? undefined : handleDragStartCard}
+                onDragEndItem={isOwned ? undefined : handleDragEndCard}
               />
             );
           })}
         </div>
-      ) : (
+      ) : tab === "watchlist" && activeQueueFilter === "sports" && tonightTrackedGames.length > 0 ? null : (
         <div className="empty-state">
           {tab === "watchlist" && activeQueueFilter === "sports" ? (
             <div>
-              <p>
-                No upcoming games for your tracked teams match your current streaming services (
-                {sportsPrefs.streaming_services.length} selected).
-              </p>
+              <p>No live or tonight games for your tracked teams right now.</p>
               <div style={{ display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap", marginTop: "10px" }}>
                 <button
                   type="button"
@@ -1343,36 +1474,41 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
       )}
 
       {tab !== "sports" && isSportsSetupModalOpen && (
-        <SportsSetupModal
-          isOpen={isSportsSetupModalOpen}
-          catalog={sportsCatalog}
-          preferences={sportsPrefs}
-          onSavePreferences={handleSaveSportsPrefs}
-          onClose={() => setIsSportsSetupModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <SportsSetupModal
+            isOpen={isSportsSetupModalOpen}
+            catalog={sportsCatalog}
+            preferences={sportsPrefs}
+            onSavePreferences={handleSaveSportsPrefs}
+            onClose={() => setIsSportsSetupModalOpen(false)}
+          />
+        </Suspense>
       )}
 
-      <SportsGameDetailModal
-        game={selectedSportsGameId ? sportsGames.find((g) => g.id === selectedSportsGameId) ?? null : null}
-        onClose={() => setSelectedSportsGameId(null)}
-        userServices={userServicesSet}
-        trackedTeams={trackedTeamsSet}
-        onToggleService={(serviceId) => void handleToggleStreamingService(serviceId)}
-        onToggleTrackTeam={(teamId) => {
-          void handleSaveSportsPrefs((curr) => {
-            const next = new Set(curr.tracked_teams);
-            if (next.has(teamId)) next.delete(teamId);
-            else next.add(teamId);
-            return {
-              tracked_teams: Array.from(next),
-              setup_completed: true,
-            };
-          });
-        }}
-        onRefreshScores={() => loadSportsData(true)}
-        isRefreshing={sportsLoading}
-      />
-
+      {selectedSportsGameId && (
+        <Suspense fallback={null}>
+          <SportsGameDetailModal
+            game={sportsGames.find((g) => g.id === selectedSportsGameId) ?? null}
+            onClose={() => setSelectedSportsGameId(null)}
+            userServices={userServicesSet}
+            trackedTeams={trackedTeamsSet}
+            onToggleService={(serviceId) => void handleToggleStreamingService(serviceId)}
+            onToggleTrackTeam={(teamId) => {
+              void handleSaveSportsPrefs((curr) => {
+                const next = new Set(curr.tracked_teams);
+                if (next.has(teamId)) next.delete(teamId);
+                else next.add(teamId);
+                return {
+                  tracked_teams: Array.from(next),
+                  setup_completed: true,
+                };
+              });
+            }}
+            onRefreshScores={() => refreshSportsScheduleOnly(true)}
+            isRefreshing={sportsLoading}
+          />
+        </Suspense>
+      )}
 
       {selected ? (
         (() => {
@@ -1380,29 +1516,31 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
           const watchKey = `${selected.media_type}:${selectedTmdbId}`;
           const watchItem = watchlistByKey.get(watchKey);
           return (
-            <DetailModal
-              details={selected}
-              isOnQueue={queueKeys.has(watchKey)}
-              isToWatch={toWatchKeys.has(watchKey)}
-              isFollowing={followingKeys.has(watchKey)}
-              isOwned={libraryKeys.has(watchKey)}
-              ownedFormat={watchItem?.owned_format || null}
-              watchFreeStreaming={watchItem?.watch_free_streaming || false}
-              watchOnSaleBuy={watchItem?.watch_on_sale_buy || false}
-              userRating={watchItem?.user_rating}
-              onClose={closeDetails}
-              onAdd={() => void addToWatchlist(selected)}
-              onRemove={() => void removeFromWatchlist(selected)}
-              onRate={(rating) => void handleUpdateRating(selected, rating)}
-              onUpdateOwned={handleUpdateOwned}
-              onMoveToWatch={() => void moveToWatch(selected)}
-              onMoveToFollowing={() => void moveToFollowing(selected)}
-              onMoveToQueue={() => void moveToQueue(selected)}
-              onUpdateWatchOptions={handleUpdateWatchOptions}
-              userServices={userServicesSet}
-              isCloudActive={Boolean(user && sessionReady)}
-              onSignIn={onSignIn}
-            />
+            <Suspense fallback={null}>
+              <DetailModal
+                details={selected}
+                isOnQueue={queueKeys.has(watchKey)}
+                isToWatch={toWatchKeys.has(watchKey)}
+                isFollowing={followingKeys.has(watchKey)}
+                isOwned={libraryKeys.has(watchKey)}
+                ownedFormat={watchItem?.owned_format || null}
+                watchFreeStreaming={watchItem?.watch_free_streaming || false}
+                watchOnSaleBuy={watchItem?.watch_on_sale_buy || false}
+                userRating={watchItem?.user_rating}
+                onClose={closeDetails}
+                onAdd={() => void addToWatchlist(selected)}
+                onRemove={() => void removeFromWatchlist(selected)}
+                onRate={(rating) => void handleUpdateRating(selected, rating)}
+                onUpdateOwned={handleUpdateOwned}
+                onMoveToWatch={() => void moveToWatch(selected)}
+                onMoveToFollowing={() => void moveToFollowing(selected)}
+                onMoveToQueue={() => void moveToQueue(selected)}
+                onUpdateWatchOptions={handleUpdateWatchOptions}
+                userServices={userServicesSet}
+                isCloudActive={Boolean(user && sessionReady)}
+                onSignIn={onSignIn}
+              />
+            </Suspense>
           );
         })()
       ) : null}

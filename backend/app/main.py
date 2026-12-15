@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import logging
 import os
 import threading
@@ -10,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 import app.config as config
@@ -37,6 +40,9 @@ FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting application lifespan")
+    loop = asyncio.get_running_loop()
+    app_executor = concurrent.futures.ThreadPoolExecutor(max_workers=20, thread_name_prefix="cinequeue-io")
+    loop.set_default_executor(app_executor)
 
     if ENVIRONMENT == "development":
         from app.config import (
@@ -148,7 +154,6 @@ async def lifespan(app: FastAPI):
 
     # -- Firebase Auth Pre-warming ---------------------------------------------
     from app.auth import warmup_firebase_auth
-    import asyncio
     try:
         asyncio.create_task(asyncio.to_thread(warmup_firebase_auth))
         logger.info("Started background Firebase Auth pre-warming task")
@@ -175,6 +180,7 @@ async def lifespan(app: FastAPI):
     if app.state.tmdb:
         await app.state.tmdb.close()
         logger.info("TMDB client closed")
+    app_executor.shutdown(wait=False)
     logger.info("Application lifespan ended")
 
 
@@ -189,6 +195,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(AuthPerfMiddleware)
 
 app.add_middleware(
@@ -491,6 +498,7 @@ app.include_router(movies.router)
 
 _NO_CACHE_HEADERS = {"Cache-Control": "no-cache, max-age=0, must-revalidate"}
 _IMMUTABLE_ASSET_HEADERS = {"Cache-Control": "public, max-age=31536000, immutable"}
+_STATIC_ROOT_HEADERS = {"Cache-Control": "public, max-age=86400"}
 _NO_CACHE_SPA_FILES = {"index.html", "sw.js", "registerSW.js", "manifest.webmanifest"}
 
 
@@ -525,7 +533,7 @@ async def serve_spa(full_path: str):
     dist_root = FRONTEND_DIST.resolve()
     file_path = (FRONTEND_DIST / full_path).resolve()
     if file_path.is_relative_to(dist_root) and file_path.is_file():
-        headers = _NO_CACHE_HEADERS if full_path in _NO_CACHE_SPA_FILES else {}
+        headers = _NO_CACHE_HEADERS if full_path in _NO_CACHE_SPA_FILES else _STATIC_ROOT_HEADERS
         return FileResponse(file_path, headers=headers)
     index_path = FRONTEND_DIST / "index.html"
     if not index_path.is_file():

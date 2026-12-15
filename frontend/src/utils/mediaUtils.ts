@@ -4,7 +4,7 @@
  */
 export function formatPosterUrl(
   pathOrUrl?: string | null,
-  size: "w185" | "w342" | "w500" | "original" = "w500"
+  size: "w185" | "w342" | "w500" | "original" = "w342"
 ): string | null {
   if (!pathOrUrl) return null;
   const trimmed = pathOrUrl.trim();

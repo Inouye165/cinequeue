@@ -1260,6 +1260,8 @@ html.ios-standalone {
   display: flex;
   flex-direction: column;
   height: 100%;
+  content-visibility: auto;
+  contain-intrinsic-size: 220px 420px;
   transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -8429,4 +8431,412 @@ body {
   .detail-poster-protected {
     width: 100%;
   }
+}
+
+/* ============================================================================
+   My Queue "On Tonight" Strip & Compact Scoreboard SportsTab
+   ============================================================================ */
+
+.queue-tonight-sports-strip {
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(232, 168, 73, 0.08), rgba(59, 130, 246, 0.06));
+  border: 1px solid rgba(232, 168, 73, 0.28);
+}
+
+.queue-tonight-sports-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.queue-tonight-sports-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text);
+}
+
+.queue-tonight-sports-all-btn {
+  all: unset;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.queue-tonight-sports-all-btn:hover {
+  text-decoration: underline;
+}
+
+.queue-tonight-sports-rail {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+
+.queue-tonight-game-chip {
+  flex: 0 0 auto;
+  min-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.queue-tonight-game-chip:hover {
+  border-color: rgba(232, 168, 73, 0.55);
+  transform: translateY(-1px);
+}
+
+.queue-tonight-game-chip.is-live {
+  border-color: rgba(248, 113, 113, 0.65);
+  box-shadow: 0 0 14px rgba(248, 113, 113, 0.14);
+}
+
+.queue-tonight-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.75rem;
+}
+
+.queue-tonight-time {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.queue-tonight-time.is-live {
+  color: #f87171;
+}
+
+.queue-tonight-channel {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.queue-tonight-channel.is-watchable {
+  color: #4ade80;
+}
+
+.queue-tonight-chip-matchup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.queue-tonight-team {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.queue-tonight-at {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.queue-tonight-score {
+  font-weight: 800;
+  color: var(--text);
+}
+
+.sports-inline-onboarding {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: rgba(232, 168, 73, 0.1);
+  border: 1px solid rgba(232, 168, 73, 0.35);
+  font-size: 0.88rem;
+}
+
+.sports-inline-onboarding-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sports-control-panel--compact {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.sports-manager-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 10px;
+}
+
+.sports-sections-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.sports-slate-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sports-slate-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sports-slate-heading.is-live {
+  color: #f87171;
+}
+
+.sports-slate-heading.is-tracked {
+  color: var(--accent);
+}
+
+.sports-slate-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 0.74rem;
+  color: var(--text);
+}
+
+.sports-scoreboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.sports-scoreboard-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.sports-scoreboard-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.sports-scoreboard-card.has-tracked-team {
+  border-color: rgba(232, 168, 73, 0.48);
+  background: linear-gradient(180deg, rgba(232, 168, 73, 0.06), var(--bg-card) 55%);
+}
+
+.sports-scoreboard-card.is-live {
+  border-color: rgba(248, 113, 113, 0.65);
+  box-shadow: 0 0 18px rgba(248, 113, 113, 0.14), var(--shadow-sm);
+}
+
+.sports-sb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sports-sb-top-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sports-sb-league {
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sports-sb-league.league-nfl {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.16);
+}
+
+.sports-sb-league.league-nba {
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.16);
+}
+
+.sports-sb-time {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.sports-sb-time.is-live {
+  color: #f87171;
+}
+
+.sports-sb-time.is-today {
+  color: var(--accent);
+}
+
+.sports-sb-time.is-final {
+  color: var(--text-muted);
+}
+
+.sports-sb-broadcast {
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.sports-sb-matchup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sports-sb-team-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+
+.sports-sb-team-row.is-tracked {
+  background: rgba(232, 168, 73, 0.1);
+}
+
+.sports-sb-team-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sports-sb-logo {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sports-sb-logo-fallback {
+  width: 26px;
+  height: 26px;
+  font-size: 0.68rem;
+}
+
+.sports-sb-team-names {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.sports-sb-team-name {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sports-sb-team-record {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.sports-sb-score {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.sports-sb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  flex-wrap: wrap;
+}
+
+.sports-sb-watch-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sports-sb-avail {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.sports-sb-avail.state-available {
+  color: #4ade80;
+}
+
+.sports-sb-avail.state-releasing_today {
+  color: #f87171;
+}
+
+.sports-sb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.sports-scoreboard-skeleton {
+  height: 158px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 25%, rgba(255, 255, 255, 0.09) 50%, rgba(255, 255, 255, 0.04) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s infinite;
+  border: 1px solid var(--border);
 }

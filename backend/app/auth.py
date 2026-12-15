@@ -1,5 +1,7 @@
 """Authentication and authorization utilities using Firebase Admin SDK."""
 
+import hashlib
+import inspect
 import logging
 import os
 import ipaddress
@@ -151,6 +153,16 @@ def warmup_firebase_auth():
                 except Exception:
                     pass  # Rejection expected for dummy payload; TCP/TLS connection is now open & pooled in memory
 
+        # 2b. Pre-warm User Manager HTTP session (used by check_revoked=True lookup)
+        if hasattr(client, "_user_manager") and hasattr(client._user_manager, "http_client"):
+            user_sess = getattr(client._user_manager.http_client, "session", None)
+            if user_sess:
+                lookup_url = f"https://identitytoolkit.googleapis.com/v1/projects/{config.FIREBASE_PROJECT_ID}/accounts:lookup"
+                try:
+                    user_sess.post(lookup_url, json={"localId": ["__warmup__"]}, timeout=5.0)
+                except Exception:
+                    pass
+
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         logger.info("[WARMUP_TIMING] Firebase auth pre-warmed successfully in %.1f ms", elapsed_ms)
     except Exception as exc:
@@ -202,6 +214,63 @@ _MAX_APPROVAL_CACHE_ENTRIES = 512
 _approval_cache: OrderedDict[tuple[int, str], tuple[float, dict[str, Any] | None]] = OrderedDict()
 _approval_cache_lock = threading.Lock()
 
+_VERIFIED_TOKEN_CACHE_TTL_SECONDS = 45.0
+_MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 512
+_verified_token_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_verified_token_cache_lock = threading.Lock()
+
+
+def clear_verified_token_cache(uid: str | None = None) -> None:
+    """Clear cached verified token claims for a specific uid or all entries."""
+    with _verified_token_cache_lock:
+        if uid is None:
+            _verified_token_cache.clear()
+            return
+        keys_to_drop = [
+            k
+            for k, (_, claims) in _verified_token_cache.items()
+            if (claims.get("uid") or claims.get("sub")) == uid
+        ]
+        for k in keys_to_drop:
+            _verified_token_cache.pop(k, None)
+
+
+def _get_cached_verified_claims(kind: str, token: str) -> dict[str, Any] | None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (kind, token_hash)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    with _verified_token_cache_lock:
+        cached = _verified_token_cache.get(cache_key)
+        if cached is None:
+            return None
+        expires_at, claims = cached
+        exp_claim = claims.get("exp")
+        if now_mono >= expires_at or (isinstance(exp_claim, (int, float)) and now_wall >= float(exp_claim)):
+            _verified_token_cache.pop(cache_key, None)
+            return None
+        _verified_token_cache.move_to_end(cache_key)
+        return dict(claims)
+
+
+def _store_cached_verified_claims(kind: str, token: str, claims: dict[str, Any]) -> None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (kind, token_hash)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    ttl = _VERIFIED_TOKEN_CACHE_TTL_SECONDS
+    exp_claim = claims.get("exp")
+    if isinstance(exp_claim, (int, float)):
+        remaining = float(exp_claim) - now_wall
+        if remaining <= 0:
+            return
+        ttl = min(ttl, remaining)
+    with _verified_token_cache_lock:
+        _verified_token_cache[cache_key] = (now_mono + ttl, dict(claims))
+        _verified_token_cache.move_to_end(cache_key)
+        while len(_verified_token_cache) > _MAX_VERIFIED_TOKEN_CACHE_ENTRIES:
+            _verified_token_cache.popitem(last=False)
+
 
 def reset_user_login_rate_limits() -> None:
     """Reset the in-memory user session creation failure tracker."""
@@ -213,6 +282,7 @@ def reset_revoked_sessions() -> None:
     """Reset the in-memory session revocation tracker."""
     with _revoked_sessions_lock:
         _revoked_sessions_before.clear()
+    clear_verified_token_cache()
 
 
 def record_user_session_revocation(uid: str, revoked_at: float | None = None) -> None:
@@ -225,6 +295,7 @@ def record_user_session_revocation(uid: str, revoked_at: float | None = None) ->
         _revoked_sessions_before.move_to_end(uid)
         while len(_revoked_sessions_before) > _MAX_REVOKED_USERS:
             _revoked_sessions_before.popitem(last=False)
+    clear_verified_token_cache(uid)
 
 
 def is_session_revoked(uid: str | None, issued_at: float | int | None) -> bool:
@@ -404,12 +475,25 @@ async def get_current_user(
     try:
         decoded_claims = None
         used_cookie_auth = False
+        req_path = getattr(getattr(request, "url", None), "path", "") or ""
+        bypass_token_cache = req_path in {"/api/auth/me", "/api/admin/me"}
 
         if bearer_token:
             try:
-                decoded_claims = await asyncio.to_thread(
-                    auth.verify_id_token, bearer_token, check_revoked=True, clock_skew_seconds=60
+                can_cache_bearer = (
+                    not bypass_token_cache
+                    and inspect.isfunction(auth.verify_id_token)
+                    and bearer_token.count(".") == 2
                 )
+                cached_claims = _get_cached_verified_claims("bearer", bearer_token) if can_cache_bearer else None
+                if cached_claims is not None:
+                    decoded_claims = cached_claims
+                else:
+                    decoded_claims = await asyncio.to_thread(
+                        auth.verify_id_token, bearer_token, check_revoked=True, clock_skew_seconds=60
+                    )
+                    if decoded_claims and can_cache_bearer:
+                        _store_cached_verified_claims("bearer", bearer_token, decoded_claims)
                 if not decoded_claims.get("email_verified"):
                     logger.warning("Bearer token email is not verified")
                     raise HTTPException(status_code=401, detail="Email is not verified")
@@ -423,14 +507,25 @@ async def get_current_user(
 
         if decoded_claims is None and session_cookie:
             used_cookie_auth = True
+            can_cache_cookie = (
+                not bypass_token_cache
+                and inspect.isfunction(auth.verify_session_cookie)
+                and session_cookie.count(".") == 2
+            )
             try:
-                # Verify the session cookie, enforcing Firebase revocation checks.
-                decoded_claims = await asyncio.to_thread(
-                    auth.verify_session_cookie,
-                    session_cookie,
-                    check_revoked=True,
-                    clock_skew_seconds=60,
-                )
+                cached_claims = _get_cached_verified_claims("cookie", session_cookie) if can_cache_cookie else None
+                if cached_claims is not None:
+                    decoded_claims = cached_claims
+                else:
+                    # Verify the session cookie, enforcing Firebase revocation checks.
+                    decoded_claims = await asyncio.to_thread(
+                        auth.verify_session_cookie,
+                        session_cookie,
+                        check_revoked=True,
+                        clock_skew_seconds=60,
+                    )
+                    if decoded_claims and can_cache_cookie:
+                        _store_cached_verified_claims("cookie", session_cookie, decoded_claims)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 if "Token used too early" in str(e):
                     match = re.search(r"Token used too early,\s*(\d+)\s*<\s*(\d+)", str(e))
@@ -455,6 +550,8 @@ async def get_current_user(
                         check_revoked=True,
                         clock_skew_seconds=60,
                     )
+                    if decoded_claims and can_cache_cookie:
+                        _store_cached_verified_claims("cookie", session_cookie, decoded_claims)
                 else:
                     raise
 

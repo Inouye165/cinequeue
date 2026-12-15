@@ -107,6 +107,10 @@ def test_active_schedule_dates_anchored_to_new_york_timezone():
         date(2026, 10, 25),
     ]
 
+    # 21:30 PST (05:30 UTC / 00:30 EST next day) keeps yesterday_et so West Coast late games remain visible
+    pst_late = datetime(2026, 12, 16, 5, 30, tzinfo=timezone.utc)
+    assert get_active_schedule_dates(pst_late) == [date(2026, 12, 15), date(2026, 12, 16)]
+
 
 @pytest.mark.asyncio
 async def test_sports_schedule_empty_upstream_vs_failure_cooldown_and_team_filter():

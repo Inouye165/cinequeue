@@ -47,17 +47,26 @@ def _ensure_briefing_in_chat_history(user_id: str, briefing_text: str | None, re
         logger.warning(f"Error ensuring briefing in chat history: {e}")
 
 
+def _filter_unpresented_candidates_from_keys(
+    candidate_list: list[dict[str, Any]],
+    presented_dict: dict[str, Any] | set[str],
+) -> list[dict[str, Any]]:
+    if not candidate_list:
+        return []
+    unpresented = []
+    for cand in candidate_list:
+        key = cand.get("item_key") or cand.get("candidate_id") or cand.get("story_cluster_id") or f"item_{cand.get('title', 'gen')}"
+        if key not in presented_dict:
+            unpresented.append(cand)
+    return unpresented
+
+
 def _filter_unpresented_candidates(user_id: str, candidate_list: list[dict[str, Any]], repo: WatchlistRepository) -> list[dict[str, Any]]:
     if not candidate_list:
         return []
     try:
         presented_dict = repo.get_presented_briefing_keys(user_id)
-        unpresented = []
-        for cand in candidate_list:
-            key = cand.get("item_key") or cand.get("candidate_id") or cand.get("story_cluster_id") or f"item_{cand.get('title', 'gen')}"
-            if key not in presented_dict:
-                unpresented.append(cand)
-        return unpresented
+        return _filter_unpresented_candidates_from_keys(candidate_list, presented_dict)
     except Exception as e:
         logger.warning(f"Error filtering unpresented candidates: {e}")
         return candidate_list
@@ -77,7 +86,7 @@ class BriefingService:
         completed_record = None
         for _ in range(max_attempts):
             await asyncio.sleep(interval_seconds)
-            check_rec = repo.get_daily_greeting(user_id, cache_key)
+            check_rec = await asyncio.to_thread(repo.get_daily_greeting, user_id, cache_key)
             if check_rec and check_rec.get("status") == "completed":
                 completed_record = check_rec
                 break
@@ -85,7 +94,7 @@ class BriefingService:
         return completed_record, poll_dur_ms
 
     @staticmethod
-    def _build_completed_cached_response(
+    async def _build_completed_cached_response(
         user_id: str,
         repo: WatchlistRepository,
         run_ctx: StartupRunContext,
@@ -105,7 +114,7 @@ class BriefingService:
                 duration_ms=poll_dur_ms,
                 result={"daily_cache_key": cache_key, "wait_duration_ms": poll_dur_ms},
             )
-        _ensure_briefing_in_chat_history(user_id, b_text, repo)
+        await asyncio.to_thread(_ensure_briefing_in_chat_history, user_id, b_text, repo)
         res_src = record.get("result_source", "persistent_daily_cache")
         run_ctx.served_from = "persistent_daily_cache"
         run_ctx.content_origin = record.get("content_origin") or res_src
@@ -115,10 +124,12 @@ class BriefingService:
             response_text=b_text,
         )
         try:
-            repo.add_decision_log(summary)
+            await asyncio.to_thread(repo.add_decision_log, summary)
         except Exception:
             pass
-        unpresented = _filter_unpresented_candidates(user_id, record.get("selected_candidates", []), repo)
+        unpresented = await asyncio.to_thread(
+            _filter_unpresented_candidates, user_id, record.get("selected_candidates", []), repo
+        )
         return {
             "enabled": True,
             "briefing": b_text,
@@ -184,8 +195,22 @@ class BriefingService:
 
         now_iso = repo.utc_now_iso()
 
-        # Step 1: Load settings
-        settings = await asyncio.to_thread(repo.get_agent_settings, user_id)
+        # Step 1: Load settings, spoiler protection prefs, and per-series overrides concurrently
+        async def _load_spoiler_prefs() -> dict[str, Any]:
+            if hasattr(repo, "get_spoiler_preferences"):
+                return await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
+            return {"enabled": True, "protect_ai_content": True}
+
+        async def _load_tv_progress() -> list[dict[str, Any]]:
+            if hasattr(repo, "list_tv_series_progress"):
+                return await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+            return []
+
+        settings, spoiler_prefs, tv_progress_rows = await asyncio.gather(
+            asyncio.to_thread(repo.get_agent_settings, user_id),
+            _load_spoiler_prefs(),
+            _load_tv_progress(),
+        )
         run_ctx.add_timeline_event("settings_load", "completed")
         if not settings.get("notify_on_login", True):
             summary = run_ctx.finalize_run(result_source="disabled", final_status="skipped")
@@ -195,20 +220,9 @@ class BriefingService:
                 pass
             return {"enabled": False, "briefing": None, "updates": []}
 
-        # Step 1b: Load spoiler protection preferences (fail-safe to protected) and per-series overrides
-        spoiler_prefs = (
-            await asyncio.to_thread(repo.get_spoiler_preferences, user_id)
-            if hasattr(repo, "get_spoiler_preferences")
-            else {"enabled": True, "protect_ai_content": True}
-        )
         protect_ai = bool(
             (spoiler_prefs or {}).get("enabled", True)
             and (spoiler_prefs or {}).get("protect_ai_content", True)
-        )
-        tv_progress_rows = (
-            await asyncio.to_thread(repo.list_tv_series_progress, user_id)
-            if hasattr(repo, "list_tv_series_progress")
-            else []
         )
         tv_override_by_id = {
             int(r["tmdb_id"]): str(r.get("spoiler_override") or "default")
@@ -253,12 +267,14 @@ class BriefingService:
                         duration_ms=lookup_dur_ms,
                         result={"daily_cache_key": stable_cache_key},
                     )
-                    _ensure_briefing_in_chat_history(user_id, b_text, repo)
-
                     res_src = cached_daily.get("result_source", "persistent_daily_cache")
                     run_ctx.served_from = "persistent_daily_cache"
                     run_ctx.content_origin = cached_daily.get("content_origin") or res_src
-                    presented_keys_count = len(repo.get_presented_briefing_keys(user_id))
+                    _, presented_keys = await asyncio.gather(
+                        asyncio.to_thread(_ensure_briefing_in_chat_history, user_id, b_text, repo),
+                        asyncio.to_thread(repo.get_presented_briefing_keys, user_id),
+                    )
+                    presented_keys_count = len(presented_keys)
                     run_ctx.already_presented_count = max(cached_daily.get("already_presented_count", 0), presented_keys_count)
                     run_ctx.selected_count = len(cached_daily.get("selected_candidates", []))
                     summary = run_ctx.finalize_run(
@@ -267,11 +283,13 @@ class BriefingService:
                         response_text=b_text
                     )
                     try:
-                        repo.add_decision_log(summary)
+                        await asyncio.to_thread(repo.add_decision_log, summary)
                     except Exception as e:
                         logger.warning(f"Error recording run summary: {e}")
 
-                    unpresented = _filter_unpresented_candidates(user_id, cached_daily.get("selected_candidates", []), repo)
+                    unpresented = _filter_unpresented_candidates_from_keys(
+                        cached_daily.get("selected_candidates", []), presented_keys
+                    )
                     return {
                         "enabled": True,
                         "briefing": b_text,
@@ -293,7 +311,7 @@ class BriefingService:
                     run_ctx.generation_wait_duration_ms = poll_dur_ms
 
                     if completed_record:
-                        return BriefingService._build_completed_cached_response(
+                        return await BriefingService._build_completed_cached_response(
                             user_id,
                             repo,
                             run_ctx,
@@ -311,10 +329,10 @@ class BriefingService:
                         run_ctx.served_from = "persistent_daily_cache" if stale_text else "local_fallback"
                         run_ctx.content_origin = res_src
                         if stale_text:
-                            _ensure_briefing_in_chat_history(user_id, stale_text, repo)
+                            await asyncio.to_thread(_ensure_briefing_in_chat_history, user_id, stale_text, repo)
                         summary = run_ctx.finalize_run(result_source=res_src, final_status="success", response_text=final_text)
                         try:
-                            repo.add_decision_log(summary)
+                            await asyncio.to_thread(repo.add_decision_log, summary)
                         except Exception:
                             pass
                         return {
@@ -337,10 +355,12 @@ class BriefingService:
                 )
         else:
             # Save existing completed record in case manual refresh generation fails
-            existing_completed_record = repo.get_daily_greeting(user_id, stable_cache_key)
+            existing_completed_record = await asyncio.to_thread(repo.get_daily_greeting, user_id, stable_cache_key)
 
         # Step 4: Atomic Generation Claim
-        acquired, existing_claim = repo.claim_daily_greeting_generation(user_id, stable_cache_key, lease_seconds=30, force_refresh=force_refresh)
+        acquired, existing_claim = await asyncio.to_thread(
+            repo.claim_daily_greeting_generation, user_id, stable_cache_key, lease_seconds=30, force_refresh=force_refresh
+        )
         if acquired:
             run_ctx.generation_claim_result = "acquired"
             run_ctx.add_timeline_event("generation_claim", "acquired", result={"daily_cache_key": stable_cache_key})
@@ -348,7 +368,7 @@ class BriefingService:
             run_ctx.generation_claim_result = "not_acquired"
             run_ctx.add_timeline_event("generation_claim", "not_acquired", result={"daily_cache_key": stable_cache_key})
             if existing_claim and existing_claim.get("status") == "completed":
-                return BriefingService._build_completed_cached_response(
+                return await BriefingService._build_completed_cached_response(
                     user_id,
                     repo,
                     run_ctx,
@@ -364,7 +384,7 @@ class BriefingService:
             )
             run_ctx.generation_wait_duration_ms = poll_dur_ms
             if completed_record:
-                return BriefingService._build_completed_cached_response(
+                return await BriefingService._build_completed_cached_response(
                     user_id,
                     repo,
                     run_ctx,
@@ -385,7 +405,7 @@ class BriefingService:
                 response_text=b_text,
             )
             try:
-                repo.add_decision_log(summary)
+                await asyncio.to_thread(repo.add_decision_log, summary)
             except Exception:
                 pass
             return {
@@ -417,16 +437,18 @@ class BriefingService:
             candidate_items: list[dict[str, Any]] = []
             already_presented_count = 0
 
-            # Step 5: Retrieve cached or current local weather (WeatherData object)
+            # Step 5 & 6: Fetch weather and refresh monitored TV shows concurrently
             location = settings.get("location", "").strip()
             weather_service = WeatherService()
-            weather_data = await weather_service.get_weather_data(location) if location else None
-
-            # Step 6: Refresh release information concurrently for monitored TV shows
             prev_login_date = previous_login_at[:10] if previous_login_at else None
 
-            tv_details_by_id: dict[int, dict[str, Any]] = {}
-            if tmdb:
+            async def _fetch_weather():
+                return await weather_service.get_weather_data(location) if location else None
+
+            async def _fetch_all_tv() -> dict[int, dict[str, Any]]:
+                out_map: dict[int, dict[str, Any]] = {}
+                if not tmdb:
+                    return out_map
                 tv_sem = asyncio.Semaphore(6)
                 tv_ids = [
                     item["tmdb_id"]
@@ -445,7 +467,10 @@ class BriefingService:
                 if tv_ids:
                     for tid, t_det in await asyncio.gather(*(_fetch_tv(tid) for tid in tv_ids)):
                         if t_det:
-                            tv_details_by_id[tid] = t_det
+                            out_map[tid] = t_det
+                return out_map
+
+            weather_data, tv_details_by_id = await asyncio.gather(_fetch_weather(), _fetch_all_tv())
 
             for item in monitored:
                 media_type = item.get("media_type", "movie")
@@ -550,10 +575,16 @@ class BriefingService:
                 ))
 
             # Run Decision Engine
-            decision_config = DecisionConfig.from_dict(repo.get_active_decision_config())
-            prompt_version = PromptVersion.from_dict(repo.get_active_prompt_version())
+            raw_decision_cfg, raw_prompt_ver, recent_chat_msgs = await asyncio.gather(
+                asyncio.to_thread(repo.get_active_decision_config),
+                asyncio.to_thread(repo.get_active_prompt_version),
+                asyncio.to_thread(repo.list_chat_messages, user_id, limit=20),
+            )
+            decision_config = DecisionConfig.from_dict(raw_decision_cfg)
+            prompt_version = PromptVersion.from_dict(raw_prompt_ver)
 
-            decision_log, selected_engine_candidates = DecisionEngine.evaluate(
+            decision_log, selected_engine_candidates = await asyncio.to_thread(
+                DecisionEngine.evaluate,
                 user_id=user_id,
                 repo=repo,
                 tmdb=tmdb,
@@ -584,7 +615,6 @@ class BriefingService:
                 for c in selected_engine_candidates
             ]
 
-            recent_chat_msgs = repo.list_chat_messages(user_id, limit=20)
             recent_openings = []
             for m in recent_chat_msgs:
                 if m.get("role") in {"assistant", "model"}:
@@ -669,7 +699,7 @@ class BriefingService:
                 run_ctx.add_timeline_event("session_cache_write", "completed")
 
             # Save briefing into chat history so startup chat is available in Chat AI
-            _ensure_briefing_in_chat_history(user_id, briefing_text, repo)
+            await asyncio.to_thread(_ensure_briefing_in_chat_history, user_id, briefing_text, repo)
 
             # Finalize run context and persist startup_briefing_run_completed summary
             res_source = run_ctx.result_source if run_ctx.result_source != "error" else "local_rule_fallback"
@@ -702,7 +732,7 @@ class BriefingService:
                 "refresh_reason": "manual" if force_refresh else "daily_startup",
             }
             try:
-                repo.save_daily_greeting(user_id, stable_cache_key, daily_record)
+                await asyncio.to_thread(repo.save_daily_greeting, user_id, stable_cache_key, daily_record)
                 run_ctx.add_timeline_event("persistent_daily_cache_write", "completed", result={"daily_cache_key": stable_cache_key})
             except Exception as e:
                 logger.warning(f"Error saving final daily greeting record: {e}")
@@ -711,7 +741,7 @@ class BriefingService:
             summary = run_ctx.finalize_run(result_source=res_source, final_status="success", response_text=briefing_text)
             briefing_data["telemetry"] = summary
             try:
-                repo.add_decision_log(summary)
+                await asyncio.to_thread(repo.add_decision_log, summary)
             except Exception as e:
                 logger.warning(f"Error recording startup run summary: {e}")
 
@@ -722,14 +752,14 @@ class BriefingService:
 
             if existing_completed_record and existing_completed_record.get("status") == "completed":
                 b_text = existing_completed_record.get("briefing") or existing_completed_record.get("briefing_text") or ""
-                _ensure_briefing_in_chat_history(user_id, b_text, repo)
+                await asyncio.to_thread(_ensure_briefing_in_chat_history, user_id, b_text, repo)
                 summary = run_ctx.finalize_run(
                     result_source=existing_completed_record.get("result_source", "persistent_daily_cache"),
                     final_status="success",
                     response_text=b_text
                 )
                 try:
-                    repo.add_decision_log(summary)
+                    await asyncio.to_thread(repo.add_decision_log, summary)
                 except Exception:
                     pass
                 return {
@@ -770,12 +800,12 @@ class BriefingService:
                 "refresh_reason": "manual" if force_refresh else "daily_startup",
             }
             try:
-                repo.save_daily_greeting(user_id, stable_cache_key, daily_record)
+                await asyncio.to_thread(repo.save_daily_greeting, user_id, stable_cache_key, daily_record)
             except Exception:
                 pass
             summary = run_ctx.finalize_run(result_source="local_rule_fallback", final_status="success", response_text=fallback_text)
             try:
-                repo.add_decision_log(summary)
+                await asyncio.to_thread(repo.add_decision_log, summary)
             except Exception:
                 pass
             return {

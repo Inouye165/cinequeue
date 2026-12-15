@@ -176,6 +176,7 @@ export function filterGamesForActiveWindow(games: SportsGame[], now: Date = new 
 
 const saveQueues = new Map<string, Promise<SportsPreferences>>();
 const latestSaveGen = new Map<string, number>();
+const lastScheduleFetchMs = new Map<string, number>();
 
 export const sportsService = {
   getInstantPreferences(ownerId: string): SportsPreferences {
@@ -403,12 +404,25 @@ export const sportsService = {
     return DEFAULT_CATALOG;
   },
 
+  isScheduleStale(ownerId: string = "local", maxAgeMs: number = 60_000): boolean {
+    const lastMs = lastScheduleFetchMs.get(ownerId) ?? 0;
+    return Date.now() - lastMs > maxAgeMs;
+  },
+
   async getSchedule(trackedTeams: string[] = [], forceRefresh = false, allowNetwork = true, ownerId: string = "local"): Promise<SportsGame[]> {
+    const lastMs = lastScheduleFetchMs.get(ownerId) ?? 0;
+    if (!forceRefresh && lastMs > 0 && Date.now() - lastMs < 120_000) {
+      const cachedFresh = await db.localMetadata.get(scheduleKey(ownerId));
+      if (cachedFresh && Array.isArray(cachedFresh.value)) {
+        return filterGamesForActiveWindow(cachedFresh.value as SportsGame[]);
+      }
+    }
     if (allowNetwork && navigator.onLine) {
       try {
         const res = await api.sportsSchedule(trackedTeams, forceRefresh);
         if (Array.isArray(res.games)) {
           const windowed = filterGamesForActiveWindow(res.games);
+          lastScheduleFetchMs.set(ownerId, Date.now());
           await db.localMetadata.put({
             key: scheduleKey(ownerId),
             value: windowed,
