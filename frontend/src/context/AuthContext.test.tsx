@@ -50,6 +50,7 @@ vi.mock("../api", () => {
       firebaseConfig: vi.fn(() => Promise.resolve({ apiKey: "mock-key", authDomain: "mock-domain" })),
       csrf: vi.fn(() => Promise.resolve({ csrf_token: "mock-csrf" })),
       createSession: vi.fn(() => Promise.resolve({ status: "success" })),
+      sessionStatus: vi.fn(() => Promise.resolve({ authenticated: false, user: null, session_expires_at: null, can_renew: false, reason: "unauthenticated" })),
       me: vi.fn(() => Promise.resolve({ uid: "test-uid", email: "test@example.com" })),
       adminMe: vi.fn(() => Promise.resolve({ username: "test@example.com" })),
       logout: vi.fn(() => Promise.resolve({ status: "success" })),
@@ -74,6 +75,13 @@ describe("AuthContext and AuthProvider", () => {
     authStateChangedCallback = null;
     mockAuth.currentUser = null;
     vi.mocked(api.me).mockRejectedValue(new Error("No session"));
+    vi.mocked(api.sessionStatus).mockResolvedValue({
+      authenticated: false,
+      user: null,
+      session_expires_at: null,
+      can_renew: false,
+      reason: "unauthenticated",
+    });
   });
 
   it("should not call /api/admin/me before the Firebase observer resolves", async () => {
@@ -90,8 +98,13 @@ describe("AuthContext and AuthProvider", () => {
     expect(api.adminMe).not.toHaveBeenCalled();
   });
 
-  it("restores an older Firebase login through a valid cookie without creating a new session", async () => {
-    vi.mocked(api.me).mockResolvedValue({ uid: "restored", email: "restored@example.com" });
+  it("restores an older Firebase login through a valid cookie without creating a new session when expiry is far", async () => {
+    vi.mocked(api.sessionStatus).mockResolvedValue({
+      authenticated: true,
+      user: { uid: "restored", email: "restored@example.com" },
+      session_expires_at: Math.floor(Date.now() / 1000) + 10 * 24 * 60 * 60,
+      can_renew: true,
+    });
     let latestState: ReturnType<typeof useAuth> | undefined;
     render(<AuthProvider><TestConsumer onState={(s) => { latestState = s; }} /></AuthProvider>);
     await waitFor(() => expect(authStateChangedCallback).not.toBeNull());
@@ -103,7 +116,55 @@ describe("AuthContext and AuthProvider", () => {
     });
     await waitFor(() => expect(latestState?.sessionReady).toBe(true));
     expect(latestState?.localOwnerId).toBe("restored");
+    expect(api.sessionStatus).toHaveBeenCalledTimes(1);
     expect(api.createSession).not.toHaveBeenCalled();
+  });
+
+  it("does not call createSession when auth_time is stale and backend has no active session", async () => {
+    vi.mocked(api.sessionStatus).mockResolvedValue({
+      authenticated: false,
+      user: null,
+      session_expires_at: null,
+      can_renew: false,
+      reason: "unauthenticated",
+    });
+    let latestState: ReturnType<typeof useAuth> | undefined;
+    render(<AuthProvider><TestConsumer onState={(s) => { latestState = s; }} /></AuthProvider>);
+    await waitFor(() => expect(authStateChangedCallback).not.toBeNull());
+    const claims = btoa(JSON.stringify({ auth_time: Math.floor(Date.now() / 1000) - 86400 }));
+    await act(async () => {
+      await authStateChangedCallback!({
+        uid: "stale-user", email: "stale@example.com", getIdToken: vi.fn().mockResolvedValue(`header.${claims}.signature`),
+      });
+    });
+    await waitFor(() => expect(latestState?.authorizationReady).toBe(true));
+    expect(latestState?.sessionReady).toBe(false);
+    expect(latestState?.user).toBeNull();
+    expect(latestState?.localOwnerId).toBe("stale-user");
+    expect(latestState?.error).toContain("session expired");
+    expect(api.csrf).not.toHaveBeenCalled();
+    expect(api.createSession).not.toHaveBeenCalled();
+  });
+
+  it("proactively renews an expiring valid cookie in the background on restore", async () => {
+    vi.mocked(api.sessionStatus).mockResolvedValue({
+      authenticated: true,
+      user: { uid: "renew-user", email: "renew@example.com" },
+      session_expires_at: Math.floor(Date.now() / 1000) + 2 * 24 * 60 * 60,
+      can_renew: true,
+    });
+    let latestState: ReturnType<typeof useAuth> | undefined;
+    render(<AuthProvider><TestConsumer onState={(s) => { latestState = s; }} /></AuthProvider>);
+    await waitFor(() => expect(authStateChangedCallback).not.toBeNull());
+    const claims = btoa(JSON.stringify({ auth_time: Math.floor(Date.now() / 1000) - 10 * 24 * 60 * 60 }));
+    const token = `header.${claims}.signature`;
+    await act(async () => {
+      await authStateChangedCallback!({
+        uid: "renew-user", email: "renew@example.com", getIdToken: vi.fn().mockResolvedValue(token),
+      });
+    });
+    await waitFor(() => expect(latestState?.sessionReady).toBe(true));
+    await waitFor(() => expect(api.createSession).toHaveBeenCalledWith(token, "mock-csrf", true));
   });
 
   it("keeps the established session mounted when Firebase refreshes the ID token", async () => {

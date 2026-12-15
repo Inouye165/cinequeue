@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { api } from "../api";
+import { useOptionalAuth } from "../context/AuthContext";
 import { db } from "../db/cinequeueDb";
 import { movieService, normalizePosterPath, type MovieBatchMutation } from "../services/movieService";
 import { StarRating } from "./StarRating";
@@ -23,6 +24,7 @@ interface BatchRateModalProps {
   isOpen: boolean;
   onClose: () => void;
   onRatingsAdded: () => void;
+  isCloudActive?: boolean;
 }
 
 export const BatchRateModal: React.FC<BatchRateModalProps> = ({
@@ -30,7 +32,10 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
   isOpen,
   onClose,
   onRatingsAdded,
+  isCloudActive,
 }) => {
+  const auth = useOptionalAuth();
+  const cloudActive = isCloudActive ?? (auth ? Boolean(auth.user && auth.sessionReady) : true);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<MediaItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -52,6 +57,26 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
       setIsSearching(false);
       return;
     }
+
+    if (!cloudActive) {
+      setSearchResults([]);
+      setIsSearching(false);
+      setError("Sign in to search the media catalog.");
+      return;
+    }
+
+    if (!navigator.onLine) {
+      setSearchResults([]);
+      setIsSearching(false);
+      setError("You are offline. Connect to search.");
+      return;
+    }
+
+    setError((prev) =>
+      prev === "Sign in to search the media catalog." || prev === "You are offline. Connect to search."
+        ? null
+        : prev
+    );
 
     const controller = new AbortController();
     setIsSearching(true);
@@ -77,7 +102,7 @@ export const BatchRateModal: React.FC<BatchRateModalProps> = ({
         clearTimeout(searchTimeoutRef.current);
       }
     };
-  }, [searchQuery, isOpen]);
+  }, [searchQuery, isOpen, cloudActive]);
 
   // Reset state when modal opens/closes
   useEffect(() => {

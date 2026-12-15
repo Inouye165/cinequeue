@@ -66,4 +66,55 @@ describe("api cookie-first auth", () => {
     const headers = (init.headers || {}) as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer admin-id-token");
   });
+
+  it("calls /api/auth/session-status with credentials=include and no Authorization header", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ authenticated: false, user: null, reason: "unauthenticated" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await api.sessionStatus();
+
+    expect(res.authenticated).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/auth/session-status");
+    expect(init.credentials).toBe("include");
+    const headers = (init.headers || {}) as Record<string, string>;
+    expect(headers.Authorization).toBeUndefined();
+    expect(headers.authorization).toBeUndefined();
+  });
+
+  it("does not dispatch cinequeue-unauthorized on 401 from /api/auth/session, but does for /api/watchlist", async () => {
+    const onUnauthorized = vi.fn();
+    window.addEventListener("cinequeue-unauthorized", onUnauthorized);
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ detail: "Authentication time is too old" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ detail: "Session cookie is missing" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(api.createSession("tok", "csrf", true)).rejects.toThrow("Authentication time is too old");
+      expect(onUnauthorized).not.toHaveBeenCalled();
+
+      await expect(api.watchlist()).rejects.toThrow("Session cookie is missing");
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("cinequeue-unauthorized", onUnauthorized);
+    }
+  });
 });

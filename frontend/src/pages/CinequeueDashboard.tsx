@@ -1051,6 +1051,7 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         isOpen={isBatchRateModalOpen}
         onClose={() => setIsBatchRateModalOpen(false)}
         onRatingsAdded={() => void reloadFromDb()}
+        isCloudActive={Boolean(user && sessionReady)}
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "12px" }}>
@@ -1399,6 +1400,8 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
               onMoveToQueue={() => void moveToQueue(selected)}
               onUpdateWatchOptions={handleUpdateWatchOptions}
               userServices={userServicesSet}
+              isCloudActive={Boolean(user && sessionReady)}
+              onSignIn={onSignIn}
             />
           );
         })()
