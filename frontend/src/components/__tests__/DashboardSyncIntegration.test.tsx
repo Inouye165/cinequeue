@@ -8,18 +8,21 @@ import { CinequeueDashboard } from "../../pages/CinequeueDashboard";
 
 const OWNER = "dashboard_sync_user_1";
 
+const mockAuthValue = {
+  user: { uid: OWNER, email: "user@example.com", display_name: "Test User" },
+  firebaseUser: { uid: OWNER, email: "user@example.com", display_name: "Test User" },
+  localOwnerId: OWNER,
+  authInitialized: true,
+  sessionReady: true,
+  error: null,
+  isAdmin: false,
+  logout: vi.fn(),
+  useDeviceWorkspace: vi.fn(),
+};
+
 vi.mock("../../context/AuthContext", () => ({
-  useAuth: () => ({
-    user: { uid: OWNER, email: "user@example.com", display_name: "Test User" },
-    firebaseUser: { uid: OWNER, email: "user@example.com", display_name: "Test User" },
-    localOwnerId: OWNER,
-    authInitialized: true,
-    sessionReady: true,
-    error: null,
-    isAdmin: false,
-    logout: vi.fn(),
-    useDeviceWorkspace: vi.fn(),
-  }),
+  useAuth: () => mockAuthValue,
+  useOptionalAuth: () => mockAuthValue,
 }));
 
 describe("CinequeueDashboard -> AgentModal -> SyncService End-to-End Integration", () => {

@@ -49,6 +49,9 @@ interface AuthContextType {
   sessionReady: boolean;
 }
 
+const SESSION_RENEW_WINDOW_SECONDS = 5 * 24 * 60 * 60;
+const MAX_RESTORE_AUTH_AGE_SECONDS = 29 * 24 * 60 * 60;
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 let firebaseAuthInstance: FirebaseAuth | null = null;
@@ -297,21 +300,60 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     // Reuse a valid backend session; recent auth_time is required only for a new cookie.
                     let existingSession: UserMe | null = null;
                     let restoringSession = false;
+                    let authAgeSeconds: number | null = null;
+                    let shouldProactivelyRenew = false;
                     try {
                       const encoded = token.split(".")[1];
                       if (encoded) {
-                        const claims = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")));
-                        restoringSession = typeof claims.auth_time === "number" &&
-                          Date.now() / 1000 - claims.auth_time > 300;
+                        const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+                        const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+                        const claims = JSON.parse(atob(padded));
+                        if (typeof claims.auth_time === "number") {
+                          authAgeSeconds = Date.now() / 1000 - claims.auth_time;
+                          restoringSession = authAgeSeconds > 300;
+                        }
                       }
                     } catch (err) {
                       authLog.debug("Session restoration hint unavailable", { error: (err as Error).message });
                     }
                     if (restoringSession) {
-                      try {
-                        existingSession = await api.me();
-                      } catch (err) {
-                        authLog.info("Existing session unavailable", { error: (err as Error).message });
+                      const status = await api.sessionStatus();
+                      if (!isCurrent()) return;
+                      if (status.authenticated && status.user?.uid === uInfo.uid) {
+                        existingSession = status.user;
+                        shouldProactivelyRenew = Boolean(
+                          status.can_renew &&
+                            typeof status.session_expires_at === "number" &&
+                            status.session_expires_at - Date.now() / 1000 < SESSION_RENEW_WINDOW_SECONDS &&
+                            authAgeSeconds !== null &&
+                            authAgeSeconds < MAX_RESTORE_AUTH_AGE_SECONDS
+                        );
+                      } else {
+                        const expiredMsg =
+                          status.reason === "forbidden"
+                            ? status.detail || "Your access is not authorized."
+                            : "Your cloud session expired. Sign in again to resume syncing.";
+                        establishedUidRef.current = null;
+                        authLog.info("performAuthSequence: cloud session unavailable on restore; staying in local workspace", {
+                          reason: status.reason || "unauthenticated",
+                        });
+                        recordEvent("auth_context_state_update_started", "start");
+                        setError(expiredMsg);
+                        setUser(null);
+                        setFirebaseUser(null);
+                        setIdToken(null);
+                        setSessionReady(false);
+                        setIsAdmin(false);
+                        setRole(null);
+                        setRoleLoading(false);
+                        setProfileLoading(false);
+                        setLoading(false);
+                        recordEvent("authorization_ready", "failure");
+                        setAuthorizationReady(true);
+                        recordEvent("auth_context_state_update_completed", "success");
+                        recordEvent("auth_state_callback_completed", "success");
+                        recordEvent("auth_trace_completed", "success");
+                        return;
                       }
                     }
                     if (!isCurrent()) return;
@@ -325,11 +367,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
                       authLog.info("performAuthSequence: calling createSession…");
                       recordEvent("session_creation_started", "start");
-                      if (restoringSession) {
-                        await api.createSession(token, csrfData.csrf_token, true);
-                      } else {
-                        await api.createSession(token, csrfData.csrf_token);
-                      }
+                      await api.createSession(token, csrfData.csrf_token);
                       authLog.info("performAuthSequence: createSession succeeded");
                       recordEvent("session_creation_completed", "success");
                       if (!isCurrent()) { authLog.debug("stale after createSession"); return; }
@@ -414,6 +452,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     recordEvent("auth_context_state_update_completed", "success");
                     recordEvent("auth_state_callback_completed", "success");
                     recordEvent("auth_trace_completed", "success");
+
+                    if (shouldProactivelyRenew) {
+                      authLog.info("performAuthSequence: proactively renewing expiring session cookie");
+                      void api
+                        .csrf()
+                        .then((csrfData) => {
+                          if (!isCurrent()) return;
+                          return api.createSession(token, csrfData.csrf_token, true);
+                        })
+                        .then(() => {
+                          authLog.info("performAuthSequence: proactive session renewal succeeded");
+                        })
+                        .catch((renewErr: any) => {
+                          authLog.warn("performAuthSequence: proactive session renewal failed (non-fatal)", {
+                            error: renewErr?.message,
+                          });
+                        });
+                    }
 
                     // Background: verify session cookie works by calling /api/auth/me
                     // Skip if existingSession already verified the session cookie at the start of performAuthSequence.
@@ -599,6 +655,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       recordEvent("popup_login_started", "start");
       authLog.info("loginWithGoogle: opening popup…");
       const userCredential = await signInWithPopup(auth, provider);
+      if (userCredential?.user?.getIdToken) {
+        await userCredential.user.getIdToken(true);
+      }
       authLog.info("loginWithGoogle: popup returned user", { uid: userCredential.user.uid, email: userCredential.user.email });
       recordEvent("popup_login_completed", "success", { uid: userCredential.user.uid });
       authLog.info("loginWithGoogle: popup complete — onIdTokenChanged will fire next");
@@ -767,6 +826,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       {children}
     </AuthContext.Provider>
   );
+}
+
+export function useOptionalAuth() {
+  return useContext(AuthContext);
 }
 
 export function useAuth() {

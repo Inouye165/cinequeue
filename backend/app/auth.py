@@ -460,6 +460,14 @@ async def get_current_user(
 
         if hasattr(request, "state"):
             request.state.used_cookie_auth = used_cookie_auth
+            exp_claim = decoded_claims.get("exp") if decoded_claims else None
+            auth_time_claim = decoded_claims.get("auth_time") if decoded_claims else None
+            request.state.session_expires_at = (
+                int(exp_claim) if isinstance(exp_claim, (int, float)) else None
+            )
+            request.state.session_auth_time = (
+                int(auth_time_claim) if isinstance(auth_time_claim, (int, float)) else None
+            )
 
         if used_cookie_auth and decoded_claims:
             claim_uid = decoded_claims.get("uid") or decoded_claims.get("sub")

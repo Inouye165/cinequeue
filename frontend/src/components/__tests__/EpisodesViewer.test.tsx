@@ -198,4 +198,38 @@ describe("EpisodesViewer in DetailModal", () => {
     expect(screen.queryByRole("dialog", { name: "Episode details" })).toBeNull();
     expect(onCloseParent).not.toHaveBeenCalled();
   });
+
+  it("gates TV season and episode requests when isCloudActive is false and triggers onSignIn", () => {
+    const seasonsSpy = vi.spyOn(api, "tvSeasons").mockResolvedValue({
+      tmdb_id: 1418,
+      seasons: [],
+      cached: true,
+    });
+    const seasonEpisodesSpy = vi.spyOn(api, "tvSeasonEpisodes").mockResolvedValue({
+      tmdb_id: 1418,
+      season_number: 1,
+      name: "Season 1",
+      air_date: "2007-09-24",
+      year: "2007",
+      episode_count: 17,
+      episodes: [],
+      cached: true,
+    });
+    const onSignIn = vi.fn();
+
+    render(<DetailModal {...baseProps} details={tvDetails} isCloudActive={false} onSignIn={onSignIn} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /📺 Episodes/i }));
+
+    expect(seasonsSpy).not.toHaveBeenCalled();
+    expect(screen.getByText(/Sign in to sync to load full episode lists and guides\./i)).toBeTruthy();
+
+    // Cached season pills remain visible, but selecting one does not fire an unauthenticated API request
+    fireEvent.click(screen.getByRole("tab", { name: /2007/i }));
+    expect(seasonEpisodesSpy).not.toHaveBeenCalled();
+    expect(screen.getByText(/Sign in to sync to load episode lists and guides\./i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to sync" }));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
 });

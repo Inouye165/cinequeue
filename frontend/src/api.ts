@@ -28,6 +28,15 @@ export interface UserMe {
   photo_url?: string;
 }
 
+export interface SessionStatusResponse {
+  authenticated: boolean;
+  user: UserMe | null;
+  session_expires_at?: number | null;
+  can_renew?: boolean;
+  reason?: string;
+  detail?: string;
+}
+
 function getCookie(name: string): string | null {
   const value = `; ${document.cookie}`;
   const parts = value.split(`; ${name}=`);
@@ -135,7 +144,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && path !== "/api/auth/me" && path !== "/api/admin/me") {
+    if (
+      response.status === 401 &&
+      path !== "/api/auth/me" &&
+      path !== "/api/auth/session-status" &&
+      path !== "/api/auth/session" &&
+      path !== "/api/admin/me"
+    ) {
       window.dispatchEvent(new CustomEvent("cinequeue-unauthorized"));
     }
     const error = await response.json().catch(() => ({ detail: response.statusText }));
@@ -186,6 +201,7 @@ export const api = {
       },
       body: JSON.stringify({ id_token: idToken, csrf_token: csrfToken }),
     }),
+  sessionStatus: () => request<SessionStatusResponse>("/api/auth/session-status"),
   me: () => request<UserMe>("/api/auth/me"),
   logout: (csrfToken: string) =>
     request<{ status: string }>("/api/auth/logout", {
