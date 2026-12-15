@@ -653,6 +653,120 @@ async def get_season_episodes(
     return redacted
 
 
+async def _attach_two_layer_cache_metadata(
+    redacted: dict[str, Any],
+    *,
+    cache_service: Any,
+    tmdb_id: int,
+    show_title: str | None,
+    season_number: int,
+    episode_number: int,
+    detail_source: dict[str, Any],
+    newly_generated: bool,
+) -> dict[str, Any]:
+    """Attach canonical_key, extended_summary_own, cache_status, and compliant external_metadata."""
+    if redacted.get("spoiler_protected"):
+        return redacted
+
+    clean_show_title = (show_title or detail_source.get("show_title") or "").strip()
+    if not clean_show_title or cache_service is None:
+        return redacted
+
+    try:
+        from app.episode_cache_models import (
+            build_canonical_key,
+            is_external_metadata_fresh,
+            is_valid_external_metadata,
+            is_valid_permanent_episode,
+            parse_canonical_key,
+            to_iso_utc,
+        )
+        from app.services.episode_metadata_provider import build_external_metadata_dict
+
+        canonical_key = build_canonical_key(clean_show_title, season_number, episode_number)
+        parsed = parse_canonical_key(canonical_key)
+    except Exception:
+        return redacted
+
+    redacted["canonical_key"] = canonical_key
+    own_summary = (
+        str(detail_source.get("expanded_description") or "").strip()
+        or str(detail_source.get("summary") or "").strip()
+        or f"{clean_show_title} — S{season_number:02d}E{episode_number:02d}: {detail_source.get('name') or f'Episode {episode_number}'}"
+    )
+    redacted["extended_summary_own"] = own_summary
+
+    try:
+        existing = await asyncio.to_thread(cache_service.repo.get_episode, canonical_key)
+    except Exception as exc:
+        logger.warning("Episode two-layer cache read failed for %s: %s", canonical_key, exc)
+        return redacted
+
+    if existing is not None and is_valid_permanent_episode(existing):
+        redacted["extended_summary_own"] = existing["extended_summary_own"]
+        ext = existing.get("external_metadata")
+        if is_external_metadata_fresh(ext, now=cache_service.clock()):
+            redacted["cache_status"] = "fresh"
+            redacted["external_metadata"] = ext
+        else:
+            redacted["cache_status"] = "refreshing"
+            redacted["external_metadata"] = None
+            cache_service._schedule_background_refresh(
+                parsed,
+                existing,
+                user_id=None,
+                user_api_key=None,
+                is_byok=False,
+                scope_key="shared",
+            )
+        return redacted
+
+    # Seed the two-layer cache from the already-fetched episode detail (zero extra API calls)
+    now_iso = to_iso_utc(cache_service.clock())
+    candidate_ext = build_external_metadata_dict(
+        synopsis=str(detail_source.get("summary") or "").strip(),
+        still_url=detail_source.get("still_url"),
+        provider_name="tmdb+gemini" if detail_source.get("ai_enriched") else "tmdb",
+        ttl_days=cache_service.ttl_days,
+    )
+    ext_to_store = candidate_ext if is_valid_external_metadata(candidate_ext) else None
+    record_to_store = {
+        "canonical_key": canonical_key,
+        "show_id": tmdb_id,
+        "show_title": clean_show_title,
+        "season_number": season_number,
+        "episode_number": episode_number,
+        "episode_title": detail_source.get("name") or f"Episode {episode_number}",
+        "air_date": detail_source.get("air_date"),
+        "extended_summary_own": own_summary,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "external_metadata": ext_to_store,
+    }
+    if is_valid_permanent_episode(record_to_store):
+        try:
+            persisted = await asyncio.to_thread(cache_service.repo.upsert_episode, canonical_key, record_to_store)
+            await asyncio.to_thread(
+                cache_service.repo.upsert_show_episode_index,
+                parsed.show_slug,
+                show_id=tmdb_id,
+                show_title=clean_show_title,
+                episode_entry={
+                    "canonical_key": canonical_key,
+                    "season_number": season_number,
+                    "episode_number": episode_number,
+                    "episode_title": persisted["episode_title"],
+                    "air_date": persisted.get("air_date"),
+                },
+            )
+            redacted["cache_status"] = "created" if newly_generated else "fresh"
+            redacted["external_metadata"] = persisted.get("external_metadata")
+        except Exception as exc:
+            logger.warning("Episode two-layer cache write failed for %s: %s", canonical_key, exc)
+
+    return redacted
+
+
 async def get_episode_detail(
     tmdb: TmdbClient,
     repo: WatchlistRepository | None,
@@ -662,6 +776,7 @@ async def get_episode_detail(
     force_refresh: bool = False,
     user_id: str | None = None,
     allow_reveal: bool = False,
+    cache_service: Any = None,
 ) -> dict[str, Any]:
     from app.services import spoiler_policy
 
@@ -760,7 +875,16 @@ async def get_episode_detail(
                     cached, policy, progress, allow_reveal=allow_reveal
                 )
                 redacted["cached"] = True
-                return redacted
+                return await _attach_two_layer_cache_metadata(
+                    redacted,
+                    cache_service=cache_service,
+                    tmdb_id=tmdb_id,
+                    show_title=cached.get("show_title"),
+                    season_number=season_number,
+                    episode_number=episode_number,
+                    detail_source=cached,
+                    newly_generated=False,
+                )
 
     ep_data, show_details = await asyncio.gather(
         tmdb.get_tv_episode_details(tmdb_id, season_number, episode_number),
@@ -786,6 +910,7 @@ async def get_episode_detail(
 
     detail: dict[str, Any] = {
         "tmdb_id": tmdb_id,
+        "show_title": show_title,
         "season_number": ep_data.get("season_number", season_number),
         "episode_number": ep_data.get("episode_number", episode_number),
         "name": ep_data.get("name") or f"Episode {episode_number}",
@@ -822,4 +947,13 @@ async def get_episode_detail(
         detail, policy, progress, allow_reveal=allow_reveal
     )
     redacted["cached"] = False
-    return redacted
+    return await _attach_two_layer_cache_metadata(
+        redacted,
+        cache_service=cache_service,
+        tmdb_id=tmdb_id,
+        show_title=show_title,
+        season_number=season_number,
+        episode_number=episode_number,
+        detail_source=detail,
+        newly_generated=True,
+    )

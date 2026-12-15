@@ -20,7 +20,10 @@ PORT=8081
 
 # Storage Backend ("sqlite" for local dev, "firestore" for Cloud Run)
 WATCHLIST_BACKEND=sqlite
+# Episode Cache Backend ("firestore" or "memory"; defaults to "firestore" when WATCHLIST_BACKEND=firestore)
+EPISODE_CACHE_BACKEND=
 GOOGLE_CLOUD_PROJECT=cinequeue-inouye-2026
+FIRESTORE_DATABASE=(default)
 
 # Auth & Firebase (set AUTH_ENABLED=false for local mock auth)
 ENVIRONMENT=development
@@ -107,6 +110,29 @@ For Google Cloud Run deployment, runtime configuration is loaded from `cloudrun-
 gcloud run deploy cinequeue \
   --set-secrets TMDB_API_KEY=tmdb-api-key:latest \
   --env-vars-file cloudrun-env.yaml
+```
+
+### Cloud Firestore Setup & Verification (`cinequeue-inouye-2026`)
+
+The shared two-layer episode cache uses Cloud Firestore `(default)` database in `us-west1` via Application Default Credentials (ADC). If provisioning a fresh environment or verifying IAM/database status:
+
+```bash
+# 1. Verify (or create) the Firestore (default) Native database in us-west1
+gcloud firestore databases list --project=cinequeue-inouye-2026
+# If not yet created:
+gcloud firestore databases create \
+  --project=cinequeue-inouye-2026 \
+  --database="(default)" \
+  --location=us-west1 \
+  --type=firestore-native
+
+# 2. Ensure the Cloud Run runtime service account has Firestore read/write access
+gcloud projects add-iam-policy-binding cinequeue-inouye-2026 \
+  --member="serviceAccount:cinequeue-runner@cinequeue-inouye-2026.iam.gserviceaccount.com" \
+  --role="roles/datastore.user"
+
+# 3. For local development against Cloud Firestore with ADC:
+gcloud auth application-default login
 ```
 
 ## Troubleshooting

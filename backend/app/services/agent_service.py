@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import html
 import json
 import logging
 import re
@@ -180,6 +181,8 @@ class AgentResult:
     finish_reason: str | None = None
     usage_metadata: dict[str, Any] = field(default_factory=dict)
     prompt_breakdown: dict[str, Any] = field(default_factory=dict)
+    citations_html: str | None = None
+    search_suggestions_html: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2495,6 +2498,38 @@ class AiAgentService:
         )
 
     @staticmethod
+    def _extract_grounding_html(candidate: dict[str, Any]) -> tuple[str | None, str | None]:
+        """Extract citations and Google Search suggestions HTML from Gemini groundingMetadata."""
+        grounding = candidate.get("groundingMetadata")
+        if not isinstance(grounding, dict):
+            return None, None
+        search_entry = grounding.get("searchEntryPoint")
+        suggestions_html = None
+        if isinstance(search_entry, dict):
+            rendered = search_entry.get("renderedContent")
+            if isinstance(rendered, str) and rendered.strip():
+                suggestions_html = rendered.strip()
+
+        links: list[str] = []
+        seen_urls: set[str] = set()
+        for chunk in grounding.get("groundingChunks") or []:
+            if not isinstance(chunk, dict):
+                continue
+            web = chunk.get("web")
+            if not isinstance(web, dict):
+                continue
+            uri = str(web.get("uri") or "").strip()
+            if not uri.startswith(("https://", "http://")) or uri in seen_urls:
+                continue
+            seen_urls.add(uri)
+            title = str(web.get("title") or uri).strip()
+            links.append(
+                f'<li><a href="{html.escape(uri, quote=True)}" target="_blank" rel="noopener noreferrer">{html.escape(title)}</a></li>'
+            )
+        citations_html = f'<ul class="episode-citations-list">{"".join(links)}</ul>' if links else None
+        return citations_html, suggestions_html
+
+    @staticmethod
     async def _call_gemini_api(
         system_instruction: str,
         recent_history: list[dict[str, str]] | str = [],
@@ -2506,6 +2541,7 @@ class AiAgentService:
         session_id: str | None = None,
         repo: Any = None,
         daily_cache_key: str | None = None,
+        api_key: str | None = None,
     ) -> AgentResult:
         """Call Gemini API via httpx using configurable model selection and native request structure."""
         if isinstance(recent_history, str):
@@ -2516,7 +2552,8 @@ class AiAgentService:
             system_instruction, recent_history, user_message, context_notes
         )
 
-        if not ENABLE_AI_CALLS or not GEMINI_API_KEY:
+        effective_api_key = (api_key or "").strip() or GEMINI_API_KEY
+        if not ENABLE_AI_CALLS or not effective_api_key:
             reason = "ai_calls_disabled" if not ENABLE_AI_CALLS else "api_key_missing"
             est_p_tokens = max(1, total_prompt_chars // 4) if total_prompt_chars else 0
             est_cost = calculate_estimated_cost(GEMINI_PRIMARY_MODEL, est_p_tokens, 0)
@@ -2602,7 +2639,7 @@ class AiAgentService:
                 )
 
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                headers = {"x-goog-api-key": GEMINI_API_KEY}
+                headers = {"x-goog-api-key": effective_api_key}
                 start_time = time.perf_counter()
                 try:
                     resp = await client.post(url, json=payload, headers=headers)
@@ -2711,6 +2748,7 @@ class AiAgentService:
                                     selection_summary=f"Gemini logical request {gemini_request_id} completed successfully using '{model_name}' after {idx} attempt(s)",
                                 )
 
+                                citations_html, search_suggestions_html = AiAgentService._extract_grounding_html(candidates[0])
                                 return AgentResult(
                                     text=text_out,
                                     provider="gemini",
@@ -2732,6 +2770,8 @@ class AiAgentService:
                                     finish_reason=finish_reason,
                                     usage_metadata=usage_metadata,
                                     prompt_breakdown=prompt_breakdown,
+                                    citations_html=citations_html,
+                                    search_suggestions_html=search_suggestions_html,
                                 )
                             else:
                                 if finish_reason == "MAX_TOKENS":

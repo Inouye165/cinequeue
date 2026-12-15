@@ -588,6 +588,41 @@ export const api = {
       `/api/tv/${tmdbId}/seasons/${seasonNumber}/episodes/${episodeNumber}${qs ? `?${qs}` : ""}`
     );
   },
+  episodeByKey: (
+    canonicalKey: string,
+    options?: { showId?: number; showTitle?: string; userApiKey?: string; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.showId !== undefined) params.set("show_id", String(options.showId));
+    if (options?.showTitle) params.set("show_title", options.showTitle);
+    const qs = params.toString();
+    const headers: Record<string, string> = {};
+    if (options?.userApiKey) {
+      headers["X-User-Api-Key"] = options.userApiKey;
+    }
+    return request<Record<string, unknown>>(
+      `/api/episodes/${encodeURIComponent(canonicalKey)}${qs ? `?${qs}` : ""}`,
+      { headers, signal: options?.signal }
+    );
+  },
+  episodeMetadataStatus: (
+    canonicalKey: string,
+    options?: { userApiKey?: string; signal?: AbortSignal }
+  ) => {
+    const headers: Record<string, string> = {};
+    if (options?.userApiKey) {
+      headers["X-User-Api-Key"] = options.userApiKey;
+    }
+    return request<import("./types").EpisodeMetadataStatusResponse>(
+      `/api/episodes/${encodeURIComponent(canonicalKey)}/metadata-status`,
+      { headers, signal: options?.signal }
+    );
+  },
+  showEpisodeIndex: (showSlug: string, options?: { signal?: AbortSignal }) =>
+    request<import("./types").ShowIndexResponse>(
+      `/api/episodes/shows/${encodeURIComponent(showSlug)}`,
+      { signal: options?.signal }
+    ),
 
   // TV Progress & Spoiler Protection endpoints
   getSpoilerPreferences: () =>
