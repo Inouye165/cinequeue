@@ -617,7 +617,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
 
   const suppressFutureAi = Boolean(
     episodeDetail?.future_ai_suppressed ||
-      (policy.active && policy.protect_ai_content && !progress?.is_series_completed)
+    (policy.active && policy.protect_ai_content && !progress?.is_series_completed)
   );
 
   const primarySummaryText = popupCanShowDetails
@@ -625,16 +625,16 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
     : "";
   const ownGuideText =
     popupCanShowDetails &&
-    episodeDetail?.extended_summary_own?.trim() &&
-    episodeDetail.extended_summary_own.trim() !== primarySummaryText &&
-    episodeDetail.extended_summary_own.trim() !== (episodeDetail.expanded_description || "").trim()
+      episodeDetail?.extended_summary_own?.trim() &&
+      episodeDetail.extended_summary_own.trim() !== primarySummaryText &&
+      episodeDetail.extended_summary_own.trim() !== (episodeDetail.expanded_description || "").trim()
       ? episodeDetail.extended_summary_own.trim()
       : "";
   const externalSynopsis =
     popupCanShowDetails &&
-    episodeDetail?.external_metadata?.synopsis?.trim() &&
-    episodeDetail.external_metadata.synopsis.trim() !== primarySummaryText &&
-    episodeDetail.external_metadata.synopsis.trim() !== (episodeDetail?.extended_summary_own || "").trim()
+      episodeDetail?.external_metadata?.synopsis?.trim() &&
+      episodeDetail.external_metadata.synopsis.trim() !== primarySummaryText &&
+      episodeDetail.external_metadata.synopsis.trim() !== (episodeDetail?.extended_summary_own || "").trim()
       ? episodeDetail.external_metadata.synopsis.trim()
       : "";
   const externalProviders = popupCanShowDetails
@@ -659,18 +659,18 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
   );
   const hasExternalAttribution = Boolean(
     popupCanShowDetails &&
-      episodeDetail?.external_metadata &&
-      (externalSynopsis ||
-        externalProviders.length > 0 ||
-        externalProviderName ||
-        sanitizedCitationsHtml ||
-        sanitizedSearchSuggestionsHtml)
+    episodeDetail?.external_metadata &&
+    (externalSynopsis ||
+      externalProviders.length > 0 ||
+      externalProviderName ||
+      sanitizedCitationsHtml ||
+      sanitizedSearchSuggestionsHtml)
   );
 
   const distinctSpoilerRecap =
     popupCanShowDetails &&
-    episodeDetail?.expanded_description?.trim() &&
-    episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
+      episodeDetail?.expanded_description?.trim() &&
+      episodeDetail.expanded_description.trim() !== (episodeDetail.summary || "").trim()
       ? episodeDetail.expanded_description.trim()
       : "";
   const funnyLines = popupCanShowDetails ? episodeDetail?.funny_lines ?? [] : [];
@@ -679,10 +679,10 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
   const productionNotes = popupCanShowDetails ? (episodeDetail?.production_notes || "").trim() : "";
   const hasExpandedContent = Boolean(
     distinctSpoilerRecap ||
-      funnyLines.length > 0 ||
-      futureReferences.length > 0 ||
-      contradictions.length > 0 ||
-      productionNotes
+    funnyLines.length > 0 ||
+    futureReferences.length > 0 ||
+    contradictions.length > 0 ||
+    productionNotes
   );
 
   const safePopupTitle = episodeDetail
@@ -690,8 +690,8 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
       ? episodeDetail.name
       : `Episode ${episodeDetail.episode_number}`
     : selectedEpisodeNum !== null
-    ? `Episode ${selectedEpisodeNum}`
-    : "Episode details";
+      ? `Episode ${selectedEpisodeNum}`
+      : "Episode details";
 
   const episodePopupNode =
     selectedEpisodeNum !== null ? (
@@ -1142,8 +1142,8 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
               season.season_number === 0
                 ? `${season.episode_count} ep`
                 : season.year
-                ? `S${season.season_number}`
-                : `${season.episode_count} ep`;
+                  ? `S${season.season_number}`
+                  : `${season.episode_count} ep`;
 
             return (
               <button
@@ -1191,7 +1191,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
                   const epUpNext = Boolean(
                     progress?.next_episode
                       ? progress.next_episode.season_number === sNum &&
-                          progress.next_episode.episode_number === ep.episode_number
+                      progress.next_episode.episode_number === ep.episode_number
                       : ep.is_up_next
                   );
                   const epProtected = policy.active && !epWatched;
@@ -1204,9 +1204,8 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActiv
                     <button
                       key={`${sNum}-${ep.episode_number}`}
                       type="button"
-                      className={`episode-card ${isActive ? "active" : ""} ${epUpNext ? "is-up-next" : ""} ${
-                        epWatched ? "is-watched" : ""
-                      }`}
+                      className={`episode-card ${isActive ? "active" : ""} ${epUpNext ? "is-up-next" : ""} ${epWatched ? "is-watched" : ""
+                        }`}
                       onClick={() => handleSelectEpisode(ep)}
                     >
                       <div className="episode-still-wrapper">
