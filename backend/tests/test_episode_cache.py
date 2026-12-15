@@ -558,3 +558,80 @@ def test_http_episodes_endpoints_end_to_end():
         r_show = client.get("/api/episodes/shows/the-big-bang-theory")
         assert r_show.status_code == 200
         assert len(r_show.json()["episodes"]) == 1
+
+
+def test_production_config_defaults_episode_cache_to_firestore_and_fails_closed():
+    import importlib
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import app.config as config
+
+    base_prod_env = {
+        "ENVIRONMENT": "production",
+        "AUTH_ENABLED": "true",
+        "AUTH_MODE": "allowlist",
+        "AUTH_ALLOWED_EMAILS": "user@example.com",
+        "AUTH_ALLOWED_ORIGINS": "https://cinequeue.example.com",
+        "FIREBASE_PROJECT_ID": "cinequeue-inouye-2026",
+        "FIREBASE_API_KEY": "mock_key",
+        "EPISODE_CACHE_BACKEND": "",
+        "WATCHLIST_BACKEND": "sqlite",
+    }
+    try:
+        with patch.dict("os.environ", base_prod_env):
+            importlib.reload(config)
+            assert config.EPISODE_CACHE_BACKEND == "firestore"
+
+        with patch.dict("os.environ", {**base_prod_env, "EPISODE_CACHE_BACKEND": "memory"}):
+            with pytest.raises(ValueError, match="EPISODE_CACHE_BACKEND"):
+                importlib.reload(config)
+    finally:
+        importlib.reload(config)
+
+    cloudrun_env = (Path(__file__).resolve().parents[2] / "cloudrun-env.yaml").read_text(encoding="utf-8")
+    assert 'EPISODE_CACHE_BACKEND: "firestore"' in cloudrun_env
+    assert 'FIRESTORE_DATABASE: "(default)"' in cloudrun_env
+
+
+def test_byok_requires_authenticated_user_when_auth_enabled(client_with_auth):
+    r_ep = client_with_auth.get(
+        "/api/episodes/tbbt%20s05e03",
+        headers={"X-User-Api-Key": "custom-byok-key"},
+    )
+    assert r_ep.status_code == 401
+
+    r_status = client_with_auth.get(
+        "/api/episodes/tv:the-big-bang-theory:s05e03/metadata-status",
+        headers={"X-User-Api-Key": "custom-byok-key"},
+    )
+    assert r_status.status_code == 401
+
+
+@pytest.mark.parametrize("bad_user", [None, type("U", (), {"uid": ""})(), type("U", (), {"uid": "   "})()])
+def test_byok_returns_401_if_user_uid_missing_or_blank(bad_user):
+    from app.auth import get_current_user
+    from app.main import app
+
+    repo = InMemoryEpisodeCacheRepository()
+    provider = FakeProvider()
+
+    with TestClient(app) as client:
+        app.state.episode_cache_repo = repo
+        app.state.episode_cache_service = EpisodeCacheService(repo=repo, provider=provider)
+        app.dependency_overrides[get_current_user] = lambda: bad_user
+        try:
+            r_ep = client.get(
+                "/api/episodes/tbbt%20s05e03",
+                headers={"X-User-Api-Key": "custom-byok-key"},
+            )
+            assert r_ep.status_code == 401
+
+            r_status = client.get(
+                "/api/episodes/tv:the-big-bang-theory:s05e03/metadata-status",
+                headers={"X-User-Api-Key": "custom-byok-key"},
+            )
+            assert r_status.status_code == 401
+            assert len(provider.fetch_episode_calls) == 0
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)

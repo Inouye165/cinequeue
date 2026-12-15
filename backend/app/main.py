@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict, deque
@@ -88,10 +89,14 @@ async def lifespan(app: FastAPI):
     from app.services.episode_cache_service import EpisodeCacheService
     from app.services.episode_metadata_provider import CinequeueMetadataProvider
 
-    effective_cache_backend = config.EPISODE_CACHE_BACKEND or (
-        "firestore" if WATCHLIST_BACKEND == "firestore" else "memory"
-    )
+    effective_cache_backend = config.EPISODE_CACHE_BACKEND
     shared_firestore_client = getattr(app.state.watchlist_repo, "_db", None)
+    strict_firestore = (
+        WATCHLIST_BACKEND == "firestore"
+        or shared_firestore_client is not None
+        or bool(os.getenv("K_SERVICE"))
+        or bool(os.getenv("FIRESTORE_EMULATOR_HOST"))
+    )
     try:
         app.state.episode_cache_repo = create_episode_cache_repository(
             project=GOOGLE_CLOUD_PROJECT or None,
@@ -100,9 +105,12 @@ async def lifespan(app: FastAPI):
             firestore_client=shared_firestore_client if effective_cache_backend == "firestore" else None,
         )
     except Exception as e:
-        if ENVIRONMENT == "production":
+        if strict_firestore:
             raise
-        logger.warning("Falling back to in-memory episode cache repository in development: %s", e)
+        logger.warning(
+            "Falling back to in-memory episode cache repository (non-Firestore watchlist/local test mode): %s",
+            e,
+        )
         app.state.episode_cache_repo = create_episode_cache_repository(backend="memory")
 
     app.state.episode_cache_service = EpisodeCacheService(

@@ -34,6 +34,10 @@ class EpisodeKeyError(ValueError):
     """Raised when an episode canonical key or show slug is invalid."""
 
 
+class EpisodeAuthError(PermissionError):
+    """Raised when a BYOK request lacks an authenticated user ID."""
+
+
 class EpisodeFetchError(RuntimeError):
     """Raised when upstream episode generation/lookup fails on a cache miss."""
 
@@ -62,7 +66,7 @@ class EpisodeCacheService:
         cleaned_key = (user_api_key or "").strip() or None
         is_byok = cleaned_key is not None
         if is_byok and (not user_id or not str(user_id).strip()):
-            raise EpisodeKeyError("Authenticated user is required when supplying a custom API key")
+            raise EpisodeAuthError("Authenticated user is required when supplying a custom API key")
         uid = str(user_id).strip() if user_id and str(user_id).strip() else None
         scope_key = f"user:{uid}" if is_byok else "shared"
         return is_byok, cleaned_key, scope_key

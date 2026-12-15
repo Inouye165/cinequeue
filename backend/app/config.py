@@ -36,9 +36,6 @@ DB_PATH = DATA_DIR / "watchlist.db"
 # Watchlist storage backend: "sqlite" (default for local dev) or "firestore"
 WATCHLIST_BACKEND = os.getenv("WATCHLIST_BACKEND", "sqlite")
 
-# Episode cache storage backend: "firestore" (default when WATCHLIST_BACKEND=firestore) or "memory"
-EPISODE_CACHE_BACKEND = os.getenv("EPISODE_CACHE_BACKEND", "").strip().lower()
-
 # Google Cloud project ID & Firestore database — used by the Firestore client when set
 GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
 FIRESTORE_DATABASE = os.getenv("FIRESTORE_DATABASE", "(default)").strip() or "(default)"
@@ -47,6 +44,20 @@ PORT = int(os.getenv("PORT", "8080"))
 
 # --- Authentication Configuration ---
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+
+# Episode cache storage backend: "firestore" (required/default in production or when WATCHLIST_BACKEND=firestore) or "memory"
+_raw_episode_cache_backend = os.getenv("EPISODE_CACHE_BACKEND", "").strip().lower()
+if _raw_episode_cache_backend:
+    EPISODE_CACHE_BACKEND = _raw_episode_cache_backend
+elif ENVIRONMENT == "production" or WATCHLIST_BACKEND == "firestore":
+    EPISODE_CACHE_BACKEND = "firestore"
+else:
+    EPISODE_CACHE_BACKEND = "memory"
+
+if EPISODE_CACHE_BACKEND not in {"firestore", "memory"}:
+    raise ValueError("EPISODE_CACHE_BACKEND must be 'firestore' or 'memory'")
+if ENVIRONMENT == "production" and EPISODE_CACHE_BACKEND != "firestore":
+    raise ValueError("EPISODE_CACHE_BACKEND must be 'firestore' when ENVIRONMENT is 'production'")
 AUTH_ENABLED = os.getenv("AUTH_ENABLED", "false").strip().lower() == "true"
 AUTH_MODE = os.getenv("AUTH_MODE", "allowlist").strip().lower()
 if AUTH_MODE not in {"allowlist", "approval"}:
