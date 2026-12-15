@@ -408,6 +408,35 @@ def test_session_restore_header_cannot_bypass_recent_auth_without_valid_cookie(c
         assert res.status_code == 401
 
 
+def test_session_restore_with_valid_cookie_renews_sliding_session(client_with_auth):
+    from app.config import SESSION_COOKIE_NAME
+
+    csrf_resp = client_with_auth.get("/api/auth/csrf")
+    csrf_token = csrf_resp.json()["csrf_token"]
+    valid_origin = "https://cinequeue-7tvty3vmvq-uw.a.run.app"
+    ten_days_ago = int(time.time()) - 10 * 24 * 60 * 60
+
+    client_with_auth.cookies.set(SESSION_COOKIE_NAME, "existing_valid_cookie")
+    with patch("firebase_admin.auth.verify_session_cookie", return_value={
+        "uid": "user_sliding",
+        "email": "inouye165@gmail.com",
+        "auth_time": ten_days_ago,
+    }), patch("firebase_admin.auth.verify_id_token", return_value={
+        "uid": "user_sliding",
+        "email": "inouye165@gmail.com",
+        "email_verified": True,
+        "auth_time": ten_days_ago,
+    }), patch("firebase_admin.auth.create_session_cookie", return_value="renewed_session_cookie"):
+        res = client_with_auth.post(
+            "/api/auth/session",
+            json={"id_token": "restored_tok", "csrf_token": csrf_token},
+            headers={"Origin": valid_origin, "X-Session-Restore": "1"},
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "success"
+        assert any("renewed_session_cookie" in c for c in res.headers.get_list("set-cookie"))
+
+
 def test_revoked_session_cookie_is_rejected_by_get_current_user(client_with_auth):
     from app.auth import record_user_session_revocation, reset_revoked_sessions
 

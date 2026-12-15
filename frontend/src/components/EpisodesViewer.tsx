@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
+import { useOptionalAuth } from "../context/AuthContext";
 import { useSpoilerContext } from "../context/SpoilerContext";
 import type {
   EffectiveSpoilerPolicy,
@@ -25,6 +26,8 @@ interface Props {
   tmdbId: number;
   showTitle: string;
   initialSeasons?: MediaItem["seasons"];
+  isCloudActive?: boolean;
+  onSignIn?: () => void;
 }
 
 function safeImageUrl(rawUrl?: string | null): string | null {
@@ -106,7 +109,9 @@ function CastAvatarGrid({ members }: { members: EpisodeCastMember[] }) {
   );
 }
 
-export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
+export function EpisodesViewer({ tmdbId, showTitle, initialSeasons, isCloudActive, onSignIn }: Props) {
+  const auth = useOptionalAuth();
+  const cloudActive = isCloudActive ?? (auth ? Boolean(auth.user && auth.sessionReady) : true);
   const spoiler = useSpoilerContext();
   const progress = spoiler?.getSeriesProgress(tmdbId);
   const policy: EffectiveSpoilerPolicy = spoiler
@@ -172,6 +177,11 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     setSeasonsError(null);
 
     let cancelled = false;
+    if (!cloudActive || !navigator.onLine) {
+      setSeasonsLoading(false);
+      return;
+    }
+
     setSeasonsLoading(seededSeasons.length === 0);
     api
       .tvSeasons(tmdbId)
@@ -196,7 +206,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [tmdbId, seededSeasons]);
+  }, [tmdbId, seededSeasons, cloudActive]);
 
   const handleSelectSeason = async (seasonNumber: number, bypassCache = false) => {
     const reqId = ++seasonReqIdRef.current;
@@ -214,6 +224,19 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     if (memCached) {
       setSeasonData(memCached);
       setSeasonLoading(false);
+      return;
+    }
+
+    if (!cloudActive) {
+      setSeasonData(null);
+      setSeasonLoading(false);
+      setSeasonError("Sign in to sync to load episode lists and guides.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setSeasonData(null);
+      setSeasonLoading(false);
+      setSeasonError("Connect to the internet to load episodes for this season.");
       return;
     }
 
@@ -235,6 +258,7 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
   };
 
   const refreshSeasonQuietly = async (seasonNumber: number) => {
+    if (!cloudActive || !navigator.onLine) return;
     const reqId = ++seasonReqIdRef.current;
     try {
       const data = await api.tvSeasonEpisodes(tmdbId, seasonNumber);
@@ -270,6 +294,19 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
       return;
     }
 
+    if (!cloudActive) {
+      setEpisodeDetail(null);
+      setEpisodeLoading(false);
+      setEpisodeError("Sign in to sync to load episode details.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setEpisodeDetail(null);
+      setEpisodeLoading(false);
+      setEpisodeError("Connect to the internet to load episode details.");
+      return;
+    }
+
     setEpisodeDetail(null);
     setEpisodeLoading(true);
     try {
@@ -297,6 +334,14 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     const sNum = episodeDetail?.season_number ?? selectedSeasonNum;
     const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
     if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
+    if (!cloudActive) {
+      setEpisodeError("Sign in to sync to load episode details.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setEpisodeError("Connect to the internet to load episode details.");
+      return;
+    }
     const key = `${sNum}:${epNum}`;
     const reqId = ++episodeReqIdRef.current;
     setEpisodeError(null);
@@ -325,6 +370,22 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
     const sNum = episodeDetail?.season_number ?? selectedSeasonNum;
     const epNum = episodeDetail?.episode_number ?? selectedEpisodeNum;
     if (sNum === null || sNum === undefined || epNum === null || epNum === undefined) return;
+    if (!cloudActive) {
+      if (episodeDetail) {
+        setMutationError("Sign in to sync to refresh episode details.");
+      } else {
+        setEpisodeError("Sign in to sync to refresh episode details.");
+      }
+      return;
+    }
+    if (!navigator.onLine) {
+      if (episodeDetail) {
+        setMutationError("Connect to the internet to refresh episode details.");
+      } else {
+        setEpisodeError("Connect to the internet to refresh episode details.");
+      }
+      return;
+    }
     const cacheKey = `${sNum}:${epNum}`;
     const isRevealed = revealedKey === cacheKey;
     const reqId = ++episodeReqIdRef.current;
@@ -877,6 +938,30 @@ export function EpisodesViewer({ tmdbId, showTitle, initialSeasons }: Props) {
           </p>
         </div>
       </div>
+
+      {!cloudActive && (
+        <div
+          className="episodes-auth-notice"
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            flexWrap: "wrap",
+            marginBottom: "12px",
+          }}
+        >
+          <p className="episodes-status-msg" style={{ margin: 0 }}>
+            Sign in to sync to load full episode lists and guides.
+          </p>
+          {onSignIn ? (
+            <button type="button" className="pill-button secondary" onClick={onSignIn}>
+              Sign in to sync
+            </button>
+          ) : null}
+        </div>
+      )}
 
       {seasonsLoading && seasons.length === 0 ? (
         <p className="episodes-status-msg">Loading seasons…</p>

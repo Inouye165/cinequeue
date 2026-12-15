@@ -34,6 +34,8 @@ interface Props {
   onMoveToQueue: () => void;
   onUpdateWatchOptions: (watchFreeStreaming: boolean, watchOnSaleBuy: boolean) => void;
   userServices?: Set<string>;
+  isCloudActive?: boolean;
+  onSignIn?: () => void;
 }
 
 const TRAILER_KEY_RE = /^[A-Za-z0-9_-]{6,20}$/;
@@ -134,6 +136,8 @@ export function DetailModal({
   onMoveToQueue,
   onUpdateWatchOptions,
   userServices,
+  isCloudActive,
+  onSignIn,
 }: Props) {
   const providers = details.watch_providers?.categories ?? {};
   const playTarget = resolveMediaPlayTarget(details, userServices);
@@ -540,6 +544,8 @@ export function DetailModal({
                 tmdbId={details.id}
                 showTitle={details.title}
                 initialSeasons={details.seasons}
+                isCloudActive={isCloudActive}
+                onSignIn={onSignIn}
               />
             </div>
           ) : null}

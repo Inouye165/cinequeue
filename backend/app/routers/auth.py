@@ -458,27 +458,21 @@ async def create_session(
         await log_failure(email, "cookie_response_failed", 401)
         raise HTTPException(status_code=401, detail="Invalid ID token or session generation failed")
 
-@router.get("/me", response_model=CurrentUser)
-async def get_me(
+def _queue_session_restoration_audit(
     request: Request,
-    response: Response,
     background_tasks: BackgroundTasks,
-    current_user: CurrentUser = Depends(get_current_user)
-):
-    """Retrieve minimal current user details if authenticated, recording session restoration in access audit log in background."""
-    t_start = time.perf_counter()
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-
-    correlation_id = request.headers.get("x-correlation-id") or uuid.uuid4().hex[:12]
+    current_user: Optional[CurrentUser],
+    endpoint: str,
+    correlation_id: str,
+) -> None:
+    """Queue deduplicated session restoration audit logging and emit structured auth audit log."""
     repo = getattr(request.app.state, "watchlist_repo", None) if hasattr(request.app, "state") else None
 
     if repo and current_user and current_user.email:
         ip_address = extract_client_ip(request)
         user_agent = request.headers.get("user-agent", "unknown")
         timestamp = repo.utc_now_iso()
-        
+
         def async_log_session_restoration():
             try:
                 is_dup = repo.should_deduplicate_session_restoration(
@@ -503,13 +497,102 @@ async def get_me(
 
     log_auth_audit_event(
         request=request,
-        endpoint="/api/auth/me",
+        endpoint=endpoint,
         email=current_user.email if current_user else "unknown",
         auth_result="success",
         reason="session_restoration",
         audit_write_attempted=True,
         audit_write_result="background_queued",
         http_status=200,
+        correlation_id=correlation_id,
+    )
+
+
+@router.get("/session-status")
+async def get_session_status(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+):
+    """Non-401 probe returning current cloud session state and cookie expiry metadata."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+
+    if not config.AUTH_ENABLED:
+        local_user = CurrentUser(
+            uid="local_test_user",
+            email="local@test.com",
+            display_name="Local Developer",
+            photo_url=None,
+        )
+        return {
+            "authenticated": True,
+            "user": local_user.model_dump(),
+            "session_expires_at": None,
+            "can_renew": False,
+        }
+
+    correlation_id = request.headers.get("x-correlation-id") or uuid.uuid4().hex[:12]
+    try:
+        current_user = await get_current_user(
+            request=request,
+            session_cookie=request.cookies.get(config.SESSION_COOKIE_NAME),
+        )
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return {
+                "authenticated": False,
+                "user": None,
+                "session_expires_at": None,
+                "can_renew": False,
+                "reason": "unauthenticated",
+            }
+        if exc.status_code == 403:
+            return {
+                "authenticated": False,
+                "user": None,
+                "session_expires_at": None,
+                "can_renew": False,
+                "reason": "forbidden",
+                "detail": exc.detail,
+            }
+        raise
+
+    _queue_session_restoration_audit(
+        request=request,
+        background_tasks=background_tasks,
+        current_user=current_user,
+        endpoint="/api/auth/session-status",
+        correlation_id=correlation_id,
+    )
+    return {
+        "authenticated": True,
+        "user": current_user.model_dump(),
+        "session_expires_at": getattr(request.state, "session_expires_at", None),
+        "can_renew": bool(getattr(request.state, "used_cookie_auth", False)),
+    }
+
+
+@router.get("/me", response_model=CurrentUser)
+async def get_me(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    current_user: CurrentUser = Depends(get_current_user)
+):
+    """Retrieve minimal current user details if authenticated, recording session restoration in access audit log in background."""
+    t_start = time.perf_counter()
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+
+    correlation_id = request.headers.get("x-correlation-id") or uuid.uuid4().hex[:12]
+    _queue_session_restoration_audit(
+        request=request,
+        background_tasks=background_tasks,
+        current_user=current_user,
+        endpoint="/api/auth/me",
         correlation_id=correlation_id,
     )
 

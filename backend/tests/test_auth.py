@@ -998,3 +998,83 @@ def test_reason_filtering_in_repository(client_with_auth):
     assert len(restoration_logs) == 1
     assert restoration_logs[0]["reason"] == "session_restoration"
 
+
+def test_session_status_unauthenticated_returns_200(client_with_auth):
+    """Unauthenticated GET /api/auth/session-status returns 200 without raising 401."""
+    res = client_with_auth.get("/api/auth/session-status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["authenticated"] is False
+    assert data["user"] is None
+    assert data["session_expires_at"] is None
+    assert data["can_renew"] is False
+    assert data["reason"] == "unauthenticated"
+    assert "no-store" in res.headers.get("cache-control", "")
+
+
+@patch("app.auth.auth.verify_session_cookie")
+def test_session_status_valid_cookie_returns_expiry_and_can_renew(mock_verify_cookie, client_with_auth):
+    """Valid session cookie returns user details, exp claim, and can_renew=True."""
+    from app.config import SESSION_COOKIE_NAME
+
+    exp_ts = int(time.time()) + 12345
+    mock_verify_cookie.return_value = {
+        "uid": "uid_status",
+        "email": "inouye165@gmail.com",
+        "name": "Status User",
+        "exp": exp_ts,
+        "auth_time": int(time.time()) - 600,
+    }
+    client_with_auth.cookies.set(SESSION_COOKIE_NAME, "valid_status_cookie")
+
+    res = client_with_auth.get("/api/auth/session-status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["authenticated"] is True
+    assert data["user"]["uid"] == "uid_status"
+    assert data["user"]["email"] == "inouye165@gmail.com"
+    assert data["session_expires_at"] == exp_ts
+    assert data["can_renew"] is True
+
+
+@patch("app.auth.auth.verify_session_cookie")
+def test_session_status_revoked_or_invalid_cookie_returns_200_unauthenticated(mock_verify_cookie, client_with_auth):
+    """Invalid or revoked session cookie returns 200 authenticated=False with reason=unauthenticated."""
+    from firebase_admin import auth as fb_auth
+    from app.config import SESSION_COOKIE_NAME
+
+    mock_verify_cookie.side_effect = fb_auth.RevokedSessionCookieError("revoked")
+    client_with_auth.cookies.set(SESSION_COOKIE_NAME, "revoked_cookie")
+
+    res = client_with_auth.get("/api/auth/session-status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["authenticated"] is False
+    assert data["user"] is None
+    assert data["reason"] == "unauthenticated"
+
+
+@patch("app.auth.auth.verify_session_cookie")
+def test_session_status_pending_user_returns_200_forbidden(mock_verify_cookie, client_with_auth):
+    """Pending/unapproved user returns 200 authenticated=False with reason=forbidden."""
+    from app.config import SESSION_COOKIE_NAME
+
+    repo = client_with_auth.app.state.watchlist_repo
+    repo.create_user_approval("pending_status@example.com", "pending", repo.utc_now_iso())
+
+    mock_verify_cookie.return_value = {
+        "uid": "uid_pending",
+        "email": "pending_status@example.com",
+        "exp": int(time.time()) + 3600,
+    }
+    client_with_auth.cookies.set(SESSION_COOKIE_NAME, "pending_cookie")
+
+    res = client_with_auth.get("/api/auth/session-status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["authenticated"] is False
+    assert data["user"] is None
+    assert data["reason"] == "forbidden"
+    assert "pending" in data["detail"].lower()
+
+
