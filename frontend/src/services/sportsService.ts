@@ -109,6 +109,15 @@ function prefsKey(ownerId: string): string {
   return `sports_prefs:${ownerId}`;
 }
 
+export function smallLogo(url: string, size?: number): string;
+export function smallLogo(url?: string | null, size?: number): string | undefined;
+export function smallLogo(url?: string | null, size: number = 64): string | undefined {
+  if (!url) return url ?? undefined;
+  const match = url.match(/^https?:\/\/a\.espncdn\.com(\/i\/teamlogos\/[^?]+\.png)(?:\?.*)?$/i);
+  if (!match) return url;
+  return `https://a.espncdn.com/combiner/i?img=${match[1]}&w=${size}&h=${size}`;
+}
+
 function scheduleKey(ownerId: string = "local"): string {
   return `sports_schedule:${ownerId}`;
 }

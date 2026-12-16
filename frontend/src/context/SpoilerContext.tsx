@@ -204,40 +204,53 @@ export function SpoilerProvider({
     }
   }, [isCloudActive, ownerId, persistLocalPrefs]);
 
-  // Reset and rehydrate cleanly whenever ownerId or cloud status changes (prevents cross-account flash)
+  const prevOwnerIdRef = useRef<string | null>(null);
+  const localHydratedOwnerRef = useRef<string | null>(null);
+
+  // Reset and rehydrate cleanly whenever ownerId changes (prevents cross-account flash
+  // while keeping local hydrated data on screen when cloud status flips false -> true)
   useEffect(() => {
-    const gen = ++generationRef.current;
-    inFlightShowsRef.current.clear();
-    setPreferences(DEFAULT_SPOILER_PREFERENCES);
-    setPreferencesLoaded(false);
-    setProgressByTmdbId({});
-    setContinueWatching([]);
-    setMutatingShowIds({});
-    setUndoByTmdbId({});
+    const ownerChanged = prevOwnerIdRef.current !== ownerId;
+    prevOwnerIdRef.current = ownerId;
+    const gen = ownerChanged ? ++generationRef.current : generationRef.current;
+
+    if (ownerChanged) {
+      localHydratedOwnerRef.current = null;
+      inFlightShowsRef.current.clear();
+      setPreferences(DEFAULT_SPOILER_PREFERENCES);
+      setPreferencesLoaded(false);
+      setProgressByTmdbId({});
+      setContinueWatching([]);
+      setMutatingShowIds({});
+      setUndoByTmdbId({});
+    }
 
     let cancelled = false;
 
     async function hydrate() {
-      try {
-        const [localPrefsRow, localProgRow] = await Promise.all([
-          db.localMetadata.get(`spoiler_prefs:${ownerId}`).catch(() => undefined),
-          db.localMetadata.get(`tv_progress:${ownerId}`).catch(() => undefined),
-        ]);
-        if (cancelled || generationRef.current !== gen) return;
-        if (localPrefsRow?.value && typeof localPrefsRow.value === "object") {
-          setPreferences({
-            ...DEFAULT_SPOILER_PREFERENCES,
-            ...(localPrefsRow.value as Partial<SpoilerPreferences>),
-          });
-        }
-        if (localProgRow?.value && typeof localProgRow.value === "object") {
-          setProgressByTmdbId(localProgRow.value as Record<number, TvSeriesProgress>);
-        }
-      } catch {
-        // Keep safe defaults
-      } finally {
-        if (!cancelled && generationRef.current === gen) {
-          setPreferencesLoaded(true);
+      if (localHydratedOwnerRef.current !== ownerId) {
+        try {
+          const [localPrefsRow, localProgRow] = await Promise.all([
+            db.localMetadata.get(`spoiler_prefs:${ownerId}`).catch(() => undefined),
+            db.localMetadata.get(`tv_progress:${ownerId}`).catch(() => undefined),
+          ]);
+          if (cancelled || generationRef.current !== gen) return;
+          if (localPrefsRow?.value && typeof localPrefsRow.value === "object") {
+            setPreferences({
+              ...DEFAULT_SPOILER_PREFERENCES,
+              ...(localPrefsRow.value as Partial<SpoilerPreferences>),
+            });
+          }
+          if (localProgRow?.value && typeof localProgRow.value === "object") {
+            setProgressByTmdbId(localProgRow.value as Record<number, TvSeriesProgress>);
+          }
+          localHydratedOwnerRef.current = ownerId;
+        } catch {
+          // Keep safe defaults
+        } finally {
+          if (!cancelled && generationRef.current === gen) {
+            setPreferencesLoaded(true);
+          }
         }
       }
 

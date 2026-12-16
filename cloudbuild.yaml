@@ -85,7 +85,7 @@ steps:
         "--platform=managed",
         "--region=${_REGION}",
         "--allow-unauthenticated",
-        "--min-instances=0",
+        "--min-instances=1",
         "--max-instances=1",
         "--cpu-boost",
         "--service-account=${_RUNTIME_SERVICE_ACCOUNT}",

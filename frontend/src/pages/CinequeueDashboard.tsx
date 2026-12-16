@@ -28,7 +28,7 @@ const SportsGameDetailModal = lazy(() =>
 );
 import { localMovieToRatedMovie, localMovieToWatchlistItem, movieService, normalizePosterPath } from "../services/movieService";
 import { db } from "../db/cinequeueDb";
-import { DEFAULT_CATALOG, sportsService } from "../services/sportsService";
+import { DEFAULT_CATALOG, smallLogo, sportsService } from "../services/sportsService";
 import { syncService } from "../services/syncService";
 import { formatPosterUrl } from "../utils/mediaUtils";
 import { buildQueueAvailabilityStatus, sortQueueItems } from "../utils/queueStatusUtils";
@@ -116,6 +116,10 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
   selectedRef.current = selected;
   const immediateSearchRef = useRef(false);
   const sportsRequestIdRef = useRef(0);
+  const sportsNetworkFetchedRef = useRef<{ ownerId: string; withCloud: boolean } | null>(null);
+  const spoilerPrefSignatureRef = useRef<string | null>(null);
+  const [discoverySpoilerVersion, setDiscoverySpoilerVersion] = useState(0);
+  const consumedSpoilerVersionRef = useRef(0);
 
   const closeDetails = useCallback(() => {
     detailRequestIdRef.current++;
@@ -171,9 +175,10 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
   const loadSportsData = useCallback(async (forceRefresh = false) => {
     const reqId = ++sportsRequestIdRef.current;
     const targetOwner = ownerId;
+    const isCloudAuth = Boolean(user);
+    sportsNetworkFetchedRef.current = { ownerId: targetOwner, withCloud: isCloudAuth };
     setSportsLoading(true);
     try {
-      const isCloudAuth = Boolean(user);
       const [prefs, cat, sched] = await Promise.all([
         isCloudAuth
           ? sportsService.syncPreferencesFromServer(targetOwner)
@@ -212,16 +217,69 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }
   }, [ownerId, user]);
 
+  // On mount / owner change, load local sports preferences & instant schedule without blocking startup network.
   useEffect(() => {
-    void loadSportsData(false);
-  }, [loadSportsData]);
+    let active = true;
+    const targetOwner = ownerId;
+    setSportsPrefs(sportsService.getInstantPreferences(targetOwner));
+    setSportsGames(sportsService.getInstantSchedule(targetOwner));
+    void sportsService.getLocalPreferences(targetOwner).then((prefs) => {
+      if (active && ownerIdRef.current === targetOwner) {
+        setSportsPrefs(prefs);
+      }
+    });
+
+    // Defer background sports refresh until browser is idle (or 3s) for the Tonight strip.
+    if (sportsNetworkFetchedRef.current?.ownerId === targetOwner) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const triggerIdleSportsLoad = () => {
+      if (!active || ownerIdRef.current !== targetOwner) return;
+      if (sportsNetworkFetchedRef.current?.ownerId === targetOwner) return;
+      void loadSportsData(false);
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+    if (typeof win.requestIdleCallback === "function") {
+      idleId = win.requestIdleCallback(triggerIdleSportsLoad, { timeout: 3000 });
+    } else {
+      timerId = window.setTimeout(triggerIdleSportsLoad, 3000);
+    }
+
+    return () => {
+      active = false;
+      if (idleId !== undefined && typeof win.cancelIdleCallback === "function") {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+    // Intentionally omit `user` / `loadSportsData`: changing from null -> user must NOT trigger
+    // sports network requests unless the Sports tab is open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerId]);
 
   useEffect(() => {
     if (tab !== "sports") return;
+    const fetched = sportsNetworkFetchedRef.current;
+    const isCloudAuth = Boolean(user);
+    if (!fetched || fetched.ownerId !== ownerId || (isCloudAuth && !fetched.withCloud)) {
+      void loadSportsData(false);
+      return;
+    }
     if (sportsService.isScheduleStale(ownerId, 60_000)) {
       void refreshSportsScheduleOnly(false);
     }
-  }, [tab, ownerId, refreshSportsScheduleOnly]);
+  }, [tab, ownerId, user, loadSportsData, refreshSportsScheduleOnly]);
 
   const handleSaveSportsPrefs = useCallback(
     async (
@@ -356,6 +414,31 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     setError(null);
   }, [tab]);
 
+  // Track explicit user-initiated spoiler preference changes after initial hydration so
+  // startup default -> loaded transitions don't re-trigger discovery fetches.
+  const spoilerEnabledPref = spoiler?.preferences.enabled;
+  const spoilerArtworkPref = spoiler?.preferences.hide_future_season_artwork;
+  const spoilerSummariesPref = spoiler?.preferences.hide_future_summaries;
+  const spoilerPrefsLoaded = spoiler?.preferencesLoaded ?? false;
+  useEffect(() => {
+    if (!spoilerPrefsLoaded) {
+      spoilerPrefSignatureRef.current = null;
+      return;
+    }
+    const sig = `${ownerId}:${spoilerEnabledPref}:${spoilerArtworkPref}:${spoilerSummariesPref}`;
+    if (spoilerPrefSignatureRef.current === null) {
+      spoilerPrefSignatureRef.current = sig;
+      return;
+    }
+    if (spoilerPrefSignatureRef.current !== sig) {
+      const prevOwner = spoilerPrefSignatureRef.current.split(":")[0];
+      spoilerPrefSignatureRef.current = sig;
+      if (prevOwner === ownerId) {
+        setDiscoverySpoilerVersion((v) => v + 1);
+      }
+    }
+  }, [ownerId, spoilerPrefsLoaded, spoilerEnabledPref, spoilerArtworkPref, spoilerSummariesPref]);
+
   // Handle remote data fetching when tab is a remote tab (with local-first IndexedDB caching for discovery feeds)
   useEffect(() => {
     const isDiscoveryTab = ["upcoming", "theatres", "on-air", "trending"].includes(tab);
@@ -370,17 +453,21 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
       Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
 
     const fetchRemoteData = async () => {
+      let hasCachedItems = false;
       if (isDiscoveryTab) {
         const cached = await movieService.getCachedDiscoveryFeed<MediaItem>(tab, ownerId);
         if (active && cached?.items?.length) {
+          hasCachedItems = true;
           setRemoteItems(cached.items);
+          setLoading(false);
           const updatedMs = cached.updatedAt ? Date.parse(cached.updatedAt) : NaN;
           const isFresh = Number.isFinite(updatedMs) && Date.now() - updatedMs < 5 * 60 * 1000;
-          if (isFresh) {
+          const spoilerDirty = consumedSpoilerVersionRef.current !== discoverySpoilerVersion;
+          if (isFresh && !spoilerDirty) {
             setError(null);
-            setLoading(false);
             return;
           }
+          consumedSpoilerVersionRef.current = discoverySpoilerVersion;
         }
         if (!user || !navigator.onLine) {
           if (active && !cached?.items?.length) {
@@ -413,7 +500,10 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         return;
       }
 
-      setLoading(true);
+      // Keep cached cards visible during background revalidation instead of flashing a skeleton.
+      if (!hasCachedItems) {
+        setLoading(true);
+      }
       setError(null);
       try {
         let data: MediaItem[] = [];
@@ -475,7 +565,7 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
       // local tab opened mid-fetch shows its items instead of a permanent skeleton.
       setLoading(false);
     };
-  }, [tab, user, query, searchFilters, ownerId, spoiler?.preferences.enabled, spoiler?.preferences.hide_future_season_artwork, spoiler?.preferences.hide_future_summaries]);
+  }, [tab, user, query, searchFilters, ownerId, discoverySpoilerVersion]);
 
   // Refresh open TV DetailModal if spoiler protection is unlocked (e.g., series completed or protection disabled)
   const selectedId = selected?.id;
@@ -1256,13 +1346,13 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
                   </div>
                   <div className="queue-tonight-chip-matchup">
                     <span className="queue-tonight-team">
-                      {game.away_team.logo ? <img src={game.away_team.logo} alt="" className="sports-mini-logo" /> : null}
+                      {game.away_team.logo ? <img src={smallLogo(game.away_team.logo)} alt="" className="sports-mini-logo" width={16} height={16} loading="lazy" decoding="async" /> : null}
                       <strong>{game.away_team.abbr}</strong>
                       {awayScore !== null ? <span className="queue-tonight-score">{awayScore}</span> : null}
                     </span>
                     <span className="queue-tonight-at">@</span>
                     <span className="queue-tonight-team">
-                      {game.home_team.logo ? <img src={game.home_team.logo} alt="" className="sports-mini-logo" /> : null}
+                      {game.home_team.logo ? <img src={smallLogo(game.home_team.logo)} alt="" className="sports-mini-logo" width={16} height={16} loading="lazy" decoding="async" /> : null}
                       <strong>{game.home_team.abbr}</strong>
                       {homeScore !== null ? <span className="queue-tonight-score">{homeScore}</span> : null}
                     </span>

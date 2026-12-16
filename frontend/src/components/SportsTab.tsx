@@ -1,6 +1,6 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
-import { DEFAULT_TEAMS, toLocalDateKey } from "../services/sportsService";
+import { DEFAULT_TEAMS, smallLogo, toLocalDateKey } from "../services/sportsService";
 import { SportsGameDetailModal } from "./SportsGameDetailModal";
 import { launchStreamUrl, resolveGamePlayTarget } from "../utils/streamingLauncher";
 
@@ -232,9 +232,11 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
           <div className="sports-sb-team-left">
             {awayLogo && !awayLogoErr ? (
               <img
-                src={awayLogo}
+                src={smallLogo(awayLogo)}
                 alt={`${game.away_team.name} logo`}
                 className="sports-sb-logo"
+                width={26}
+                height={26}
                 loading="lazy"
                 decoding="async"
                 onError={() => setAwayLogoErr(true)}
@@ -269,9 +271,11 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
           <div className="sports-sb-team-left">
             {homeLogo && !homeLogoErr ? (
               <img
-                src={homeLogo}
+                src={smallLogo(homeLogo)}
                 alt={`${game.home_team.name} logo`}
                 className="sports-sb-logo"
+                width={26}
+                height={26}
                 loading="lazy"
                 decoding="async"
                 onError={() => setHomeLogoErr(true)}
@@ -548,7 +552,15 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
                   aria-pressed={isTracked}
                 >
                   {team.logo ? (
-                    <img src={team.logo} alt="" className="sports-team-setup-logo" loading="lazy" />
+                    <img
+                      src={smallLogo(team.logo)}
+                      alt=""
+                      className="sports-team-setup-logo"
+                      width={22}
+                      height={22}
+                      loading="lazy"
+                      decoding="async"
+                    />
                   ) : (
                     <span className="sports-team-logo-fallback">{team.abbr}</span>
                   )}
@@ -920,7 +932,17 @@ export const SportsTab: React.FC<SportsTabProps> = ({
                 <div className="sports-tracked-team-chips">
                   {trackedTeamObjects.map((team) => (
                     <span key={team.id} className="sports-tracked-team-pill">
-                      {team.logo && <img src={team.logo} alt="" className="sports-mini-logo" />}
+                      {team.logo && (
+                        <img
+                          src={smallLogo(team.logo)}
+                          alt=""
+                          className="sports-mini-logo"
+                          width={16}
+                          height={16}
+                          loading="lazy"
+                          decoding="async"
+                        />
+                      )}
                       <span>{team.abbr}</span>
                       <button
                         type="button"
