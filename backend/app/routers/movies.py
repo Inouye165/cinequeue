@@ -64,8 +64,8 @@ async def _enrich_with_watch_providers(
 
     try:
         await asyncio.wait_for(
-            asyncio.gather(*(_attach(item) for item in missing), return_exceptions=True),
-            timeout=2.5,
+            asyncio.gather(*(_attach(item) for item in missing[:8]), return_exceptions=True),
+            timeout=1.2,
         )
     except asyncio.TimeoutError:
         logger.debug("Timed out enriching some list items with watch_providers")
@@ -254,21 +254,6 @@ async def media_details(
         raise HTTPException(status_code=400, detail="media_type must be movie or tv")
     tmdb: TmdbClient = request.app.state.tmdb
     try:
-        details = await tmdb.get_details(media_type, tmdb_id)
-        
-        next_season = None
-        if media_type == "tv" and details.get("seasons"):
-            next_season = tmdb.get_next_season(details["seasons"])
-
-        # Prepare cast changes task if tv and has next_season
-        cast_changes_task = None
-        if media_type == "tv" and next_season:
-            cast_changes_task = tmdb.get_season_cast_changes(tmdb_id, next_season["season_number"])
-        else:
-            async def get_none():
-                return None
-            cast_changes_task = get_none()
-
         repo = getattr(request.app.state, "watchlist_repo", None)
 
         async def _lookup_user_rating() -> int | None:
@@ -286,31 +271,85 @@ async def media_details(
                 logger.warning(f"Could not retrieve user rating for {media_type}/{tmdb_id}: {e}")
             return None
 
-        # Concurrently fetch secondary details and user rating. The core details above are
-        # required; these sections are optional, so one failing TMDB call (429/5xx/timeout)
-        # degrades only its own section instead of failing the whole detail view with 502.
-        secondary_parts = (
-            ("watch_providers", tmdb.get_watch_providers(media_type, tmdb_id), _EMPTY_WATCH_PROVIDERS),
-            ("reviews", tmdb.get_reviews(media_type, tmdb_id), []),
-            ("release_info", tmdb.get_release_info(media_type, tmdb_id), {}),
-            ("news", fetch_news(details["title"]), []),
-            ("trailers", tmdb.get_videos(media_type, tmdb_id), []),
-            ("cast_changes", cast_changes_task, None),
-            ("user_rating", _lookup_user_rating(), None),
+        # Run core details alongside independent secondary sections concurrently.
+        # Only release_info for TV reuses details; movie release_info, watch_providers,
+        # reviews, trailers, and user_rating have zero dependency on details.
+        async def _fetch_release_info() -> dict[str, Any]:
+            if media_type == "movie":
+                return await tmdb.get_release_info(media_type, tmdb_id)
+            return {}
+
+        primary_parts = (
+            ("details", tmdb.get_details(media_type, tmdb_id)),
+            ("watch_providers", tmdb.get_watch_providers(media_type, tmdb_id)),
+            ("reviews", tmdb.get_reviews(media_type, tmdb_id)),
+            ("release_info", _fetch_release_info()),
+            ("trailers", tmdb.get_videos(media_type, tmdb_id)),
+            ("user_rating", _lookup_user_rating()),
         )
-        results = await asyncio.gather(*(part[1] for part in secondary_parts), return_exceptions=True)
+        primary_results = await asyncio.gather(*(p[1] for p in primary_parts), return_exceptions=True)
+        primary_map = {name: res for (name, _), res in zip(primary_parts, primary_results)}
+
+        details_res = primary_map["details"]
+        if isinstance(details_res, BaseException):
+            raise details_res
+        details = details_res
+
+        next_season = None
+        if media_type == "tv" and details.get("seasons"):
+            next_season = tmdb.get_next_season(details["seasons"])
+
+        async def _fetch_cast_changes():
+            if media_type == "tv" and next_season:
+                return await tmdb.get_season_cast_changes(tmdb_id, next_season["season_number"])
+            return None
+
+        async def _fetch_tv_release_info() -> dict[str, Any]:
+            return await tmdb.get_release_info("tv", tmdb_id)
+
+        async def _fetch_news_bounded() -> list[dict[str, Any]]:
+            return await asyncio.wait_for(fetch_news(details["title"]), timeout=2.0)
+
+        followup_parts = [
+            ("news", _fetch_news_bounded(), []),
+            ("cast_changes", _fetch_cast_changes(), None),
+        ]
+        if media_type == "tv":
+            followup_parts.append(("release_info", _fetch_tv_release_info(), {}))
+
+        followup_results = await asyncio.gather(*(p[1] for p in followup_parts), return_exceptions=True)
+
         secondary: dict[str, Any] = {}
-        for (name, _, default), result in zip(secondary_parts, results):
-            if isinstance(result, asyncio.CancelledError):
-                raise result
-            if isinstance(result, BaseException):
+        for name, default in (
+            ("watch_providers", _EMPTY_WATCH_PROVIDERS),
+            ("reviews", []),
+            ("release_info", {}),
+            ("trailers", []),
+            ("user_rating", None),
+        ):
+            res = primary_map[name]
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
                 logger.warning(
                     "Media details section %s unavailable for %s/%s: %s",
-                    name, media_type, tmdb_id, type(result).__name__,
+                    name, media_type, tmdb_id, type(res).__name__,
                 )
                 secondary[name] = copy.deepcopy(default)
             else:
-                secondary[name] = result
+                secondary[name] = res
+
+        for (name, _, default), res in zip(followup_parts, followup_results):
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                logger.warning(
+                    "Media details section %s unavailable for %s/%s: %s",
+                    name, media_type, tmdb_id, type(res).__name__,
+                )
+                secondary[name] = copy.deepcopy(default)
+            else:
+                secondary[name] = res
 
         logger.info(f"Media details retrieved successfully for {media_type}/{tmdb_id}")
         payload = {

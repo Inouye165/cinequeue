@@ -8,7 +8,6 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["favicon.ico", "apple-touch-icon.png", "masked-icon.svg", "icon-192.png", "icon-512.png"],
       manifest: {
         name: "CineQueue",
         short_name: "CineQueue",
@@ -87,6 +86,15 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom"],
+          dexie: ["dexie"],
+          firebase: ["firebase/app", "firebase/auth"],
+        },
+      },
+    },
   },
   test: {
     globals: true,

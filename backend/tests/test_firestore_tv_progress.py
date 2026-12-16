@@ -478,12 +478,16 @@ def test_watchlist_redaction_id_extraction_and_partial_cache_completion_guard(tm
 
     redacted = asyncio.run(spoiler_policy.redact_tv_items_for_user(repo, user_id, items))
     # First item uses tmdb_id=1418 (not SQLite row id=1), so S01E02 teaser name is preserved as watched,
-    # while partial season cache keeps is_series_completed=False so poster & overview remain protected.
+    # while partial season cache keeps is_series_completed=False so overview/backdrop remain protected and cover poster shows.
     assert redacted[0]["last_episode_to_air"]["name"] == "Bran"
-    assert redacted[0]["poster_url"] is None
+    assert redacted[0]["poster_url"] == "https://image.tmdb.org/t/p/w342/tbbt.jpg"
+    assert redacted[0]["backdrop_url"] is None
+    assert redacted[0]["artwork_protected"] is True
     assert redacted[0]["overview"] == ""
     # Second item did not crash on int("tv_1418") and stayed protected
-    assert redacted[1]["poster_url"] is None
+    assert redacted[1]["poster_url"] == "https://image.tmdb.org/t/p/w342/tbbt.jpg"
+    assert redacted[1]["backdrop_url"] is None
+    assert redacted[1]["artwork_protected"] is True
     assert redacted[1]["overview"] == ""
 
 
@@ -522,7 +526,9 @@ def test_details_partial_cache_never_marks_completed_and_seasons_summary_refresh
     details_res = c.get(f"/api/tv/{BIG_BANG_ID}")
     assert details_res.status_code == 200
     d_body = details_res.json()
-    assert d_body["poster_url"] is None
+    assert d_body["poster_url"] == "https://image.tmdb.org/t/p/w342/s1.jpg"
+    assert d_body["backdrop_url"] is None
+    assert d_body["artwork_protected"] is True
     assert d_body["overview"] == ""
     assert d_body["reviews"] == []
 

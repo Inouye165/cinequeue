@@ -87,6 +87,7 @@ steps:
         "--allow-unauthenticated",
         "--min-instances=0",
         "--max-instances=1",
+        "--cpu-boost",
         "--service-account=${_RUNTIME_SERVICE_ACCOUNT}",
         "--set-secrets=TMDB_API_KEY=${_TMDB_SECRET}:latest,GEMINI_API_KEY=${_GEMINI_SECRET}:latest",
         "--env-vars-file=cloudrun-env.yaml",

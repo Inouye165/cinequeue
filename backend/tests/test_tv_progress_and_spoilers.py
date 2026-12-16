@@ -326,14 +326,14 @@ def test_default_spoiler_protection_and_captain_mara_vance_fixture(tv_env):
     search_items = c.get("/api/search?q=Aurelia").json()
     assert len(search_items) == 1
     tv_item = search_items[0]
-    assert tv_item["poster_url"] is None
+    assert tv_item["poster_url"] == "https://image.tmdb.org/t/p/w342/aurelia_s5_poster.jpg"
     assert tv_item["backdrop_url"] is None
     assert tv_item["overview"] == ""
     assert tv_item["artwork_protected"] is True
     assert "Mara Vance" not in json.dumps(tv_item)
 
     details = c.get(f"/api/tv/{AURELIA_ID}").json()
-    assert details["poster_url"] is None
+    assert details["poster_url"] == "https://image.tmdb.org/t/p/w342/s1.jpg"
     assert details["backdrop_url"] is None
     assert details["overview"] == ""
     assert details["tagline"] == ""
@@ -706,11 +706,11 @@ def test_review_regressions_caught_up_watchlist_chat_nested_and_undo_validation(
     assert series_row["last_caught_up_at"] is None
     assert series_row["last_known_released_count"] == 0
 
-    # 3. GET /api/watchlist redacts TV posters, overviews, and next_episode_to_air names
+    # 3. GET /api/watchlist uses Season 1 cover poster while redacting overviews and next_episode_to_air names
     c.post("/api/watchlist", json={"media_type": "tv", "tmdb_id": AURELIA_ID, "title": "Chronicles of Aurelia"})
     wl = c.get("/api/watchlist").json()
     tv_wl = next(i for i in wl if i["tmdb_id"] == AURELIA_ID)
-    assert tv_wl["poster_url"] is None
+    assert tv_wl["poster_url"] == "https://image.tmdb.org/t/p/w342/s1.jpg"
     assert tv_wl["artwork_protected"] is True
     assert tv_wl["overview"] == ""
     assert "Mara Vance" not in json.dumps(tv_wl)

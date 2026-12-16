@@ -17,12 +17,21 @@ createRoot(document.getElementById("root")!).render(
   </StrictMode>,
 );
 
-// Run legacy cache cleanup and service-worker update check asynchronously in the background
-queueMicrotask(() => {
+// Defer legacy cache cleanup and service-worker update check until the browser is idle
+const scheduleIdleMaintenance = () => {
   clearLegacyTmdbImageCache().catch((err) => {
     console.warn("[main] Background legacy cache cleanup failed:", err);
   });
   requestServiceWorkerUpdate().catch((err) => {
     console.warn("[main] Post-render service-worker update failed:", err);
   });
-});
+};
+
+if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+  (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(
+    scheduleIdleMaintenance,
+    { timeout: 2500 }
+  );
+} else {
+  setTimeout(scheduleIdleMaintenance, 1500);
+}

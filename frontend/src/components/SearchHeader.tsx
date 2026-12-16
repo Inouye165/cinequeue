@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AccountSheet } from "./AccountSheet";
 import { InstallAppModal, usePwaInstall } from "./InstallAppBanner";
 import { SearchFiltersPanel } from "./SearchFiltersPanel";
@@ -7,7 +7,8 @@ import type { SearchFilterState, StreamingServiceInfo } from "../types";
 interface SearchHeaderProps {
   query: string;
   setQuery: (q: string) => void;
-  onSubmit: (e: React.FormEvent) => void;
+  onSubmit: (e: React.FormEvent, submittedQuery?: string) => void;
+  isSearchTab?: boolean;
   filters?: SearchFilterState;
   onUpdateFilters?: (newFilters: SearchFilterState) => void;
   onResetFilters?: () => void;
@@ -26,6 +27,7 @@ export function SearchHeader({
   query,
   setQuery,
   onSubmit,
+  isSearchTab = true,
   filters,
   onUpdateFilters,
   onResetFilters,
@@ -41,7 +43,12 @@ export function SearchHeader({
 }: SearchHeaderProps) {
   const [showAccountSheet, setShowAccountSheet] = useState(false);
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
+  const [draftQuery, setDraftQuery] = useState(query);
   const { isStandalone, showGuide, setShowGuide, triggerInstall } = usePwaInstall();
+
+  useEffect(() => {
+    setDraftQuery(query);
+  }, [query]);
 
   const activeFiltersCount = filters
     ? (filters.actors.length > 0 ? filters.actors.length : 0) +
@@ -158,7 +165,16 @@ export function SearchHeader({
       </div>
 
       {/* Row 2: Streamlined Integrated Search Field + Filters Button */}
-      <form className="mobile-search-form" onSubmit={onSubmit} role="search">
+      <form
+        className="mobile-search-form"
+        onSubmit={(e) => {
+          if (draftQuery !== query) {
+            setQuery(draftQuery);
+          }
+          onSubmit(e, draftQuery);
+        }}
+        role="search"
+      >
         <div className="integrated-search-box">
           <button type="submit" className="search-icon-btn" aria-label="Submit search">
             <svg
@@ -178,19 +194,28 @@ export function SearchHeader({
           <input
             type="search"
             className="integrated-search-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            value={draftQuery}
+            onChange={(e) => {
+              const val = e.target.value;
+              setDraftQuery(val);
+              if (isSearchTab) {
+                setQuery(val);
+              }
+            }}
             placeholder="Search movies & TV shows..."
             aria-label="Search movies and TV"
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
           />
-          {query.trim() ? (
+          {draftQuery.trim() ? (
             <button
               type="button"
               className="search-clear-icon-btn"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                setDraftQuery("");
+                setQuery("");
+              }}
               aria-label="Clear search"
             >
               ✕
@@ -333,7 +358,7 @@ export function SearchHeader({
       )}
 
       {/* Advanced Filters Panel / Drawer */}
-      {filters && onUpdateFilters && (
+      {filters && onUpdateFilters && showFiltersPanel && (
         <SearchFiltersPanel
           isOpen={showFiltersPanel}
           onClose={() => setShowFiltersPanel(false)}
@@ -350,25 +375,27 @@ export function SearchHeader({
       )}
 
       {/* Account & Sync Modal Sheet */}
-      <AccountSheet
-        isOpen={showAccountSheet}
-        onClose={() => setShowAccountSheet(false)}
-        user={user}
-        onLogout={onLogout}
-        onOpenAgentModal={onOpenAgentModal}
-        ownerId={ownerId}
-        onDataCleared={onDataCleared}
-        availableStreamingServices={availableStreamingServices}
-        selectedStreamingServices={selectedStreamingServices}
-        onToggleStreamingService={onToggleStreamingService}
-        onOpenSportsSetup={onOpenSportsSetup}
-        onRequestInstall={() => {
-          setShowAccountSheet(false);
-          void triggerInstall();
-        }}
-      />
+      {showAccountSheet && (
+        <AccountSheet
+          isOpen={showAccountSheet}
+          onClose={() => setShowAccountSheet(false)}
+          user={user}
+          onLogout={onLogout}
+          onOpenAgentModal={onOpenAgentModal}
+          ownerId={ownerId}
+          onDataCleared={onDataCleared}
+          availableStreamingServices={availableStreamingServices}
+          selectedStreamingServices={selectedStreamingServices}
+          onToggleStreamingService={onToggleStreamingService}
+          onOpenSportsSetup={onOpenSportsSetup}
+          onRequestInstall={() => {
+            setShowAccountSheet(false);
+            void triggerInstall();
+          }}
+        />
+      )}
 
-      <InstallAppModal isOpen={showGuide} onClose={() => setShowGuide(false)} />
+      {showGuide && <InstallAppModal isOpen={showGuide} onClose={() => setShowGuide(false)} />}
     </header>
   );
 }

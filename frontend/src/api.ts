@@ -1,6 +1,4 @@
 import type { MediaDetails, MediaItem, WatchlistItem } from "./types";
-import { getApps } from "firebase/app";
-import { getAuth } from "firebase/auth";
 import {
   getActiveTrace,
   recordEvent,
@@ -8,6 +6,7 @@ import {
   detectPrematureMeRequest,
 } from "./utils/authPerformanceMonitor";
 import { authLog } from "./utils/authDebugLog";
+import { getAuthDiagnosticState } from "./utils/authDiagnosticBridge";
 
 export interface FirebaseConfig {
   apiKey: string;
@@ -84,12 +83,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let firebaseUserExists = false;
     let authInitializationComplete = false;
     try {
-      if (getApps().length > 0) {
-        const auth = getAuth();
-        firebaseUserExists = !!auth.currentUser;
-        authInitializationComplete = true;
-      }
-    } catch (e) {}
+      const diag = getAuthDiagnosticState();
+      firebaseUserExists = diag.firebaseUserExists;
+      authInitializationComplete = diag.authInitializationComplete;
+    } catch {}
 
     detectPrematureMeRequest({
       firebaseUserExists,

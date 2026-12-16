@@ -132,6 +132,36 @@ def _redact_episode_teaser(
     return redacted
 
 
+def _resolve_safe_cover_poster(item: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return a non-spoiler cover poster (Season 1 poster if available, else the series main poster)."""
+    from app.models import poster_url as build_poster_url
+
+    s1_url = item.get("season1_poster_url")
+    s1_path = item.get("season1_poster_path")
+    if s1_url or s1_path:
+        return s1_url or build_poster_url(s1_path), s1_path
+
+    seasons = item.get("seasons")
+    if isinstance(seasons, list):
+        for s in seasons:
+            if not isinstance(s, dict):
+                continue
+            try:
+                s_num = int(s.get("season_number"))
+            except (TypeError, ValueError):
+                continue
+            if s_num == 1:
+                p_path = s.get("poster_path")
+                p_url = s.get("poster_url") or (build_poster_url(p_path) if p_path else None)
+                if p_url or p_path:
+                    return p_url, p_path
+                break
+
+    fallback_path = item.get("poster_path")
+    fallback_url = item.get("poster_url") or (build_poster_url(fallback_path) if fallback_path else None)
+    return fallback_url, fallback_path
+
+
 def redact_tv_media_item(
     item: dict[str, Any],
     policy: EffectiveSpoilerPolicy,
@@ -144,8 +174,9 @@ def redact_tv_media_item(
     completed = is_series_completed(progress)
     out = dict(item)
     if policy.hide_future_season_artwork and not completed:
-        out["poster_url"] = None
-        out["poster_path"] = None
+        safe_url, safe_path = _resolve_safe_cover_poster(item)
+        out["poster_url"] = safe_url
+        out["poster_path"] = safe_path
         out["backdrop_url"] = None
         out["artwork_protected"] = True
     if policy.hide_future_summaries and not completed:
@@ -375,7 +406,10 @@ async def redact_tv_items_for_user(
         if not repo or not user_id:
             return []
         try:
-            return await asyncio.to_thread(repo.list_tv_series_progress, user_id)
+            try:
+                return await asyncio.to_thread(repo.list_tv_series_progress, user_id, include_episodes=True)
+            except TypeError:
+                return await asyncio.to_thread(repo.list_tv_series_progress, user_id)
         except Exception as exc:
             logger.warning("Failed listing TV series progress for %s; failing closed: %s", user_id, exc)
             return []
@@ -402,7 +436,67 @@ async def redact_tv_items_for_user(
         if item.get("media_type") == "tv" and (tid := _extract_tv_tmdb_id(item)) is not None
     }
 
-    async def _build_ctx(tid_int: int) -> tuple[int, EffectiveSpoilerPolicy, dict[str, Any] | None]:
+    active_tracked_ids = [
+        tid_int
+        for tid_int in unique_tv_ids
+        if (
+            (series_state := series_by_id.get(tid_int)) is not None
+            and series_state.get("tracking_initialized")
+            and repo
+            and user_id
+            and resolve_effective_policy(global_prefs, (series_state or {}).get("spoiler_override", "default")).active
+        )
+    ]
+
+    seasons_summary_by_id: dict[int, list[dict[str, Any]]] = {}
+    seasons_eps_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    missing_ep_map_ids: list[int] = []
+    for tid_int in active_tracked_ids:
+        if not isinstance(series_by_id.get(tid_int, {}).get("episodes"), dict):
+            missing_ep_map_ids.append(tid_int)
+
+    if active_tracked_ids and repo:
+        try:
+            if hasattr(repo, "list_tv_seasons_batch"):
+                seasons_summary_by_id = await asyncio.to_thread(repo.list_tv_seasons_batch, active_tracked_ids)
+            else:
+                res_list = await asyncio.gather(*(asyncio.to_thread(repo.list_tv_seasons, tid) for tid in active_tracked_ids))
+                seasons_summary_by_id = dict(zip(active_tracked_ids, res_list))
+        except Exception as exc:
+            logger.warning("Failed batch listing TV seasons for %s: %s", user_id, exc)
+
+        season_keys_to_fetch: list[tuple[int, int]] = []
+        for tid_int in active_tracked_ids:
+            for s in seasons_summary_by_id.get(tid_int, []):
+                s_num = int(s.get("season_number") or 0)
+                if s_num > 0:
+                    season_keys_to_fetch.append((tid_int, s_num))
+
+        if season_keys_to_fetch:
+            try:
+                if hasattr(repo, "get_tv_seasons_batch"):
+                    seasons_eps_by_key = await asyncio.to_thread(repo.get_tv_seasons_batch, season_keys_to_fetch)
+                else:
+                    res_seasons = await asyncio.gather(
+                        *(asyncio.to_thread(repo.get_tv_season, tid, s_num) for tid, s_num in season_keys_to_fetch)
+                    )
+                    for key, val in zip(season_keys_to_fetch, res_seasons):
+                        if val is not None:
+                            seasons_eps_by_key[key] = val
+            except Exception as exc:
+                logger.warning("Failed batch fetching TV seasons for %s: %s", user_id, exc)
+
+    ep_maps_by_id: dict[int, dict[tuple[int, int], dict[str, Any]]] = {}
+    if missing_ep_map_ids and repo and user_id:
+        fetched_maps = await asyncio.gather(
+            *(asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tid) for tid in missing_ep_map_ids),
+            return_exceptions=True,
+        )
+        for tid, res_map in zip(missing_ep_map_ids, fetched_maps):
+            if isinstance(res_map, dict):
+                ep_maps_by_id[tid] = res_map
+
+    def _build_ctx_sync(tid_int: int) -> tuple[int, EffectiveSpoilerPolicy, dict[str, Any] | None]:
         series_state = series_by_id.get(tid_int)
         override = (series_state or {}).get("spoiler_override", "default")
         policy = resolve_effective_policy(global_prefs, override)
@@ -410,16 +504,16 @@ async def redact_tv_items_for_user(
             return tid_int, policy, None
 
         try:
-            ep_map, seasons_summary = await asyncio.gather(
-                asyncio.to_thread(repo.get_tv_episode_progress_map, user_id, tid_int),
-                asyncio.to_thread(repo.list_tv_seasons, tid_int),
-            )
+            embedded_eps = series_state.get("episodes")
+            ep_map = embedded_eps if isinstance(embedded_eps, dict) else ep_maps_by_id.get(tid_int, {})
+            seasons_summary = seasons_summary_by_id.get(tid_int, [])
             regular_seasons = [s for s in seasons_summary if int(s.get("season_number") or 0) > 0]
             expected_seasons = [s for s in regular_seasons if int(s.get("episode_count") or 0) > 0]
-            season_results = await asyncio.gather(
-                *(asyncio.to_thread(repo.get_tv_season, tid_int, int(s["season_number"])) for s in regular_seasons)
-            )
-            seasons_eps = [cs for cs in season_results if cs]
+            seasons_eps = [
+                cs
+                for s in regular_seasons
+                if (cs := seasons_eps_by_key.get((tid_int, int(s["season_number"])))) is not None
+            ]
             if seasons_eps:
                 progress = episode_progress_service.compute_series_progress(
                     tmdb_id=tid_int,
@@ -447,8 +541,7 @@ async def redact_tv_items_for_user(
             logger.warning("Failed building TV spoiler context for %s/%s; failing closed: %s", user_id, tid_int, exc)
             return tid_int, policy, None
 
-    ctx_results = await asyncio.gather(*(_build_ctx(tid) for tid in unique_tv_ids))
-    progress_cache = {tid: (pol, prog) for tid, pol, prog in ctx_results}
+    progress_cache = {tid: (pol, prog) for tid, pol, prog in (_build_ctx_sync(tid) for tid in unique_tv_ids)}
 
     out: list[dict[str, Any]] = []
     for item in items:

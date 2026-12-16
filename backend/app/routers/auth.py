@@ -54,8 +54,9 @@ class LogoutRequest(BaseModel):
     csrf_token: str = Field(..., min_length=1, max_length=256)
 
 @router.get("/config")
-async def get_config():
+async def get_config(response: Response):
     """Return only public Firebase configuration."""
+    response.headers["Cache-Control"] = "public, max-age=300"
     return {
         "apiKey": FIREBASE_API_KEY,
         "authDomain": FIREBASE_AUTH_DOMAIN or (f"{FIREBASE_PROJECT_ID}.firebaseapp.com" if FIREBASE_PROJECT_ID else "cinequeue-inouye-2026.firebaseapp.com"),

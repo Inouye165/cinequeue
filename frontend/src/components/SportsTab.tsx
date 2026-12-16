@@ -102,7 +102,6 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
   userServices,
   trackedTeams,
   onToggleTrackTeam,
-  onToggleService,
   onOpenSetupModal,
   compactQueueMode = false,
   onOpenSportsTab,
@@ -174,14 +173,14 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
     ? `Needs ${requiredServiceNames}`
     : `Streams on ${requiredServiceNames}`;
 
-  const availabilitySecondaryText = `🗓️ ${formatGameTime(game.start_time, game.status_detail)}`;
   const playTarget = resolveGamePlayTarget(game, userServices);
+  const trackedScoreBadge = awayTracked || homeTracked;
 
   return (
     <article
-      className={`media-card sports-media-card sports-game-card league-theme-${game.league.toLowerCase()} ${
+      className={`sports-scoreboard-card sports-game-card league-theme-${game.league.toLowerCase()} ${
         game.is_live ? "is-live" : ""
-      } ${awayTracked || homeTracked ? "has-tracked-team" : ""} ${
+      } ${game.is_completed ? "is-final" : ""} ${trackedScoreBadge ? "has-tracked-team" : ""} ${
         compactQueueMode ? "queue-sports-card" : ""
       } ${onSelectGame ? "is-clickable" : ""}`}
       aria-label={`${game.league}: ${game.away_team.name} at ${game.home_team.name}`}
@@ -199,230 +198,121 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
       tabIndex={onSelectGame ? 0 : undefined}
       role={onSelectGame ? "button" : undefined}
     >
-      {/* 1. Sports Matchup Poster Area (mirrors MediaCard .poster-wrap) */}
-      <div
-        className={`poster-wrap sports-poster-wrap poster-league-${game.league.toLowerCase()}`}
-        style={
-          {
-            "--away-color": game.away_team.color || (game.league === "NFL" ? "#1e3a8a" : "#7c2d12"),
-            "--home-color": game.home_team.color || (game.league === "NFL" ? "#065f46" : "#312e81"),
-          } as React.CSSProperties
-        }
-      >
-        <div className="sports-poster-field-lines" aria-hidden="true" />
-
-        {/* Top Badges: Left = League, Right = Always Game Day / Live Status */}
-        <span className={`badge sports-league-badge league-${game.league.toLowerCase()}`}>
-          {game.league === "NFL" ? "🏈 NFL" : "🏀 NBA"}
-        </span>
-
-        {game.is_live ? (
-          <span className="badge-owned sports-poster-pill live">● LIVE</span>
-        ) : game.is_completed ? (
-          <span className="badge-owned sports-poster-pill final">FINAL</span>
-        ) : (
+      {/* Top Status & Broadcast Strip */}
+      <div className="sports-sb-top">
+        <div className="sports-sb-top-left">
+          <span className={`sports-sb-league league-${game.league.toLowerCase()}`}>
+            {game.league === "NFL" ? "🏈 NFL" : "🏀 NBA"}
+          </span>
           <span
-            className={`badge-owned sports-poster-pill ${
-              dayBadge.isToday ? "today-pill" : "day-pill"
+            className={`sports-poster-kickoff-time sports-sb-time ${
+              game.is_live ? "is-live" : game.is_completed ? "is-final" : dayBadge.isToday ? "is-today" : ""
             }`}
           >
-            {dayBadge.text}
+            {game.is_live
+              ? `● ${game.status_detail || "LIVE"}`
+              : game.is_completed
+              ? "FINAL"
+              : dayBadge.isToday
+              ? `Tonight · ${dayBadge.timeText}`
+              : `${dayBadge.text} · ${dayBadge.timeText}`}
+          </span>
+        </div>
+        {game.broadcasts.length > 0 && (
+          <span className="sports-sb-broadcast" title={`TV: ${game.broadcasts.join(" / ")}`}>
+            📺 {game.broadcasts.slice(0, 2).join(" / ")}
           </span>
         )}
+      </div>
 
-        {/* Dual Team Contender Showcase inside the Poster */}
-        <div className="sports-poster-stage">
-          {/* Away Contender */}
-          <div className={`sports-poster-team away ${awayTracked ? "is-tracked" : ""}`}>
-            <div className="sports-poster-crest-wrap">
-              <div className="sports-poster-crest">
-                {awayLogo && !awayLogoErr ? (
-                  <img
-                    src={awayLogo}
-                    alt={`${game.away_team.name} logo`}
-                    className="sports-team-logo"
-                    loading="lazy"
-                    onError={() => setAwayLogoErr(true)}
-                  />
-                ) : (
-                  <div className="sports-team-logo-fallback">{game.away_team.abbr}</div>
-                )}
-              </div>
-              {onToggleTrackTeam && (
-                <button
-                  type="button"
-                  className={`sports-star-team-btn poster-star ${awayTracked ? "active" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleTrackTeam(game.away_team.id);
-                  }}
-                  title={awayTracked ? `Stop tracking ${game.away_team.name}` : `Track ${game.away_team.name}`}
-                  aria-label={awayTracked ? `Stop tracking ${game.away_team.name}` : `Track ${game.away_team.name}`}
-                >
-                  {awayTracked ? "★" : "☆"}
-                </button>
-              )}
+      {/* Scannable Matchup Rows */}
+      <div className="sports-sb-matchup">
+        {/* Away Team Row */}
+        <div className={`sports-sb-team-row ${awayTracked ? "is-tracked" : ""}`}>
+          <div className="sports-sb-team-left">
+            {awayLogo && !awayLogoErr ? (
+              <img
+                src={awayLogo}
+                alt={`${game.away_team.name} logo`}
+                className="sports-sb-logo"
+                loading="lazy"
+                decoding="async"
+                onError={() => setAwayLogoErr(true)}
+              />
+            ) : (
+              <span className="sports-team-logo-fallback sports-sb-logo-fallback">{game.away_team.abbr}</span>
+            )}
+            <div className="sports-sb-team-names">
+              <span className="sports-sb-team-name">{game.away_team.name}</span>
+              <span className="sports-sb-team-record">{awayRecord}</span>
             </div>
-            <div className="sports-poster-team-meta">
-              <span className="sports-poster-abbr">{game.away_team.abbr}</span>
-              <span className="sports-poster-short-name">{game.away_team.short_name}</span>
-              <span className="sports-team-record-pill" title={`Away record: ${awayRecord}`}>
-                {awayRecord}
-              </span>
-              {awayScore !== null && <span className="sports-poster-score">{awayScore}</span>}
-            </div>
+            {onToggleTrackTeam && (
+              <button
+                type="button"
+                className={`sports-star-team-btn ${awayTracked ? "active" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleTrackTeam(game.away_team.id);
+                }}
+                title={awayTracked ? `Stop tracking ${game.away_team.name}` : `Track ${game.away_team.name}`}
+                aria-label={awayTracked ? `Stop tracking ${game.away_team.name}` : `Track ${game.away_team.name}`}
+              >
+                {awayTracked ? "★" : "☆"}
+              </button>
+            )}
           </div>
-
-          {/* Center VS / @ Medallion + Prominent Game Time Pill Between Teams */}
-          <div className="sports-poster-vs-divider">
-            <span className="sports-poster-vs-line" aria-hidden="true" />
-            <div className="sports-poster-center-pill">
-              <span className="sports-poster-at-badge" aria-hidden="true">@</span>
-              <span className="sports-poster-kickoff-time">
-                {game.is_live
-                  ? game.status_detail || "LIVE NOW"
-                  : game.is_completed
-                  ? "FINAL"
-                  : dayBadge.timeText}
-              </span>
-            </div>
-            <span className="sports-poster-vs-line" aria-hidden="true" />
-          </div>
-
-          {/* Home Contender */}
-          <div className={`sports-poster-team home ${homeTracked ? "is-tracked" : ""}`}>
-            <div className="sports-poster-crest-wrap">
-              <div className="sports-poster-crest">
-                {homeLogo && !homeLogoErr ? (
-                  <img
-                    src={homeLogo}
-                    alt={`${game.home_team.name} logo`}
-                    className="sports-team-logo"
-                    loading="lazy"
-                    onError={() => setHomeLogoErr(true)}
-                  />
-                ) : (
-                  <div className="sports-team-logo-fallback">{game.home_team.abbr}</div>
-                )}
-              </div>
-              {onToggleTrackTeam && (
-                <button
-                  type="button"
-                  className={`sports-star-team-btn poster-star ${homeTracked ? "active" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleTrackTeam(game.home_team.id);
-                  }}
-                  title={homeTracked ? `Stop tracking ${game.home_team.name}` : `Track ${game.home_team.name}`}
-                  aria-label={homeTracked ? `Stop tracking ${game.home_team.name}` : `Track ${game.home_team.name}`}
-                >
-                  {homeTracked ? "★" : "☆"}
-                </button>
-              )}
-            </div>
-            <div className="sports-poster-team-meta">
-              <div style={{ display: "flex", alignItems: "center", gap: "4px", justifyContent: "center" }}>
-                <span className="sports-poster-abbr">{game.home_team.abbr}</span>
-                <span className="sports-home-tag">HOME</span>
-              </div>
-              <span className="sports-poster-short-name">{game.home_team.short_name}</span>
-              <span className="sports-team-record-pill" title={`Home record: ${homeRecord}`}>
-                {homeRecord}
-              </span>
-              {homeScore !== null && <span className="sports-poster-score">{homeScore}</span>}
-            </div>
-          </div>
+          {awayScore !== null ? <span className="sports-sb-score">{awayScore}</span> : null}
         </div>
 
-        {/* Bottom Poster Venue / Broadcast Marquee Strip */}
-        <div className="sports-poster-footer">
-          <span className="sports-poster-venue">
-            {game.venue ? `📍 ${game.venue}` : `${game.league} Matchup`}
-          </span>
+        {/* Home Team Row */}
+        <div className={`sports-sb-team-row ${homeTracked ? "is-tracked" : ""}`}>
+          <div className="sports-sb-team-left">
+            {homeLogo && !homeLogoErr ? (
+              <img
+                src={homeLogo}
+                alt={`${game.home_team.name} logo`}
+                className="sports-sb-logo"
+                loading="lazy"
+                decoding="async"
+                onError={() => setHomeLogoErr(true)}
+              />
+            ) : (
+              <span className="sports-team-logo-fallback sports-sb-logo-fallback">{game.home_team.abbr}</span>
+            )}
+            <div className="sports-sb-team-names">
+              <span className="sports-sb-team-name">
+                {game.home_team.name} <span className="sports-home-tag">HOME</span>
+              </span>
+              <span className="sports-sb-team-record">{homeRecord}</span>
+            </div>
+            {onToggleTrackTeam && (
+              <button
+                type="button"
+                className={`sports-star-team-btn ${homeTracked ? "active" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleTrackTeam(game.home_team.id);
+                }}
+                title={homeTracked ? `Stop tracking ${game.home_team.name}` : `Track ${game.home_team.name}`}
+                aria-label={homeTracked ? `Stop tracking ${game.home_team.name}` : `Track ${game.home_team.name}`}
+              >
+                {homeTracked ? "★" : "☆"}
+              </button>
+            )}
+          </div>
+          {homeScore !== null ? <span className="sports-sb-score">{homeScore}</span> : null}
         </div>
       </div>
 
-      {/* 2. Card Body (mirrors MediaCard .card-body structure) */}
-      <div className="card-body sports-card-body">
-        {/* Authoritative Availability Block Directly Below Poster */}
-        <div className={`availability-block state-${availabilityState}`}>
-          <div className="availability-primary">
-            <span className="status-state-icon" aria-hidden="true">
-              {availabilityIcon}
-            </span>
-            <span className="status-primary-text">{availabilityPrimaryText}</span>
-          </div>
-          {availabilitySecondaryText && (
-            <div className="availability-secondary">{availabilitySecondaryText}</div>
-          )}
-        </div>
-
-        {/* Matchup Title & Team Records Summary */}
-        <div className="sports-matchup-rows">
-          <div className={`sports-team-row ${awayTracked ? "tracked-team" : ""}`}>
-            <div className="sports-team-identity">
-              <span className="sports-team-name">{game.away_team.name}</span>
-            </div>
-            <div className="sports-team-right">
-              <span className="sports-team-record">({awayRecord})</span>
-              {awayScore !== null && <span className="sports-team-score">{awayScore}</span>}
-            </div>
-          </div>
-
-          <div className={`sports-team-row ${homeTracked ? "tracked-team" : ""}`}>
-            <div className="sports-team-identity">
-              <span className="sports-team-name">{game.home_team.name}</span>
-            </div>
-            <div className="sports-team-right">
-              <span className="sports-team-record">({homeRecord})</span>
-              {homeScore !== null && <span className="sports-team-score">{homeScore}</span>}
-            </div>
-          </div>
-        </div>
-
-        {/* Metadata Row (mirrors MediaCard .card-meta-row) */}
-        <div className="card-meta-row">
-          <span className="meta-info" style={{ flexShrink: 0 }}>
-            {game.league} · {game.away_team.abbr} @ {game.home_team.abbr}
+      {/* Bottom Watchability & Play Footer */}
+      <div className="sports-sb-footer">
+        <div className="sports-sb-watch-info">
+          <span className={`sports-sb-avail state-${availabilityState}`}>
+            <span aria-hidden="true">{availabilityIcon}</span> {availabilityPrimaryText}
           </span>
-          {game.broadcasts.length > 0 && (
-            <span className="sports-broadcast-note" title={`TV: ${game.broadcasts.join(" / ")}`}>
-              📺 {game.broadcasts.slice(0, 2).join(" / ")}
-            </span>
-          )}
-        </div>
-
-        {/* Streaming Services Pills */}
-        <div className="sports-streaming-footer">
           <div className="sports-services-list">
-            {game.streaming_services.map((svc) => {
+            {game.streaming_services.slice(0, 3).map((svc) => {
               const owned = userServices.has(svc.id);
-              if (onToggleService) {
-                return (
-                  <button
-                    key={svc.id}
-                    type="button"
-                    className={`sports-service-badge interactive ${owned ? "owned" : "unowned"}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleService(svc.id);
-                    }}
-                    aria-label={
-                      owned
-                        ? `Remove ${svc.name} from my streaming services`
-                        : `Add ${svc.name} to my streaming services`
-                    }
-                    title={
-                      owned
-                        ? `Available on your ${svc.name} subscription (click to remove)`
-                        : `Click to add ${svc.name} (${svc.description}) to your services`
-                    }
-                  >
-                    {owned ? "✓ " : "+ "}
-                    {svc.short_name}
-                  </button>
-                );
-              }
               return (
                 <span
                   key={svc.id}
@@ -439,41 +329,42 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
               );
             })}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", marginLeft: "auto" }}>
+        </div>
+
+        <div className="sports-sb-actions">
+          <button
+            type="button"
+            className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
+            disabled={!playTarget.playable}
+            onClick={(e) => {
+              e.stopPropagation();
+              launchStreamUrl(playTarget.url, playTarget.androidPackage);
+            }}
+            title={playTarget.reason}
+            aria-label={playTarget.playable ? `${playTarget.label} in new browser tab` : playTarget.reason}
+          >
+            {playTarget.label}
+          </button>
+          {compactQueueMode && onOpenSetupModal && (
             <button
               type="button"
-              className={`pill-button play-stream-btn ${playTarget.playable ? "is-playable" : "is-unavailable"}`}
-              disabled={!playTarget.playable}
-              onClick={(e) => {
-                e.stopPropagation();
-                launchStreamUrl(playTarget.url, playTarget.androidPackage);
-              }}
-              title={playTarget.reason}
-              aria-label={playTarget.playable ? `${playTarget.label} in new browser tab` : playTarget.reason}
+              className="sports-card-link-btn"
+              onClick={onOpenSetupModal}
+              title="Add or remove streaming services"
             >
-              {playTarget.label}
+              ⚙️ Services
             </button>
-            {compactQueueMode && onOpenSetupModal && (
-              <button
-                type="button"
-                className="sports-card-link-btn"
-                onClick={onOpenSetupModal}
-                title="Add or remove streaming services"
-              >
-                ⚙️ Services
-              </button>
-            )}
-            {compactQueueMode && onOpenSportsTab && (
-              <button
-                type="button"
-                className="sports-card-link-btn"
-                onClick={onOpenSportsTab}
-                title="Open Sports tab to see all games"
-              >
-                All Games →
-              </button>
-            )}
-          </div>
+          )}
+          {compactQueueMode && onOpenSportsTab && (
+            <button
+              type="button"
+              className="sports-card-link-btn"
+              onClick={onOpenSportsTab}
+              title="Open Sports tab to see all games"
+            >
+              All Games →
+            </button>
+          )}
         </div>
       </div>
     </article>
@@ -497,20 +388,21 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
 }) => {
   const [teamSearchQuery, setTeamSearchQuery] = useState("");
   const [modalLeagueTab, setModalLeagueTab] = useState<SportsLeague>("NFL");
-  const pendingPrefsRef = useRef(preferences);
+  const [draftServices, setDraftServices] = useState<string[]>(preferences.streaming_services);
+  const [draftTeams, setDraftTeams] = useState<string[]>(preferences.tracked_teams);
+  const [draftShowInQueue, setDraftShowInQueue] = useState<boolean>(preferences.show_in_queue);
+  const [saving, setSaving] = useState(false);
+
   useEffect(() => {
-    pendingPrefsRef.current = preferences;
-  }, [preferences]);
+    if (isOpen) {
+      setDraftServices(preferences.streaming_services);
+      setDraftTeams(preferences.tracked_teams);
+      setDraftShowInQueue(preferences.show_in_queue);
+    }
+  }, [isOpen, preferences]);
 
-  const userServicesSet = useMemo(
-    () => new Set(preferences.streaming_services),
-    [preferences.streaming_services]
-  );
-
-  const trackedTeamsSet = useMemo(
-    () => new Set(preferences.tracked_teams),
-    [preferences.tracked_teams]
-  );
+  const userServicesSet = useMemo(() => new Set(draftServices), [draftServices]);
+  const trackedTeamsSet = useMemo(() => new Set(draftTeams), [draftTeams]);
 
   const modalTeams = useMemo(() => {
     const q = teamSearchQuery.trim().toLowerCase();
@@ -527,51 +419,36 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleToggleService = async (serviceId: string) => {
-    const curr = pendingPrefsRef.current;
-    const next = new Set(curr.streaming_services);
-    if (next.has(serviceId)) {
-      next.delete(serviceId);
-    } else {
-      next.add(serviceId);
-    }
-    const streaming_services = Array.from(next);
-    pendingPrefsRef.current = { ...curr, streaming_services, setup_completed: true };
-    await onSavePreferences({
-      streaming_services,
-      setup_completed: true,
-    });
+  const handleToggleService = (serviceId: string) => {
+    setDraftServices((prev) =>
+      prev.includes(serviceId) ? prev.filter((id) => id !== serviceId) : [...prev, serviceId]
+    );
   };
 
-  const handleToggleTeam = async (teamId: string) => {
-    const curr = pendingPrefsRef.current;
-    const next = new Set(curr.tracked_teams);
-    if (next.has(teamId)) {
-      next.delete(teamId);
-    } else {
-      next.add(teamId);
-    }
-    const tracked_teams = Array.from(next);
-    pendingPrefsRef.current = { ...curr, tracked_teams, setup_completed: true };
-    await onSavePreferences({
-      tracked_teams,
-      setup_completed: true,
-    });
+  const handleToggleTeam = (teamId: string) => {
+    setDraftTeams((prev) =>
+      prev.includes(teamId) ? prev.filter((id) => id !== teamId) : [...prev, teamId]
+    );
   };
 
-  const handleToggleShowInQueue = async () => {
-    const curr = pendingPrefsRef.current;
-    const show_in_queue = !curr.show_in_queue;
-    pendingPrefsRef.current = { ...curr, show_in_queue, setup_completed: true };
-    await onSavePreferences({
-      show_in_queue,
-      setup_completed: true,
-    });
+  const handleToggleShowInQueue = () => {
+    setDraftShowInQueue((prev) => !prev);
   };
 
   const handleDone = async () => {
-    await onSavePreferences({ setup_completed: true });
-    onClose();
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onSavePreferences({
+        streaming_services: draftServices,
+        tracked_teams: draftTeams,
+        show_in_queue: draftShowInQueue,
+        setup_completed: true,
+      });
+    } finally {
+      setSaving(false);
+      onClose();
+    }
   };
 
   return (
@@ -589,7 +466,7 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
               🏈🏀 Set Up Your Sports &amp; Streaming Services
             </h2>
             <p style={{ margin: "4px 0 0", color: "var(--text-muted)", fontSize: "0.9rem" }}>
-              Select the streaming services you subscribe to and the teams you follow. Click any service to add or remove it anytime — <strong>My Queue</strong> only shows games you can watch.
+              Select the streaming services you subscribe to and the teams you follow. Your teams&apos; tonight games stay pinned at the top of <strong>My Queue</strong> and <strong>Sports</strong>.
             </p>
           </div>
           <button
@@ -605,7 +482,7 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
         <div className="sports-modal-section">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "10px" }}>
             <h3 style={{ margin: 0 }}>
-              1. My Streaming Services ({preferences.streaming_services.length} active)
+              1. My Streaming Services ({draftServices.length} active)
             </h3>
             <span style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
               Tap a card to add (+ Add) or remove (✓ Added)
@@ -619,7 +496,7 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
                   key={svc.id}
                   type="button"
                   className={`sports-service-card-btn ${selected ? "selected" : ""}`}
-                  onClick={() => void handleToggleService(svc.id)}
+                  onClick={() => handleToggleService(svc.id)}
                   aria-pressed={selected}
                 >
                   <div className="sports-service-card-top">
@@ -635,7 +512,7 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
 
         <div className="sports-modal-section">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "10px" }}>
-            <h3 style={{ margin: 0 }}>2. Follow Your Teams ({preferences.tracked_teams.length} selected)</h3>
+            <h3 style={{ margin: 0 }}>2. Follow Your Teams ({draftTeams.length} selected)</h3>
             <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
               <div className="queue-filter-chips">
                 {(["NFL", "NBA"] as const).map((lg) => (
@@ -667,7 +544,7 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
                   key={team.id}
                   type="button"
                   className={`sports-team-select-btn ${isTracked ? "selected" : ""}`}
-                  onClick={() => void handleToggleTeam(team.id)}
+                  onClick={() => handleToggleTeam(team.id)}
                   aria-pressed={isTracked}
                 >
                   {team.logo ? (
@@ -687,23 +564,48 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
           <label className="sports-queue-toggle">
             <input
               type="checkbox"
-              checked={preferences.show_in_queue}
-              onChange={() => void handleToggleShowInQueue()}
+              checked={draftShowInQueue}
+              onChange={handleToggleShowInQueue}
             />
-            <span>Show watchable games for my tracked teams in <strong>My Queue</strong></span>
+            <span>Show my teams&apos; tonight games at top of <strong>My Queue</strong></span>
           </label>
           <button
             type="button"
             className="pill-button primary"
+            disabled={saving}
             onClick={() => void handleDone()}
           >
-            Done &amp; Save
+            {saving ? "Saving..." : "Done & Save"}
           </button>
         </div>
       </div>
     </div>
   );
 };
+
+const SPORTS_FILTERS_STORAGE_KEY = "cinequeue_sports_filters";
+
+function readStoredSportsFilters(): {
+  serviceFilter: "all" | "my_services";
+  teamFilter: "all" | "my_teams";
+  leagueFilter: "ALL" | SportsLeague;
+} {
+  try {
+    if (typeof localStorage === "undefined") {
+      return { serviceFilter: "all", teamFilter: "all", leagueFilter: "ALL" };
+    }
+    const raw = localStorage.getItem(SPORTS_FILTERS_STORAGE_KEY);
+    if (!raw) return { serviceFilter: "all", teamFilter: "all", leagueFilter: "ALL" };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      serviceFilter: parsed.serviceFilter === "my_services" ? "my_services" : "all",
+      teamFilter: parsed.teamFilter === "my_teams" ? "my_teams" : "all",
+      leagueFilter: parsed.leagueFilter === "NFL" || parsed.leagueFilter === "NBA" ? parsed.leagueFilter : "ALL",
+    };
+  } catch {
+    return { serviceFilter: "all", teamFilter: "all", leagueFilter: "ALL" };
+  }
+}
 
 export const SportsTab: React.FC<SportsTabProps> = ({
   catalog,
@@ -716,19 +618,32 @@ export const SportsTab: React.FC<SportsTabProps> = ({
   onSetSetupModalOpen,
   onSelectGame,
 }) => {
-  const [serviceFilter, setServiceFilter] = useState<"all" | "my_services">("all");
-  const [teamFilter, setTeamFilter] = useState<"all" | "my_teams">("all");
-  const [leagueFilter, setLeagueFilter] = useState<"ALL" | SportsLeague>("ALL");
+  const initialFilters = useMemo(() => readStoredSportsFilters(), []);
+  const [serviceFilter, setServiceFilter] = useState<"all" | "my_services">(initialFilters.serviceFilter);
+  const [teamFilter, setTeamFilter] = useState<"all" | "my_teams">(initialFilters.teamFilter);
+  const [leagueFilter, setLeagueFilter] = useState<"ALL" | SportsLeague>(initialFilters.leagueFilter);
   const [dayFilter, setDayFilter] = useState<string>("ALL");
+  const [showManager, setShowManager] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [internalSetupModalOpen, setInternalSetupModalOpen] = useState(false);
   const [internalSelectedGameId, setInternalSelectedGameId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(
+          SPORTS_FILTERS_STORAGE_KEY,
+          JSON.stringify({ serviceFilter, teamFilter, leagueFilter })
+        );
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [serviceFilter, teamFilter, leagueFilter]);
 
   const isSetupModalOpen =
     externalSetupModalOpen !== undefined ? externalSetupModalOpen : internalSetupModalOpen;
   const setIsSetupModalOpen = onSetSetupModalOpen || setInternalSetupModalOpen;
-
-  // Show onboarding prompt automatically if user hasn't set up their streaming services yet
-  const showOnboardingPrompt = !preferences.setup_completed || isSetupModalOpen;
 
   const userServicesSet = useMemo(
     () => new Set(preferences.streaming_services),
@@ -831,45 +746,115 @@ export const SportsTab: React.FC<SportsTabProps> = ({
     });
   }, [games, leagueFilter, dayFilter, serviceFilter, teamFilter, userServicesSet, trackedTeamsSet]);
 
+  const { liveGames, trackedUpcomingGames, otherUpcomingGames, finalGames } = useMemo(() => {
+    const live: SportsGame[] = [];
+    const trackedUpcoming: SportsGame[] = [];
+    const otherUpcoming: SportsGame[] = [];
+    const completed: SportsGame[] = [];
+
+    for (const g of filteredGames) {
+      if (g.is_live) {
+        live.push(g);
+      } else if (g.is_completed) {
+        completed.push(g);
+      } else {
+        const isTracked =
+          trackedTeamsSet.has(g.home_team.id) || trackedTeamsSet.has(g.away_team.id);
+        if (isTracked) {
+          trackedUpcoming.push(g);
+        } else {
+          otherUpcoming.push(g);
+        }
+      }
+    }
+    return {
+      liveGames: live,
+      trackedUpcomingGames: trackedUpcoming,
+      otherUpcomingGames: otherUpcoming,
+      finalGames: completed,
+    };
+  }, [filteredGames, trackedTeamsSet]);
+
   const trackedTeamObjects = useMemo(
     () => catalog.teams.filter((t) => trackedTeamsSet.has(t.id)),
     [catalog.teams, trackedTeamsSet]
   );
 
+  const openGameHandler = onSelectGame ?? ((g: SportsGame) => setInternalSelectedGameId(g.id));
+
+  const renderSection = (title: string, sectionGames: SportsGame[], badgeClass = "") => {
+    if (!sectionGames.length) return null;
+    return (
+      <section className="sports-slate-section" aria-label={title}>
+        <h3 className={`sports-slate-heading ${badgeClass}`}>
+          <span>{title}</span>
+          <span className="sports-slate-count">{sectionGames.length}</span>
+        </h3>
+        <div className="sports-scoreboard-grid">
+          {sectionGames.map((game) => (
+            <SportsGameCard
+              key={game.id}
+              game={game}
+              userServices={userServicesSet}
+              trackedTeams={trackedTeamsSet}
+              onToggleTrackTeam={(teamId) => void handleToggleTeam(teamId)}
+              onSelectGame={openGameHandler}
+            />
+          ))}
+        </div>
+      </section>
+    );
+  };
+
   return (
     <div className="sports-hub-container">
-      {/* Top summary & quick-manage bar */}
-      <div className="sports-control-panel">
+      {/* Slim Non-Blocking First-Visit Setup Prompt */}
+      {!preferences.setup_completed && !bannerDismissed && (
+        <div className="sports-inline-onboarding" role="region" aria-label="Sports quick setup prompt">
+          <span>
+            ⭐ Pick your favorite NFL/NBA teams &amp; streaming services to highlight what you can watch tonight.
+          </span>
+          <div className="sports-inline-onboarding-actions">
+            <button
+              type="button"
+              className="pill-button primary"
+              onClick={() => setIsSetupModalOpen(true)}
+            >
+              Set Up
+            </button>
+            <button
+              type="button"
+              className="pill-button secondary"
+              onClick={() => setBannerDismissed(true)}
+              aria-label="Dismiss setup prompt"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact Top Header + Filter Bar */}
+      <div className="sports-control-panel sports-control-panel--compact">
         <div className="sports-window-banner">
           <div className="sports-window-info">
             <span className="sports-window-eyebrow">
-              {isWeekendSlate ? "📅 FRIDAY & WEEKEND SLATE" : "📅 TODAY'S GAME SLATE"}
+              {isWeekendSlate ? "📅 FRIDAY & WEEKEND SLATE" : "📅 TONIGHT'S SLATE"}
             </span>
             <span className="sports-window-sub">
-              {isWeekendSlate
-                ? `Showing Friday, Saturday & Sunday matchups (${filteredGames.length} games)`
-                : `Showing today's live & upcoming matchups (${filteredGames.length} games)`}
+              {filteredGames.length} {filteredGames.length === 1 ? "game" : "games"}
+              {liveGames.length > 0 ? ` · ${liveGames.length} live` : ""}
             </span>
           </div>
 
           <div className="sports-actions-right">
-            <label
-              className="sports-queue-toggle"
-              title="Automatically show upcoming games for your tracked teams that you can watch on your streaming services in My Queue"
-            >
-              <input
-                type="checkbox"
-                checked={preferences.show_in_queue}
-                onChange={() => void handleToggleShowInQueue()}
-              />
-              <span>Show Watchable Games in Queue</span>
-            </label>
             <button
               type="button"
-              className="pill-button primary sports-manage-btn"
-              onClick={() => setIsSetupModalOpen(true)}
+              className={`pill-button secondary sports-manage-btn ${showManager ? "active" : ""}`}
+              onClick={() => setShowManager((prev) => !prev)}
+              aria-expanded={showManager}
             >
-              📺 Manage Streaming Services &amp; Teams ({preferences.streaming_services.length} services · {preferences.tracked_teams.length} teams)
+              ⚙ Teams &amp; Services ({preferences.tracked_teams.length} · {preferences.streaming_services.length})
             </button>
             <button
               type="button"
@@ -883,106 +868,94 @@ export const SportsTab: React.FC<SportsTabProps> = ({
           </div>
         </div>
 
-        <div className="sports-summary-row">
-          <div className="sports-summary-group">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
-              <span className="sports-summary-label">
-                📺 Your Streaming Services ({preferences.streaming_services.length} active — tap any service to add or remove):
-              </span>
-              <button
-                type="button"
-                className="sports-add-team-inline-btn"
-                onClick={() => setIsSetupModalOpen(true)}
-              >
-                ⚙️ Open Services &amp; Teams Setup
-              </button>
-            </div>
-            <div className="sports-active-pills">
-              {catalog.streaming_services.map((svc) => {
-                const isSelected = userServicesSet.has(svc.id);
-                return (
-                  <button
-                    key={svc.id}
-                    type="button"
-                    className={`sports-service-toggle-chip ${isSelected ? "active" : ""}`}
-                    onClick={() => void handleToggleService(svc.id)}
-                    aria-pressed={isSelected}
-                    title={isSelected ? `Click to remove ${svc.name}` : `Click to add ${svc.name}`}
-                  >
-                    {isSelected ? "✓ " : "+ "}
-                    {svc.short_name}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Tracked teams quick bar */}
-        <div className="sports-tracked-teams-bar">
-          <span className="sports-summary-label">Tracked Teams:</span>
-          {trackedTeamObjects.length > 0 ? (
-            <div className="sports-tracked-team-chips">
-              {trackedTeamObjects.map((team) => (
-                <span key={team.id} className="sports-tracked-team-pill">
-                  {team.logo && <img src={team.logo} alt="" className="sports-mini-logo" />}
-                  <span>{team.abbr}</span>
-                  <button
-                    type="button"
-                    className="sports-pill-remove"
-                    onClick={() => void handleToggleTeam(team.id)}
-                    aria-label={`Remove ${team.name}`}
-                    title={`Stop tracking ${team.name}`}
-                  >
-                    ×
-                  </button>
+        {/* Collapsible Services & Teams Manager (collapsed by default so games sit above the fold) */}
+        {showManager && (
+          <div className="sports-manager-drawer">
+            <div className="sports-summary-group">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                <span className="sports-summary-label">
+                  📺 Streaming Services ({preferences.streaming_services.length} active):
                 </span>
-              ))}
-              <button
-                type="button"
-                className="sports-add-team-inline-btn"
-                onClick={() => setIsSetupModalOpen(true)}
-              >
-                + Add/Edit Teams
-              </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                  <label className="sports-queue-toggle">
+                    <input
+                      type="checkbox"
+                      checked={preferences.show_in_queue}
+                      onChange={() => void handleToggleShowInQueue()}
+                    />
+                    <span>Show in My Queue</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="sports-add-team-inline-btn"
+                    onClick={() => setIsSetupModalOpen(true)}
+                  >
+                    Full Teams &amp; Services Setup
+                  </button>
+                </div>
+              </div>
+              <div className="sports-active-pills">
+                {catalog.streaming_services.map((svc) => {
+                  const isSelected = userServicesSet.has(svc.id);
+                  return (
+                    <button
+                      key={svc.id}
+                      type="button"
+                      className={`sports-service-toggle-chip ${isSelected ? "active" : ""}`}
+                      onClick={() => void handleToggleService(svc.id)}
+                      aria-pressed={isSelected}
+                      title={isSelected ? `Click to remove ${svc.name}` : `Click to add ${svc.name}`}
+                    >
+                      {isSelected ? "✓ " : "+ "}
+                      {svc.short_name}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          ) : (
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-              <span style={{ fontSize: "0.85rem", color: "var(--text-muted)" }}>
-                No teams tracked yet. Star a team on any game poster or select your teams!
-              </span>
-              <button
-                type="button"
-                className="sports-add-team-inline-btn"
-                onClick={() => setIsSetupModalOpen(true)}
-              >
-                + Pick Teams
-              </button>
-            </div>
-          )}
-        </div>
 
-        {/* Filter bar: Streaming Services Filter, Teams Filter, League Filter, Day Filter */}
-        <div className="sports-filters-bar">
-          <div className="queue-filter-chips" role="group" aria-label="Streaming Service Filter">
-            <button
-              type="button"
-              className={`filter-chip ${serviceFilter === "all" ? "active" : ""}`}
-              onClick={() => setServiceFilter("all")}
-              aria-pressed={serviceFilter === "all"}
-            >
-              All Streaming Services
-            </button>
-            <button
-              type="button"
-              className={`filter-chip ${serviceFilter === "my_services" ? "active" : ""}`}
-              onClick={() => setServiceFilter("my_services")}
-              aria-pressed={serviceFilter === "my_services"}
-            >
-              My Services Only ({preferences.streaming_services.length})
-            </button>
+            <div className="sports-tracked-teams-bar">
+              <span className="sports-summary-label">Tracked Teams:</span>
+              {trackedTeamObjects.length > 0 ? (
+                <div className="sports-tracked-team-chips">
+                  {trackedTeamObjects.map((team) => (
+                    <span key={team.id} className="sports-tracked-team-pill">
+                      {team.logo && <img src={team.logo} alt="" className="sports-mini-logo" />}
+                      <span>{team.abbr}</span>
+                      <button
+                        type="button"
+                        className="sports-pill-remove"
+                        onClick={() => void handleToggleTeam(team.id)}
+                        aria-label={`Remove ${team.name}`}
+                        title={`Stop tracking ${team.name}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    className="sports-add-team-inline-btn"
+                    onClick={() => setIsSetupModalOpen(true)}
+                  >
+                    + Add/Edit Teams
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="sports-add-team-inline-btn"
+                  onClick={() => setIsSetupModalOpen(true)}
+                >
+                  + Pick Favorite Teams
+                </button>
+              )}
+            </div>
           </div>
+        )}
 
+        {/* Slim Single Filter Bar */}
+        <div className="sports-filters-bar">
           <div className="queue-filter-chips" role="group" aria-label="Teams Filter">
             <button
               type="button"
@@ -999,6 +972,25 @@ export const SportsTab: React.FC<SportsTabProps> = ({
               aria-pressed={teamFilter === "my_teams"}
             >
               My Teams Only ({preferences.tracked_teams.length})
+            </button>
+          </div>
+
+          <div className="queue-filter-chips" role="group" aria-label="Streaming Service Filter">
+            <button
+              type="button"
+              className={`filter-chip ${serviceFilter === "all" ? "active" : ""}`}
+              onClick={() => setServiceFilter("all")}
+              aria-pressed={serviceFilter === "all"}
+            >
+              All Streaming Services
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${serviceFilter === "my_services" ? "active" : ""}`}
+              onClick={() => setServiceFilter("my_services")}
+              aria-pressed={serviceFilter === "my_services"}
+            >
+              My Services Only ({preferences.streaming_services.length})
             </button>
           </div>
 
@@ -1042,20 +1034,22 @@ export const SportsTab: React.FC<SportsTabProps> = ({
         </div>
       </div>
 
-      {/* Games Grid — uses .media-grid for identical card layout & sizing as movies/TV */}
-      {filteredGames.length > 0 ? (
-        <div className="media-grid sports-games-grid">
-          {filteredGames.map((game) => (
-            <SportsGameCard
-              key={game.id}
-              game={game}
-              userServices={userServicesSet}
-              trackedTeams={trackedTeamsSet}
-              onToggleTrackTeam={(teamId) => void handleToggleTeam(teamId)}
-              onToggleService={(serviceId) => void handleToggleService(serviceId)}
-              onSelectGame={onSelectGame ?? ((g) => setInternalSelectedGameId(g.id))}
-            />
+      {/* Loading Skeleton when fetching initial slate */}
+      {loading && games.length === 0 ? (
+        <div className="sports-scoreboard-grid" aria-label="Loading tonight's games" role="status">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div key={idx} className="sports-scoreboard-skeleton" />
           ))}
+        </div>
+      ) : filteredGames.length > 0 ? (
+        <div className="sports-sections-stack">
+          {renderSection("● LIVE NOW", liveGames, "is-live")}
+          {renderSection("★ YOUR TEAMS TONIGHT", trackedUpcomingGames, "is-tracked")}
+          {renderSection(
+            isWeekendSlate ? "📅 UPCOMING SLATE" : "📅 TONIGHT'S SLATE",
+            otherUpcomingGames
+          )}
+          {renderSection("✓ FINAL", finalGames, "is-final")}
         </div>
       ) : (
         <div className="empty-state">
@@ -1104,9 +1098,9 @@ export const SportsTab: React.FC<SportsTabProps> = ({
         </div>
       )}
 
-      {/* Onboarding / Manage Services & Teams Modal */}
+      {/* Manage Services & Teams Modal (opened explicitly, never auto-blocking) */}
       <SportsSetupModal
-        isOpen={showOnboardingPrompt}
+        isOpen={isSetupModalOpen}
         catalog={catalog}
         preferences={preferences}
         onSavePreferences={onSavePreferences}

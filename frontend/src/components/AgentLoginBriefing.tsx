@@ -66,14 +66,23 @@ export function formatSummaryLines(
 
 export function AgentLoginBriefing({ ownerId, onOpenChat }: AgentLoginBriefingProps) {
   const storageScope = ownerId || "local";
-  const [briefing, setBriefing] = useState<AgentBriefing | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const [showUpdatesModal, setShowUpdatesModal] = useState(false);
-  const [isExpanded, setIsExpanded] = useState(false);
   const [isDismissed] = useState(() => {
     return sessionStorage.getItem(`cinequeue_briefing_dismissed:${storageScope}`) === "true";
   });
+  const todayCacheKey = `cinequeue_briefing_cache:${storageScope}:${new Date().toISOString().slice(0, 10)}`;
+  const [briefing, setBriefing] = useState<AgentBriefing | null>(() => {
+    if (isDismissed) return null;
+    try {
+      const cached = sessionStorage.getItem(todayCacheKey);
+      return cached ? (JSON.parse(cached) as AgentBriefing) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [loading, setLoading] = useState(() => (!isDismissed && !briefing));
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [showUpdatesModal, setShowUpdatesModal] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasRequestedBriefingRef = useRef(false);
@@ -107,6 +116,9 @@ export function AgentLoginBriefing({ ownerId, onOpenChat }: AgentLoginBriefingPr
       const data = await api.agentBriefing(sessionId, forceRefresh, { signal: controller.signal });
       if (!controller.signal.aborted && data && data.enabled && data.briefing) {
         setBriefing(data);
+        try {
+          sessionStorage.setItem(todayCacheKey, JSON.stringify(data));
+        } catch {}
         if (data.auto_speak_briefing === true && !isDismissed) {
           speakText(data.briefing);
         }
@@ -122,6 +134,10 @@ export function AgentLoginBriefing({ ownerId, onOpenChat }: AgentLoginBriefingPr
   };
 
   useEffect(() => {
+    if (isDismissed || briefing) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     if (!hasRequestedBriefingRef.current) {
       hasRequestedBriefingRef.current = true;
@@ -135,7 +151,7 @@ export function AgentLoginBriefing({ ownerId, onOpenChat }: AgentLoginBriefingPr
       if (timerRef.current) clearTimeout(timerRef.current);
       cancelSpeech();
     };
-  }, []);
+  }, [isDismissed]);
 
   const count = briefing?.updates_count ?? briefing?.updates?.length ?? 0;
   if (loading || !briefing || !briefing.briefing || count === 0 || isDismissed) {

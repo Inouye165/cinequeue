@@ -27,6 +27,7 @@ interface Props {
   onDragStartItem?: (item: MediaItem) => void;
   onDragEndItem?: () => void;
   userServices?: Set<string>;
+  eager?: boolean;
 }
 
 function formatFormat(format?: string | null) {
@@ -65,6 +66,7 @@ export const MediaCard = memo(function MediaCard({
   onDragStartItem,
   onDragEndItem,
   userServices,
+  eager = false,
 }: Props) {
   const [imageError, setImageError] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -85,7 +87,7 @@ export const MediaCard = memo(function MediaCard({
   const showOverview = !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, item.overview_protected) : false);
 
   const rawPoster = item.poster_url || watchItem.poster_path;
-  const posterUrl = showArtwork ? formatPosterUrl(rawPoster) : null;
+  const posterUrl = formatPosterUrl(rawPoster);
 
   const status = buildQueueAvailabilityStatus(item);
   const playTarget = resolveMediaPlayTarget(item, userServices);
@@ -154,16 +156,18 @@ export const MediaCard = memo(function MediaCard({
         aria-label={`Open details for ${item.title}`}
       >
         <div className="poster-wrap">
-          {isTv && !showArtwork ? (
-            <SpoilerSafeArtwork variant="poster" label={item.title} />
-          ) : posterUrl && !imageError ? (
+          {posterUrl && !imageError ? (
             <img
               src={posterUrl}
               alt={`Poster for ${item.title}`}
-              loading="lazy"
+              loading={eager ? "eager" : "lazy"}
+              decoding="async"
+              fetchPriority={eager ? "high" : undefined}
               draggable={false}
               onError={() => setImageError(true)}
             />
+          ) : isTv && !showArtwork ? (
+            <SpoilerSafeArtwork variant="poster" label={item.title} />
           ) : (
             <div className="poster-placeholder" aria-label={`Poster unavailable for ${item.title}`}>
               <div className="placeholder-icon" aria-hidden="true">🎬</div>
@@ -226,9 +230,22 @@ export const MediaCard = memo(function MediaCard({
           />
         </div>
 
-        {/* 6. Quick Action Row: 1-Click To Watch / Queue Toggle + Details + Overflow */}
+        {/* 6. Quick Action Row: 1-Click Add to Queue / To Watch + Play + Overflow */}
         <div className="card-actions-row">
-          {!isOwned && !isToWatch && onMoveToWatch ? (
+          {!isOnQueue && !isToWatch && !isFollowing && !isOwned && onAdd ? (
+            <button
+              type="button"
+              className="pill-button primary action-btn-primary"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAdd(item);
+              }}
+              title="Add directly to My Queue"
+              aria-label={`Add ${item.title} to My Queue`}
+            >
+              + Queue
+            </button>
+          ) : !isOwned && !isToWatch && onMoveToWatch ? (
             <button
               type="button"
               className="pill-button quick-to-watch-btn"

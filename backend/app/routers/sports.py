@@ -3,7 +3,7 @@
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.auth import CurrentUser, get_current_user, require_cookie_csrf_and_origin
@@ -29,17 +29,22 @@ class SportsPreferencesPayload(BaseModel):
 
 
 @router.get("/catalog")
-def get_sports_catalog() -> dict[str, Any]:
+def get_sports_catalog(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, max-age=86400"
     return sports_service.get_catalog()
 
 
 @router.get("/schedule")
 async def get_sports_schedule(
+    request: Request,
+    response: Response,
     teams: str | None = Query(default=None, max_length=2000),
     force_refresh: bool = False,
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, max-age=30"
     tracked = [t.strip() for t in teams.split(",") if t.strip()][:100] if teams else None
-    games = await sports_service.get_schedule(tracked_teams=tracked, force_refresh=force_refresh)
+    repo = getattr(request.app.state, "watchlist_repo", None)
+    games = await sports_service.get_schedule(tracked_teams=tracked, force_refresh=force_refresh, repo=repo)
     return {"games": games}
 
 

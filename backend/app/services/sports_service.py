@@ -295,7 +295,7 @@ def map_broadcasts_to_services(league: str, broadcasts: list[str]) -> tuple[list
 
 
 def get_active_schedule_dates(now: datetime | None = None) -> list[date]:
-    """Return active schedule dates: Today only, or Friday + Saturday + Sunday when today is Friday."""
+    """Return active schedule dates, keeping previous ET date active until 6 AM ET (3 AM PT) for late West Coast games."""
     if now is None:
         now_sports = datetime.now(SPORTS_TZ)
     elif now.tzinfo is None:
@@ -303,9 +303,13 @@ def get_active_schedule_dates(now: datetime | None = None) -> list[date]:
     else:
         now_sports = now.astimezone(SPORTS_TZ)
     today = now_sports.date()
+    dates: list[date] = []
+    if 0 <= now_sports.hour < 6:
+        dates.append(today - timedelta(days=1))
+    dates.append(today)
     if today.weekday() == 4:  # Friday (0=Mon .. 4=Fri, 5=Sat, 6=Sun)
-        return [today, today + timedelta(days=1), today + timedelta(days=2)]
-    return [today]
+        dates.extend([today + timedelta(days=1), today + timedelta(days=2)])
+    return dates
 
 
 def _build_fallback_games(now: datetime | None = None) -> list[dict[str, Any]]:
@@ -513,14 +517,24 @@ class SportsService:
 
     def __init__(self, cache_ttl_seconds: int = 600, refresh_cooldown_seconds: int = 10, max_cache_entries: int = 64) -> None:
         self._cache_ttl = cache_ttl_seconds
+        self._live_cache_ttl = min(cache_ttl_seconds, 45)
+        self._stale_max_age = 21600.0
         self._refresh_cooldown = refresh_cooldown_seconds
         self._max_cache_entries = max_cache_entries
         self._cached_games_by_key: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._cached_is_fallback: dict[str, bool] = {}
         self._key_locks: dict[str, asyncio.Lock] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._http_client: httpx.AsyncClient | None = None
 
     async def close(self) -> None:
+        if self._bg_tasks:
+            pending = [t for t in list(self._bg_tasks) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_tasks.clear()
         if self._http_client is not None and not self._http_client.is_closed:
             await self._http_client.aclose()
             self._http_client = None
@@ -555,38 +569,116 @@ class SportsService:
             or g.get("away_team", {}).get("id") in tracked_set
         ]
 
+    def _effective_ttl(self, games: list[dict[str, Any]]) -> float:
+        now_utc = datetime.now(timezone.utc)
+        for g in games:
+            if g.get("is_live"):
+                return float(self._live_cache_ttl)
+            if not g.get("is_completed"):
+                try:
+                    dt = datetime.fromisoformat(str(g.get("start_time") or "").replace("Z", "+00:00"))
+                    delta_sec = (dt - now_utc).total_seconds()
+                    if -14400.0 <= delta_sec <= 900.0:
+                        return float(self._live_cache_ttl)
+                except Exception:
+                    pass
+        return float(self._cache_ttl)
+
     def _get_cached_if_fresh(
         self, cache_key: str, force_refresh: bool
-    ) -> list[dict[str, Any]] | None:
+    ) -> tuple[list[dict[str, Any]] | None, bool]:
+        """Return (games_or_None, needs_background_refresh)."""
         if cache_key not in self._cached_games_by_key:
-            return None
+            return None, False
         cached_ts, cached_list = self._cached_games_by_key[cache_key]
         now_ts = time.time()
-        within_ttl = (not force_refresh) and (now_ts - cached_ts < self._cache_ttl)
-        within_cooldown = force_refresh and (now_ts - cached_ts < self._refresh_cooldown)
-        if within_ttl or within_cooldown:
+        age = now_ts - cached_ts
+        ttl = self._effective_ttl(cached_list)
+        if force_refresh:
+            if age < self._refresh_cooldown:
+                self._cached_games_by_key.move_to_end(cache_key)
+                return cached_list, False
+            return None, False
+        if age < ttl:
             self._cached_games_by_key.move_to_end(cache_key)
-            return cached_list
-        return None
+            return cached_list, False
+        if age < self._stale_max_age and not self._cached_is_fallback.get(cache_key, False):
+            self._cached_games_by_key.move_to_end(cache_key)
+            return cached_list, True
+        return None, False
+
+    def _spawn_bg_refresh(self, cache_key: str, active_dates: list[date], active_date_strs: list[str], now_sports: datetime, repo: Any) -> None:
+        lock = self._get_key_lock(cache_key)
+        if lock.locked():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _bg() -> None:
+            try:
+                await self._refresh_schedule_for_key(cache_key, active_dates, active_date_strs, now_sports, repo=repo)
+            except Exception as exc:
+                logger.debug("Background sports schedule refresh error: %s", exc)
+
+        task = loop.create_task(_bg())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def get_schedule(
         self,
         tracked_teams: list[str] | None = None,
         force_refresh: bool = False,
+        repo: Any = None,
     ) -> list[dict[str, Any]]:
         now_sports = datetime.now(SPORTS_TZ)
         active_dates = get_active_schedule_dates(now_sports)
         active_date_strs = [d.strftime("%Y%m%d") for d in active_dates]
         cache_key = ",".join(active_date_strs)
 
-        cached = self._get_cached_if_fresh(cache_key, force_refresh)
+        cached, needs_bg = self._get_cached_if_fresh(cache_key, force_refresh)
         if cached is not None:
+            if needs_bg:
+                self._spawn_bg_refresh(cache_key, active_dates, active_date_strs, now_sports, repo)
             return self._filter_by_tracked_teams(cached, tracked_teams)
 
+        if repo is not None and not force_refresh and hasattr(repo, "get_sports_schedule_cache"):
+            try:
+                persisted = await asyncio.to_thread(repo.get_sports_schedule_cache, cache_key)
+                if isinstance(persisted, dict) and isinstance(persisted.get("games"), list):
+                    fetched_at = float(persisted.get("fetched_at") or 0.0)
+                    age = time.time() - fetched_at
+                    if 0.0 <= age < self._stale_max_age:
+                        p_games = list(persisted["games"])
+                        self._cached_games_by_key[cache_key] = (fetched_at, p_games)
+                        self._cached_is_fallback[cache_key] = bool(persisted.get("is_fallback", False))
+                        self._cached_games_by_key.move_to_end(cache_key)
+                        if age >= self._effective_ttl(p_games):
+                            self._spawn_bg_refresh(cache_key, active_dates, active_date_strs, now_sports, repo)
+                        return self._filter_by_tracked_teams(p_games, tracked_teams)
+            except Exception as exc:
+                logger.debug("Persistent sports cache lookup skipped: %s", exc)
+
+        games = await self._refresh_schedule_for_key(
+            cache_key, active_dates, active_date_strs, now_sports, force_refresh=force_refresh, repo=repo
+        )
+        return self._filter_by_tracked_teams(games, tracked_teams)
+
+    async def _refresh_schedule_for_key(
+        self,
+        cache_key: str,
+        active_dates: list[date],
+        active_date_strs: list[str],
+        now_sports: datetime,
+        *,
+        force_refresh: bool = False,
+        repo: Any = None,
+    ) -> list[dict[str, Any]]:
         async with self._get_key_lock(cache_key):
-            cached = self._get_cached_if_fresh(cache_key, force_refresh)
-            if cached is not None:
-                return self._filter_by_tracked_teams(cached, tracked_teams)
+            cached, needs_bg = self._get_cached_if_fresh(cache_key, force_refresh)
+            if cached is not None and not needs_bg:
+                return cached
 
             games_by_id: dict[str, dict[str, Any]] = {}
             urls: list[tuple[str, str]] = []
@@ -608,10 +700,10 @@ class SportsService:
                 is_real_client_cls = isinstance(httpx.AsyncClient, type) and not hasattr(httpx.AsyncClient, "return_value")
                 if is_real_client_cls:
                     if self._http_client is None or self._http_client.is_closed:
-                        self._http_client = httpx.AsyncClient(timeout=8.0, follow_redirects=False)
+                        self._http_client = httpx.AsyncClient(timeout=4.0, follow_redirects=False)
                     results = await asyncio.gather(*(_fetch_one(self._http_client, lg, u) for lg, u in urls))
                 else:
-                    async with httpx.AsyncClient(timeout=8.0) as client:
+                    async with httpx.AsyncClient(timeout=4.0) as client:
                         results = await asyncio.gather(*(_fetch_one(client, lg, u) for lg, u in urls))
                 for ok, league_games in results:
                     if ok:
@@ -640,7 +732,7 @@ class SportsService:
                 # Never overwrite previously valid non-fallback cached games with fallback data
                 prev_entry = self._cached_games_by_key.get(cache_key)
                 if prev_entry is not None and not self._cached_is_fallback.get(cache_key, False):
-                    return self._filter_by_tracked_teams(prev_entry[1], tracked_teams)
+                    return prev_entry[1]
                 games = _build_fallback_games(now_sports)
                 is_fallback = True
 
@@ -650,13 +742,24 @@ class SportsService:
                 return (rank, g.get("start_time") or "")
 
             games.sort(key=_sort_key)
-            self._cached_games_by_key[cache_key] = (time.time(), games)
+            now_ts = time.time()
+            self._cached_games_by_key[cache_key] = (now_ts, games)
             self._cached_is_fallback[cache_key] = is_fallback
             self._cached_games_by_key.move_to_end(cache_key)
             while len(self._cached_games_by_key) > self._max_cache_entries:
                 evicted_key, _ = self._cached_games_by_key.popitem(last=False)
                 self._cached_is_fallback.pop(evicted_key, None)
-            return self._filter_by_tracked_teams(games, tracked_teams)
+
+            if upstream_succeeded and not is_fallback and repo is not None and hasattr(repo, "save_sports_schedule_cache"):
+                try:
+                    await asyncio.to_thread(
+                        repo.save_sports_schedule_cache,
+                        cache_key,
+                        {"games": games, "fetched_at": now_ts, "is_fallback": False},
+                    )
+                except Exception as exc:
+                    logger.debug("Persistent sports cache save skipped: %s", exc)
+            return games
 
 
 sports_service = SportsService()

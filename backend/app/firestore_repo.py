@@ -68,6 +68,9 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         self._db = firestore.Client(project=project)
         self._restoration_lock = threading.Lock()
         self._restoration_cache: OrderedDict[str, float] = OrderedDict()
+        self._season_cache_lock = threading.Lock()
+        self._season_index_cache: OrderedDict[int, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._season_episodes_cache: OrderedDict[tuple[int, int], tuple[float, dict[str, Any] | None]] = OrderedDict()
         logger.info("Firestore watchlist repository initialised (project=%s)", project)
 
     def _user_doc(self, user_id: str):
@@ -1511,13 +1514,94 @@ class FirestoreWatchlistRepository(WatchlistRepository):
 
         return _save_tx(self._db.transaction(), doc_ref)
 
+    _SEASON_CACHE_TTL_SECONDS = 300.0
+    _MAX_SEASON_CACHE_ENTRIES = 512
+
+    def _get_cached_season_index(self, tmdb_id: int) -> list[dict[str, Any]] | None:
+        now = time.monotonic()
+        with self._season_cache_lock:
+            entry = self._season_index_cache.get(tmdb_id)
+            if entry is None:
+                return None
+            exp, val = entry
+            if now >= exp:
+                self._season_index_cache.pop(tmdb_id, None)
+                return None
+            self._season_index_cache.move_to_end(tmdb_id)
+            return list(val)
+
+    def _set_cached_season_index(self, tmdb_id: int, seasons: list[dict[str, Any]]) -> None:
+        with self._season_cache_lock:
+            self._season_index_cache[tmdb_id] = (time.monotonic() + self._SEASON_CACHE_TTL_SECONDS, list(seasons))
+            self._season_index_cache.move_to_end(tmdb_id)
+            while len(self._season_index_cache) > self._MAX_SEASON_CACHE_ENTRIES:
+                self._season_index_cache.popitem(last=False)
+
+    def _get_cached_season_episodes(self, key: tuple[int, int]) -> tuple[bool, dict[str, Any] | None]:
+        now = time.monotonic()
+        with self._season_cache_lock:
+            entry = self._season_episodes_cache.get(key)
+            if entry is None:
+                return False, None
+            exp, val = entry
+            if now >= exp:
+                self._season_episodes_cache.pop(key, None)
+                return False, None
+            self._season_episodes_cache.move_to_end(key)
+            return True, val
+
+    def _set_cached_season_episodes(self, key: tuple[int, int], val: dict[str, Any] | None) -> None:
+        with self._season_cache_lock:
+            self._season_episodes_cache[key] = (time.monotonic() + self._SEASON_CACHE_TTL_SECONDS, val)
+            self._season_episodes_cache.move_to_end(key)
+            while len(self._season_episodes_cache) > self._MAX_SEASON_CACHE_ENTRIES:
+                self._season_episodes_cache.popitem(last=False)
+
     def list_tv_seasons(self, tmdb_id: int) -> list[dict[str, Any]]:
+        cached = self._get_cached_season_index(int(tmdb_id))
+        if cached is not None:
+            return cached
         doc = self._db.collection("tv_seasons_index").document(str(tmdb_id)).get()
         if not doc.exists:
             return []
         data = doc.to_dict() or {}
         seasons = data.get("seasons")
-        return list(seasons) if isinstance(seasons, list) else []
+        res = list(seasons) if isinstance(seasons, list) else []
+        if res:
+            self._set_cached_season_index(int(tmdb_id), res)
+        return res
+
+    def list_tv_seasons_batch(self, tmdb_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        unique_ids = sorted({int(tid) for tid in tmdb_ids if tid})
+        out: dict[int, list[dict[str, Any]]] = {}
+        missing: list[int] = []
+        for tid in unique_ids:
+            cached = self._get_cached_season_index(tid)
+            if cached is not None:
+                out[tid] = cached
+            else:
+                missing.append(tid)
+        if missing:
+            col = self._db.collection("tv_seasons_index")
+            refs = [col.document(str(tid)) for tid in missing]
+            docs = self._db.get_all(refs) if hasattr(self._db, "get_all") else (ref.get() for ref in refs)
+            for doc in docs:
+                try:
+                    tid = int(doc.id)
+                except (TypeError, ValueError):
+                    continue
+                if doc.exists:
+                    data = doc.to_dict() or {}
+                    seasons = data.get("seasons")
+                    res = list(seasons) if isinstance(seasons, list) else []
+                    if res:
+                        self._set_cached_season_index(tid, res)
+                    out[tid] = res
+                else:
+                    out[tid] = []
+            for tid in missing:
+                out.setdefault(tid, [])
+        return out
 
     def save_tv_seasons_summary(self, tmdb_id: int, seasons: list[dict[str, Any]]) -> None:
         now = self.utc_now_iso()
@@ -1529,8 +1613,13 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             },
             merge=True,
         )
+        self._set_cached_season_index(int(tmdb_id), list(seasons))
 
     def get_tv_season(self, tmdb_id: int, season_number: int) -> dict[str, Any] | None:
+        key = (int(tmdb_id), int(season_number))
+        hit, cached = self._get_cached_season_episodes(key)
+        if hit:
+            return cached
         doc = (
             self._db.collection("tv_seasons_cache")
             .document(f"{tmdb_id}_s{season_number}")
@@ -1541,7 +1630,39 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         data = doc.to_dict() or {}
         if not isinstance(data.get("episodes"), list):
             return None
+        self._set_cached_season_episodes(key, data)
         return data
+
+    def get_tv_seasons_batch(self, keys: list[tuple[int, int]]) -> dict[tuple[int, int], dict[str, Any]]:
+        unique_keys = sorted({(int(tid), int(s_num)) for tid, s_num in keys})
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        missing: list[tuple[int, int]] = []
+        for key in unique_keys:
+            hit, cached = self._get_cached_season_episodes(key)
+            if hit:
+                if cached is not None:
+                    out[key] = cached
+            else:
+                missing.append(key)
+        if missing:
+            col = self._db.collection("tv_seasons_cache")
+            refs = [col.document(f"{tid}_s{s_num}") for tid, s_num in missing]
+            docs = self._db.get_all(refs) if hasattr(self._db, "get_all") else (ref.get() for ref in refs)
+            seen_missing: set[tuple[int, int]] = set()
+            for doc, pair in zip(docs, missing):
+                seen_missing.add(pair)
+                if not doc.exists:
+                    continue
+                data = doc.to_dict() or {}
+                if not isinstance(data.get("episodes"), list):
+                    continue
+                try:
+                    d_pair = (int(data.get("tmdb_id") or pair[0]), int(data.get("season_number") if data.get("season_number") is not None else pair[1]))
+                except (TypeError, ValueError):
+                    d_pair = pair
+                self._set_cached_season_episodes(d_pair, data)
+                out[d_pair] = data
+        return out
 
     def save_tv_season_episodes(self, tmdb_id: int, season_number: int, season_data: dict[str, Any]) -> None:
         now = self.utc_now_iso()
@@ -1552,6 +1673,7 @@ class FirestoreWatchlistRepository(WatchlistRepository):
             "updated_at": now,
         }
         self._db.collection("tv_seasons_cache").document(f"{tmdb_id}_s{season_number}").set(payload)
+        self._set_cached_season_episodes((int(tmdb_id), int(season_number)), payload)
 
     def get_tv_episode_detail(self, tmdb_id: int, season_number: int, episode_number: int) -> dict[str, Any] | None:
         doc = (
@@ -1669,38 +1791,12 @@ class FirestoreWatchlistRepository(WatchlistRepository):
         data = doc.to_dict() or {}
         return self._normalize_series_doc(user_id, tmdb_id, data)
 
-    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
-        docs = (
-            self._user_doc(user_id)
-            .collection("tv_series_progress")
-            .stream()
-        )
-        results = []
-        for doc in docs:
-            data = doc.to_dict() or {}
-            try:
-                tid = int(data.get("tmdb_id") or doc.id)
-            except (TypeError, ValueError):
-                continue
-            results.append(self._normalize_series_doc(user_id, tid, data))
-        results.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
-        return results
-
-    def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
-        doc = (
-            self._user_doc(user_id)
-            .collection("tv_series_progress")
-            .document(str(int(tmdb_id)))
-            .get()
-        )
-        if not doc.exists:
-            return {}
-        data = doc.to_dict() or {}
-        episodes = data.get("episodes")
-        if not isinstance(episodes, dict):
+    @staticmethod
+    def _parse_episodes_map(user_id: str, tmdb_id: int, raw_episodes: Any) -> dict[tuple[int, int], dict[str, Any]]:
+        if not isinstance(raw_episodes, dict):
             return {}
         out: dict[tuple[int, int], dict[str, Any]] = {}
-        for ep in episodes.values():
+        for ep in raw_episodes.values():
             if not isinstance(ep, dict):
                 continue
             try:
@@ -1725,6 +1821,38 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                 "updated_at": ep.get("updated_at"),
             }
         return out
+
+    def list_tv_series_progress(self, user_id: str, include_episodes: bool = False) -> list[dict[str, Any]]:
+        docs = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .stream()
+        )
+        results = []
+        for doc in docs:
+            data = doc.to_dict() or {}
+            try:
+                tid = int(data.get("tmdb_id") or doc.id)
+            except (TypeError, ValueError):
+                continue
+            normalized = self._normalize_series_doc(user_id, tid, data)
+            if include_episodes:
+                normalized["episodes"] = self._parse_episodes_map(user_id, tid, data.get("episodes"))
+            results.append(normalized)
+        results.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return results
+
+    def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
+        doc = (
+            self._user_doc(user_id)
+            .collection("tv_series_progress")
+            .document(str(int(tmdb_id)))
+            .get()
+        )
+        if not doc.exists:
+            return {}
+        data = doc.to_dict() or {}
+        return self._parse_episodes_map(user_id, tmdb_id, data.get("episodes"))
 
     def save_tv_series_progress_atomic(
         self,
@@ -1820,5 +1948,25 @@ class FirestoreWatchlistRepository(WatchlistRepository):
                 "idempotency_key": idempotency_key,
                 "response_data": response_data,
                 "created_at": self.utc_now_iso(),
+            }
+        )
+
+    def get_sports_schedule_cache(self, cache_key: str) -> dict[str, Any] | None:
+        safe_key = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:32]
+        doc = self._db.collection("system_cache").document(f"sports_schedule_{safe_key}").get()
+        if not doc.exists:
+            return None
+        data = doc.to_dict() or {}
+        if not isinstance(data.get("games"), list):
+            return None
+        return data
+
+    def save_sports_schedule_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
+        safe_key = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:32]
+        self._db.collection("system_cache").document(f"sports_schedule_{safe_key}").set(
+            {
+                **payload,
+                "cache_key": cache_key,
+                "updated_at": self.utc_now_iso(),
             }
         )

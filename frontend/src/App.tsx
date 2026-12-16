@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { SpoilerProvider } from "./context/SpoilerContext";
-import { AdminDashboard } from "./pages/AdminDashboard";
-import { AdminLogin } from "./pages/AdminLogin";
-import { UserLogin } from "./pages/UserLogin";
 import { CinequeueDashboard } from "./pages/CinequeueDashboard";
-import { AuthDiagnosticsPanel } from "./components/AuthDiagnosticsPanel";
 import { recordEvent } from "./utils/authPerformanceMonitor";
+
+const AdminDashboard = lazy(() => import("./pages/AdminDashboard").then((m) => ({ default: m.AdminDashboard })));
+const AdminLogin = lazy(() => import("./pages/AdminLogin").then((m) => ({ default: m.AdminLogin })));
+const UserLogin = lazy(() => import("./pages/UserLogin").then((m) => ({ default: m.UserLogin })));
+const AuthDiagnosticsPanel = lazy(() =>
+  import("./components/AuthDiagnosticsPanel").then((m) => ({ default: m.AuthDiagnosticsPanel }))
+);
 
 function CinequeueApp() {
   const {
@@ -153,16 +156,18 @@ function CinequeueApp() {
   // 1. Render Admin Dashboard if Admin is logged in
   if (adminUsername || (activeAdminName && sessionReady && authorizationReady && user?.uid === localOwnerId)) {
     return (
-      <AdminDashboard
-        adminUsername={activeAdminName!}
-        approvals={approvals}
-        loginLogs={loginLogs}
-        authToken={idToken || undefined}
-        onLogout={handleAdminLogout}
-        onApprove={handleApprove}
-        onDeny={handleDeny}
-        onInvite={handleInvite}
-      />
+      <Suspense fallback={null}>
+        <AdminDashboard
+          adminUsername={activeAdminName!}
+          approvals={approvals}
+          loginLogs={loginLogs}
+          authToken={idToken || undefined}
+          onLogout={handleAdminLogout}
+          onApprove={handleApprove}
+          onDeny={handleDeny}
+          onInvite={handleInvite}
+        />
+      </Suspense>
     );
   }
 
@@ -170,28 +175,32 @@ function CinequeueApp() {
   if (showAdminLogin || (showUserLogin && !sessionReady)) {
     if (showAdminLogin) {
       return (
-        <AdminLogin
-          onLogin={handleAdminLogin}
-          onCancel={() => {
-            setShowAdminLogin(false);
-            setAdminError(null);
-          }}
-          loading={adminLoading}
-          error={adminError}
-        />
+        <Suspense fallback={null}>
+          <AdminLogin
+            onLogin={handleAdminLogin}
+            onCancel={() => {
+              setShowAdminLogin(false);
+              setAdminError(null);
+            }}
+            loading={adminLoading}
+            error={adminError}
+          />
+        </Suspense>
       );
     }
 
     return (
-      <UserLogin
-        authError={authError}
-        onLoginWithGoogle={loginWithGoogle}
-        onAdminToggle={() => {
-          setShowAdminLogin(true);
-          setAdminError(null);
-        }}
-        onContinueLocal={() => setShowUserLogin(false)}
-      />
+      <Suspense fallback={null}>
+        <UserLogin
+          authError={authError}
+          onLoginWithGoogle={loginWithGoogle}
+          onAdminToggle={() => {
+            setShowAdminLogin(true);
+            setAdminError(null);
+          }}
+          onContinueLocal={() => setShowUserLogin(false)}
+        />
+      </Suspense>
     );
   }
 
@@ -207,7 +216,9 @@ export default function App() {
   return (
     <AuthProvider>
       <CinequeueApp />
-      <AuthDiagnosticsPanel />
+      <Suspense fallback={null}>
+        <AuthDiagnosticsPanel />
+      </Suspense>
     </AuthProvider>
   );
 }

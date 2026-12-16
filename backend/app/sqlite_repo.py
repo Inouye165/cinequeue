@@ -118,6 +118,16 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sports_schedule_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    fetched_at REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             try:
                 conn.execute("ALTER TABLE watchlist ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local_test_user'")
             except sqlite3.OperationalError:
@@ -2540,13 +2550,101 @@ class SqliteWatchlistRepository(WatchlistRepository):
             ).fetchone()
         return self._row_to_series_progress(row) if row else None
 
-    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
+    def list_tv_series_progress(self, user_id: str, include_episodes: bool = False) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM tv_series_progress WHERE user_id = ? ORDER BY updated_at DESC",
                 (user_id,),
             ).fetchall()
-        return [self._row_to_series_progress(r) for r in rows]
+            out = [self._row_to_series_progress(r) for r in rows]
+            if include_episodes and out:
+                ep_rows = conn.execute(
+                    """
+                    SELECT * FROM tv_episode_progress
+                    WHERE user_id = ?
+                    ORDER BY tmdb_id ASC, season_number ASC, episode_number ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+                ep_by_tid: dict[int, dict[tuple[int, int], dict[str, Any]]] = {}
+                for er in ep_rows:
+                    tid = int(er["tmdb_id"])
+                    ep_by_tid.setdefault(tid, {})[(int(er["season_number"]), int(er["episode_number"]))] = (
+                        self._row_to_episode_progress(er)
+                    )
+                for item in out:
+                    item["episodes"] = ep_by_tid.get(int(item["tmdb_id"]), {})
+            return out
+
+    def list_tv_seasons_batch(self, tmdb_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        unique_ids = sorted({int(tid) for tid in tmdb_ids if tid})
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        out: dict[int, list[dict[str, Any]]] = {tid: [] for tid in unique_ids}
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tmdb_id, season_number, name, air_date, year, episode_count, poster_url
+                FROM tv_seasons_cache
+                WHERE tmdb_id IN ({placeholders})
+                ORDER BY tmdb_id ASC, CASE WHEN season_number = 0 THEN 1 ELSE 0 END ASC, season_number ASC
+                """,
+                tuple(unique_ids),
+            ).fetchall()
+        for r in rows:
+            tid = int(r["tmdb_id"])
+            out.setdefault(tid, []).append(
+                {
+                    "season_number": int(r["season_number"]),
+                    "name": r["name"] or f"Season {r['season_number']}",
+                    "air_date": r["air_date"],
+                    "year": r["year"],
+                    "episode_count": int(r["episode_count"] or 0),
+                    "poster_url": r["poster_url"],
+                }
+            )
+        return out
+
+    def get_tv_seasons_batch(self, keys: list[tuple[int, int]]) -> dict[tuple[int, int], dict[str, Any]]:
+        unique_keys = sorted({(int(tid), int(s_num)) for tid, s_num in keys})
+        if not unique_keys:
+            return {}
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        unique_ids = sorted({tid for tid, _ in unique_keys})
+        placeholders = ",".join("?" for _ in unique_ids)
+        target_set = set(unique_keys)
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tmdb_id, season_number, name, air_date, year, episode_count, poster_url, episodes_json, updated_at
+                FROM tv_seasons_cache
+                WHERE tmdb_id IN ({placeholders}) AND episodes_json IS NOT NULL
+                """,
+                tuple(unique_ids),
+            ).fetchall()
+        for r in rows:
+            pair = (int(r["tmdb_id"]), int(r["season_number"]))
+            if pair not in target_set:
+                continue
+            try:
+                episodes = json.loads(r["episodes_json"]) if r["episodes_json"] else None
+            except Exception:
+                episodes = None
+            if not isinstance(episodes, list):
+                continue
+            out[pair] = {
+                "tmdb_id": pair[0],
+                "season_number": pair[1],
+                "name": r["name"] or f"Season {pair[1]}",
+                "air_date": r["air_date"],
+                "year": r["year"],
+                "episode_count": r["episode_count"] if r["episode_count"] is not None else len(episodes),
+                "poster_url": r["poster_url"],
+                "episodes": episodes,
+                "updated_at": r["updated_at"],
+            }
+        return out
 
     def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
         with self._connection() as conn:
@@ -2722,4 +2820,38 @@ class SqliteWatchlistRepository(WatchlistRepository):
                 ON CONFLICT(user_id, idempotency_key) DO NOTHING
                 """,
                 (user_id, idempotency_key, json.dumps(response_data), now),
+            )
+
+    def get_sports_schedule_cache(self, cache_key: str) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT payload_json, fetched_at, updated_at FROM sports_schedule_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                return None
+            payload["fetched_at"] = float(row["fetched_at"])
+            payload["updated_at"] = row["updated_at"]
+            return payload
+        except Exception:
+            return None
+
+    def save_sports_schedule_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
+        now = self.utc_now_iso()
+        fetched_at = float(payload.get("fetched_at") or time.time())
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO sports_schedule_cache (cache_key, payload_json, fetched_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at,
+                    updated_at = excluded.updated_at
+                """,
+                (cache_key, json.dumps(payload), fetched_at, now),
             )

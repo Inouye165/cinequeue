@@ -31,20 +31,26 @@ export class SyncService {
   private running: Promise<boolean> | null = null;
   private resyncRequested = false;
   private retryTimer: number | null = null;
+  private lastFocusSyncAt = 0;
   private listeners = new Set<(status: SyncStatusInfo) => void>();
   private statusInfo: SyncStatusInfo = { state: "available_offline", pendingCount: 0, lastSyncTime: null };
 
   constructor(private automatic = true) {
     if (automatic) {
       window.addEventListener("online", () => { void this.triggerSync(); });
-      window.addEventListener("focus", () => { void this.triggerSync(); });
+      window.addEventListener("focus", () => {
+        const now = Date.now();
+        if (now - this.lastFocusSyncAt < 45_000) return;
+        this.lastFocusSyncAt = now;
+        void this.triggerSync();
+      });
       window.addEventListener("cinequeue-local-write", (event: Event) => {
         const detailOwner = (event as CustomEvent<{ ownerId?: string }>).detail?.ownerId;
         if (detailOwner && this.ownerId && detailOwner !== this.ownerId) {
           return;
         }
         void this.refreshStatus();
-        void this.triggerSync(detailOwner ?? this.ownerId ?? undefined);
+        void this.triggerSync(detailOwner ?? this.ownerId ?? undefined, { fromLocalWrite: true });
       });
       window.addEventListener("offline", () => {
         this.controller?.abort();
@@ -121,11 +127,13 @@ export class SyncService {
     return this.running;
   }
 
-  public triggerSync(requestedOwner?: string): Promise<boolean> {
+  public triggerSync(requestedOwner?: string, options?: { fromLocalWrite?: boolean }): Promise<boolean> {
     const ownerId = this.ownerId;
     if (!ownerId || ownerId === "guest_local" || (requestedOwner && requestedOwner !== ownerId)) return Promise.resolve(false);
     if (this.running) {
-      this.resyncRequested = true;
+      if (options?.fromLocalWrite) {
+        this.resyncRequested = true;
+      }
       return this.running;
     }
     if (!navigator.onLine) {

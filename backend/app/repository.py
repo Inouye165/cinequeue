@@ -537,9 +537,22 @@ class WatchlistRepository(ABC):
         ...
 
     @abstractmethod
-    def list_tv_series_progress(self, user_id: str) -> list[dict[str, Any]]:
+    def list_tv_series_progress(self, user_id: str, include_episodes: bool = False) -> list[dict[str, Any]]:
         """List all TV series progress records for a user."""
         ...
+
+    def list_tv_seasons_batch(self, tmdb_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """Batch-fetch cached TV season summaries for multiple shows."""
+        return {int(tid): self.list_tv_seasons(int(tid)) for tid in tmdb_ids}
+
+    def get_tv_seasons_batch(self, keys: list[tuple[int, int]]) -> dict[tuple[int, int], dict[str, Any]]:
+        """Batch-fetch cached TV season episode payloads for (tmdb_id, season_number) pairs."""
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        for tid, s_num in keys:
+            data = self.get_tv_season(int(tid), int(s_num))
+            if data is not None:
+                out[(int(tid), int(s_num))] = data
+        return out
 
     @abstractmethod
     def get_tv_episode_progress_map(self, user_id: str, tmdb_id: int) -> dict[tuple[int, int], dict[str, Any]]:
@@ -567,3 +580,11 @@ class WatchlistRepository(ABC):
     def save_tv_progress_receipt(self, user_id: str, idempotency_key: str, response_data: dict[str, Any]) -> None:
         """Persist an idempotent TV progress response receipt."""
         ...
+
+    def get_sports_schedule_cache(self, cache_key: str) -> dict[str, Any] | None:
+        """Retrieve persisted sports schedule cache payload, or None if absent."""
+        return None
+
+    def save_sports_schedule_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
+        """Persist sports schedule cache payload across cold starts."""
+        return None

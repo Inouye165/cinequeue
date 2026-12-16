@@ -55,6 +55,21 @@ export function watchlistItemToLocalMovie(
   };
 }
 
+export function localMovieToRatedMovie(m: LocalMovie): RatedMovie {
+  const formattedUrl = formatPosterUrl(m.posterPath);
+  return {
+    id: m.id,
+    media_type: (m.mediaType as any) || "movie",
+    tmdb_id: m.tmdbId ?? 0,
+    title: m.title,
+    poster_path: m.posterPath,
+    poster_url: formattedUrl || m.posterPath || undefined,
+    release_date: m.releaseDate,
+    rating: m.rating!,
+    updated_at: m.updatedAt,
+  };
+}
+
 export function localMovieToWatchlistItem(movie: LocalMovie): WatchlistItem {
   const numericId = movie.tmdbId ?? 0;
   const formattedUrl = formatPosterUrl(movie.posterPath);
@@ -88,6 +103,8 @@ export function localMovieToWatchlistItem(movie: LocalMovie): WatchlistItem {
 }
 
 const SNAPSHOT_PREFIX = "cinequeue_instant_snapshot:";
+const snapshotMemo = new Map<string, { raw: string | null; parsed: LocalMovie[] }>();
+const snapshotDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function writeInstantSnapshot(ownerId: string, movies: LocalMovie[]): void {
   try {
@@ -98,7 +115,9 @@ function writeInstantSnapshot(ownerId: string, movies: LocalMovie[]): void {
         ...m,
         details: undefined, // keep localStorage lightweight; full details live in IndexedDB
       }));
-    localStorage.setItem(`${SNAPSHOT_PREFIX}${ownerId}`, JSON.stringify(slim));
+    const raw = JSON.stringify(slim);
+    localStorage.setItem(`${SNAPSHOT_PREFIX}${ownerId}`, raw);
+    snapshotMemo.set(ownerId, { raw, parsed: slim });
   } catch {
     // Ignore storage quota or private-mode errors
   }
@@ -108,21 +127,46 @@ function readInstantSnapshot(ownerId: string): LocalMovie[] {
   try {
     if (typeof localStorage === "undefined") return [];
     const raw = localStorage.getItem(`${SNAPSHOT_PREFIX}${ownerId}`);
-    if (!raw) return [];
+    if (!raw) {
+      snapshotMemo.delete(ownerId);
+      return [];
+    }
+    const cached = snapshotMemo.get(ownerId);
+    if (cached && cached.raw === raw) {
+      return cached.parsed;
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as LocalMovie[]).filter((m) => !m.deletedAt) : [];
+    const clean = Array.isArray(parsed) ? (parsed as LocalMovie[]).filter((m) => !m.deletedAt) : [];
+    snapshotMemo.set(ownerId, { raw, parsed: clean });
+    return clean;
   } catch {
     return [];
   }
 }
 
-async function refreshOwnerSnapshot(ownerId: string): Promise<void> {
+function scheduleRefreshOwnerSnapshot(ownerId: string): void {
+  const existing = snapshotDebounceTimers.get(ownerId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+  }
+  const timer = setTimeout(() => {
+    snapshotDebounceTimers.delete(ownerId);
+    void refreshOwnerSnapshotNow(ownerId);
+  }, 300);
+  snapshotDebounceTimers.set(ownerId, timer);
+}
+
+async function refreshOwnerSnapshotNow(ownerId: string): Promise<void> {
   try {
     const allMovies = await db.movies.where("ownerId").equals(ownerId).toArray();
     writeInstantSnapshot(ownerId, allMovies.filter((m) => !m.deletedAt));
   } catch {
     // Ignore if DB is closing
   }
+}
+
+async function refreshOwnerSnapshot(ownerId: string): Promise<void> {
+  scheduleRefreshOwnerSnapshot(ownerId);
 }
 
 export type MovieBatchMutation =
@@ -576,6 +620,18 @@ export const movieService = {
   },
 
   async clearLocalData(ownerId?: string): Promise<void> {
+    if (ownerId) {
+      snapshotMemo.delete(ownerId);
+      const t = snapshotDebounceTimers.get(ownerId);
+      if (t !== undefined) {
+        clearTimeout(t);
+        snapshotDebounceTimers.delete(ownerId);
+      }
+    } else {
+      snapshotMemo.clear();
+      for (const t of snapshotDebounceTimers.values()) clearTimeout(t);
+      snapshotDebounceTimers.clear();
+    }
     try {
       if (typeof localStorage !== "undefined") {
         if (ownerId) {

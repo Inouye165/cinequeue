@@ -161,7 +161,7 @@ export function DetailModal({
   const showTvTrailers = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_season_artwork || tvProgress?.is_series_completed);
   const showTvReviewsNews = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_summaries || tvProgress?.is_series_completed);
   const safeBackdropUrl = showTvArtwork ? toSafeHttpUrl(details.backdrop_url) : null;
-  const safePosterUrl = showTvArtwork ? formatPosterUrl(details.poster_url || details.poster_path) : null;
+  const safePosterUrl = formatPosterUrl(details.poster_url || details.poster_path, "w500");
 
   const nextEpObj = releaseInfo.next_episode as { name?: string; season?: number; season_number?: number; episode?: number; episode_number?: number; days_label?: string } | undefined;
   const nextEpSeason = nextEpObj?.season_number ?? nextEpObj?.season;
@@ -276,10 +276,10 @@ export function DetailModal({
           }
         >
           <div className="detail-hero-content">
-            {isTv && !showTvArtwork ? (
-              <SpoilerSafeArtwork variant="poster" label={details.title} className="detail-poster-protected" />
-            ) : safePosterUrl ? (
+            {safePosterUrl ? (
               <img src={safePosterUrl} alt="" />
+            ) : isTv && !showTvArtwork ? (
+              <SpoilerSafeArtwork variant="poster" label={details.title} className="detail-poster-protected" />
             ) : null}
             <div>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>

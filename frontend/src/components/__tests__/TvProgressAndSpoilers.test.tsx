@@ -178,13 +178,13 @@ describe("TV Episode Tracking & Automatic Spoiler Protection", () => {
       </SpoilerProvider>
     );
 
-    // Zero protected <img> tags or Mara Vance spoilers rendered even while loading
-    expect(container.querySelectorAll("img").length).toBe(0);
+    // Cover posters render when provided; backdrops and Mara Vance spoilers stay hidden while loading
+    expect(container.querySelectorAll("img").length).toBe(2);
+    expect((container.querySelector(".detail-hero") as HTMLElement)?.style.backgroundImage).toBe("");
     expect(screen.queryByText(/Mara Vance/i)).toBeNull();
     expect(screen.queryByText(/Season 5 Cast Changes/i)).toBeNull();
     expect(screen.queryByText(/Season 5 Mara Vance Trailer/i)).toBeNull();
     expect(screen.queryByText(/Return of Captain Mara Vance/i)).toBeNull();
-    expect(screen.getAllByRole("img", { name: /spoiler protected artwork/i }).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/Series description is hidden while spoiler protection is on/i)).toBeTruthy();
   });
 
@@ -202,7 +202,7 @@ describe("TV Episode Tracking & Automatic Spoiler Protection", () => {
     await waitFor(() => {
       expect(api.getSpoilerPreferences).toHaveBeenCalled();
     });
-    expect(container.querySelectorAll("img").length).toBe(0);
+    expect((container.querySelector(".detail-hero") as HTMLElement)?.style.backgroundImage).toBe("");
     expect(screen.queryByText(/Mara Vance/i)).toBeNull();
   });
 
