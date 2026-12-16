@@ -1,4 +1,4 @@
-import React from "react";
+import React, { memo } from "react";
 import type { TabType } from "./Tabs";
 
 interface MobileBottomNavProps {
@@ -102,7 +102,7 @@ const NAV_ITEMS: NavItemConfig[] = [
   },
 ];
 
-export function MobileBottomNav({ activeTab, onChangeTab }: MobileBottomNavProps) {
+export const MobileBottomNav = memo(function MobileBottomNav({ activeTab, onChangeTab }: MobileBottomNavProps) {
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (event.key === "ArrowRight") {
       event.preventDefault();
@@ -144,4 +144,4 @@ export function MobileBottomNav({ activeTab, onChangeTab }: MobileBottomNavProps
       </div>
     </nav>
   );
-}
+});

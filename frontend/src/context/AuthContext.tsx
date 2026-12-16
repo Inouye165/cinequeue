@@ -633,7 +633,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const loginWithGoogle = async () => {
+  const loginWithGoogle = useCallback(async () => {
     if (logoutPromiseRef.current) {
       await logoutPromiseRef.current.catch(() => {});
     }
@@ -688,9 +688,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       recordEvent("auth_context_state_update_completed", "success");
     }
-  };
+  }, []);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     const seq = ++authSequenceRef.current;
     establishedUidRef.current = null;
     adminMePromiseRef.current = null;
@@ -762,9 +762,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logoutPromiseRef.current = null;
       }
     }
-  };
+  }, []);
 
-  const refreshAdminState = async () => {
+  const refreshAdminState = useCallback(async () => {
     const generation = generationRef.current;
     const sequence = authSequenceRef.current;
     const isCurrent = () => generation === generationRef.current &&
@@ -801,7 +801,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (isCurrent()) setLoading(false);
       }
     }
-  };
+  }, [localOwnerId, fetchAdminMe]);
 
   const clearError = useCallback(() => setError(null), []);
   const useDeviceWorkspace = useCallback(() => {
@@ -847,6 +847,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       sessionReady,
       firebaseUser,
       idToken,
+      loginWithGoogle,
+      logout,
+      refreshAdminState,
     ]
   );
 

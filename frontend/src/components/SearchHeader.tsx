@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import { AccountSheet } from "./AccountSheet";
 import { InstallAppModal, usePwaInstall } from "./InstallAppBanner";
 import { SearchFiltersPanel } from "./SearchFiltersPanel";
@@ -23,7 +23,7 @@ interface SearchHeaderProps {
   onOpenSportsSetup?: () => void;
 }
 
-export function SearchHeader({
+export const SearchHeader = memo(function SearchHeader({
   query,
   setQuery,
   onSubmit,
@@ -44,11 +44,20 @@ export function SearchHeader({
   const [showAccountSheet, setShowAccountSheet] = useState(false);
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [draftQuery, setDraftQuery] = useState(query);
+  const debounceTimerRef = useRef<number | null>(null);
   const { isStandalone, showGuide, setShowGuide, triggerInstall } = usePwaInstall();
 
   useEffect(() => {
     setDraftQuery(query);
   }, [query]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeFiltersCount = filters
     ? (filters.actors.length > 0 ? filters.actors.length : 0) +
@@ -168,6 +177,10 @@ export function SearchHeader({
       <form
         className="mobile-search-form"
         onSubmit={(e) => {
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
           if (draftQuery !== query) {
             setQuery(draftQuery);
           }
@@ -199,7 +212,13 @@ export function SearchHeader({
               const val = e.target.value;
               setDraftQuery(val);
               if (isSearchTab) {
-                setQuery(val);
+                if (debounceTimerRef.current !== null) {
+                  window.clearTimeout(debounceTimerRef.current);
+                }
+                debounceTimerRef.current = window.setTimeout(() => {
+                  debounceTimerRef.current = null;
+                  setQuery(val);
+                }, 250);
               }
             }}
             placeholder="Search movies & TV shows..."
@@ -213,6 +232,10 @@ export function SearchHeader({
               type="button"
               className="search-clear-icon-btn"
               onClick={() => {
+                if (debounceTimerRef.current !== null) {
+                  window.clearTimeout(debounceTimerRef.current);
+                  debounceTimerRef.current = null;
+                }
                 setDraftQuery("");
                 setQuery("");
               }}
@@ -398,4 +421,4 @@ export function SearchHeader({
       {showGuide && <InstallAppModal isOpen={showGuide} onClose={() => setShowGuide(false)} />}
     </header>
   );
-}
+});

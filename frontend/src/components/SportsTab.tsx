@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
 import { DEFAULT_TEAMS, smallLogo, toLocalDateKey } from "../services/sportsService";
 import { SportsGameDetailModal } from "./SportsGameDetailModal";
@@ -619,7 +619,7 @@ function readStoredSportsFilters(): {
   }
 }
 
-export const SportsTab: React.FC<SportsTabProps> = ({
+export const SportsTab: React.FC<SportsTabProps> = memo(function SportsTab({
   catalog,
   games,
   preferences,
@@ -629,7 +629,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
   isSetupModalOpen: externalSetupModalOpen,
   onSetSetupModalOpen,
   onSelectGame,
-}) => {
+}: SportsTabProps) {
   const initialFilters = useMemo(() => readStoredSportsFilters(), []);
   const [serviceFilter, setServiceFilter] = useState<"all" | "my_services">(initialFilters.serviceFilter);
   const [teamFilter, setTeamFilter] = useState<"all" | "my_teams">(initialFilters.teamFilter);
@@ -708,7 +708,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
     });
   };
 
-  const handleToggleTeam = async (teamId: string) => {
+  const handleToggleTeam = useCallback(async (teamId: string) => {
     const curr = tabPrefsRef.current;
     const next = new Set(curr.tracked_teams);
     if (next.has(teamId)) {
@@ -722,7 +722,11 @@ export const SportsTab: React.FC<SportsTabProps> = ({
       tracked_teams,
       setup_completed: true,
     });
-  };
+  }, [onSavePreferences]);
+
+  const handleToggleTeamCard = useCallback((teamId: string) => {
+    void handleToggleTeam(teamId);
+  }, [handleToggleTeam]);
 
   const handleToggleShowInQueue = async () => {
     const curr = tabPrefsRef.current;
@@ -792,7 +796,13 @@ export const SportsTab: React.FC<SportsTabProps> = ({
     [catalog.teams, trackedTeamsSet]
   );
 
-  const openGameHandler = onSelectGame ?? ((g: SportsGame) => setInternalSelectedGameId(g.id));
+  const openGameHandler = useCallback(
+    (g: SportsGame) => {
+      if (onSelectGame) onSelectGame(g);
+      else setInternalSelectedGameId(g.id);
+    },
+    [onSelectGame]
+  );
 
   const renderSection = (title: string, sectionGames: SportsGame[], badgeClass = "") => {
     if (!sectionGames.length) return null;
@@ -809,7 +819,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
               game={game}
               userServices={userServicesSet}
               trackedTeams={trackedTeamsSet}
-              onToggleTrackTeam={(teamId) => void handleToggleTeam(teamId)}
+              onToggleTrackTeam={handleToggleTeamCard}
               onSelectGame={openGameHandler}
             />
           ))}
@@ -1143,4 +1153,4 @@ export const SportsTab: React.FC<SportsTabProps> = ({
       )}
     </div>
   );
-};
+});

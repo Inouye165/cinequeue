@@ -188,9 +188,15 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
     }
   };
 
+  const prevMessagesLenRef = useRef(0);
   useEffect(() => {
     if (activeTab === "chat") {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      if (messages.length > prevMessagesLenRef.current) {
+        messagesEndRef.current?.scrollIntoView({
+          behavior: prevMessagesLenRef.current > 0 ? "smooth" : "auto",
+        });
+      }
+      prevMessagesLenRef.current = messages.length;
     }
   }, [messages, activeTab]);
 
@@ -606,7 +612,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                           return (
                                             <div key={m.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
                                               {safePosterUrl ? (
-                                                <img src={safePosterUrl} alt={m.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
+                                                <img src={safePosterUrl} alt={m.title} width={40} height={60} loading="lazy" decoding="async" style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
                                               ) : (
                                                 <div style={{ width: "40px", height: "60px", background: "#333", borderRadius: "4px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "10px", textAlign: "center" }}>{m.title}</div>
                                               )}
@@ -636,7 +642,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(0, 229, 255, 0.4)", display: "flex", gap: "12px", alignItems: "center" }}>
                                       {safeRecPoster ? (
-                                        <img src={safeRecPoster} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
+                                        <img src={safeRecPoster} alt={act.title || "Movie"} width={50} height={75} loading="lazy" decoding="async" style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
                                       ) : isTvRec ? (
                                         <div style={{ width: "50px", height: "75px", flexShrink: 0 }}>
                                           <SpoilerSafeArtwork variant="compact" />
@@ -680,7 +686,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                   return (
                                     <div key={aIdx} className="recommendation-card" style={{ background: "rgba(0, 0, 0, 0.4)", borderRadius: "8px", padding: "12px", border: "1px solid rgba(255, 184, 0, 0.5)", display: "flex", gap: "12px", alignItems: "center" }}>
                                       {safeRatePoster ? (
-                                        <img src={safeRatePoster} alt={act.title || "Movie"} style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
+                                        <img src={safeRatePoster} alt={act.title || "Movie"} width={50} height={75} loading="lazy" decoding="async" style={{ width: "50px", height: "75px", objectFit: "cover", borderRadius: "4px" }} />
                                       ) : null}
                                       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
                                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -712,7 +718,7 @@ export function AgentModal({ ownerId, isOpen, onClose, onWatchlistUpdated, initi
                                           return (
                                             <div key={r.tmdb_id} style={{ display: "flex", alignItems: "center", gap: "10px", background: "rgba(255, 255, 255, 0.05)", padding: "8px", borderRadius: "6px" }}>
                                               {safeResultPoster ? (
-                                                <img src={safeResultPoster} alt={r.title} style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
+                                                <img src={safeResultPoster} alt={r.title} width={40} height={60} loading="lazy" decoding="async" style={{ width: "40px", height: "60px", objectFit: "cover", borderRadius: "4px" }} />
                                               ) : (
                                               <div style={{ width: "40px", height: "60px", background: "#333", borderRadius: "4px", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "10px", textAlign: "center" }}>{r.title}</div>
                                             )}

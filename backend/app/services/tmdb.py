@@ -689,7 +689,7 @@ class TmdbClient:
                     "air_date": ep.get("air_date"),
                     "runtime": ep.get("runtime"),
                     "vote_average": ep.get("vote_average"),
-                    "still_url": poster_url(ep.get("still_path"), "w500"),
+                    "still_url": poster_url(ep.get("still_path"), "w300"),
                     "guest_stars": guest_stars,
                 })
 

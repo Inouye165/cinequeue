@@ -25,7 +25,7 @@ interface UndoEntry {
   label: string;
 }
 
-interface SpoilerContextValue {
+interface SpoilerDataValue {
   ownerId: string;
   preferences: SpoilerPreferences;
   preferencesLoaded: boolean;
@@ -36,6 +36,9 @@ interface SpoilerContextValue {
   undoByTmdbId: Record<number, UndoEntry>;
   getEffectivePolicy: (tmdbId?: number | null) => EffectiveSpoilerPolicy;
   getSeriesProgress: (tmdbId: number) => TvSeriesProgress | undefined;
+}
+
+interface SpoilerActionsValue {
   refreshPreferences: () => Promise<void>;
   updatePreferences: (patch: Partial<SpoilerPreferences>) => Promise<SpoilerPreferences>;
   loadSeriesProgress: (tmdbId: number) => Promise<TvSeriesProgress | null>;
@@ -72,7 +75,10 @@ interface SpoilerContextValue {
   ) => Promise<TvSeriesProgress | null>;
 }
 
-const SpoilerContext = createContext<SpoilerContextValue | null>(null);
+type SpoilerContextValue = SpoilerDataValue & SpoilerActionsValue;
+
+const SpoilerDataContext = createContext<SpoilerDataValue | null>(null);
+const SpoilerActionsContext = createContext<SpoilerActionsValue | null>(null);
 
 function makeIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -101,6 +107,12 @@ export function SpoilerProvider({
   const generationRef = useRef(0);
   const continueWatchingSeqRef = useRef(0);
   const inFlightShowsRef = useRef<Set<number>>(new Set());
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const progressRef = useRef(progressByTmdbId);
+  progressRef.current = progressByTmdbId;
+  const undoRef = useRef(undoByTmdbId);
+  undoRef.current = undoByTmdbId;
 
   const persistLocalPrefs = useCallback(
     async (targetOwner: string, prefs: SpoilerPreferences) => {
@@ -268,7 +280,7 @@ export function SpoilerProvider({
   const updatePreferences = useCallback(
     async (patch: Partial<SpoilerPreferences>): Promise<SpoilerPreferences> => {
       const gen = generationRef.current;
-      const prevPrefs = preferences;
+      const prevPrefs = preferencesRef.current;
       const nextLocal: SpoilerPreferences = {
         ...prevPrefs,
         ...patch,
@@ -295,24 +307,24 @@ export function SpoilerProvider({
         throw err;
       }
     },
-    [isCloudActive, ownerId, persistLocalPrefs, preferences, refreshContinueWatching]
+    [isCloudActive, ownerId, persistLocalPrefs, refreshContinueWatching]
   );
 
   const loadSeriesProgress = useCallback(
     async (tmdbId: number): Promise<TvSeriesProgress | null> => {
       const gen = generationRef.current;
       if (!isCloudActive) {
-        return progressByTmdbId[tmdbId] ?? null;
+        return progressRef.current[tmdbId] ?? null;
       }
       try {
         const prog = await api.getTvProgress(tmdbId);
         commitProgressUpdate(gen, ownerId, prog);
         return prog;
       } catch {
-        return progressByTmdbId[tmdbId] ?? null;
+        return progressRef.current[tmdbId] ?? null;
       }
     },
-    [commitProgressUpdate, isCloudActive, ownerId, progressByTmdbId]
+    [commitProgressUpdate, isCloudActive, ownerId]
   );
 
   const runWithShowLock = useCallback(
@@ -438,7 +450,7 @@ export function SpoilerProvider({
       if (!isCloudActive) {
         throw new Error("Sign in to save TV episode progress.");
       }
-      const entry = undoByTmdbId[tmdbId];
+      const entry = undoRef.current[tmdbId];
       if (!entry) return null;
       const gen = generationRef.current;
       return runWithShowLock(tmdbId, async () => {
@@ -453,7 +465,7 @@ export function SpoilerProvider({
         return res.progress;
       });
     },
-    [commitProgressUpdate, isCloudActive, ownerId, refreshContinueWatching, runWithShowLock, undoByTmdbId]
+    [commitProgressUpdate, isCloudActive, ownerId, refreshContinueWatching, runWithShowLock]
   );
 
   const dismissUndo = useCallback((tmdbId: number) => {
@@ -512,7 +524,7 @@ export function SpoilerProvider({
     [progressByTmdbId]
   );
 
-  const value = useMemo<SpoilerContextValue>(
+  const dataValue = useMemo<SpoilerDataValue>(
     () => ({
       ownerId,
       preferences,
@@ -524,6 +536,23 @@ export function SpoilerProvider({
       undoByTmdbId,
       getEffectivePolicy,
       getSeriesProgress,
+    }),
+    [
+      ownerId,
+      preferences,
+      preferencesLoaded,
+      progressByTmdbId,
+      continueWatching,
+      continueWatchingLoading,
+      mutatingShowIds,
+      undoByTmdbId,
+      getEffectivePolicy,
+      getSeriesProgress,
+    ]
+  );
+
+  const actionsValue = useMemo<SpoilerActionsValue>(
+    () => ({
       refreshPreferences,
       updatePreferences,
       loadSeriesProgress,
@@ -537,16 +566,6 @@ export function SpoilerProvider({
       updateSeriesSettings,
     }),
     [
-      ownerId,
-      preferences,
-      preferencesLoaded,
-      progressByTmdbId,
-      continueWatching,
-      continueWatchingLoading,
-      mutatingShowIds,
-      undoByTmdbId,
-      getEffectivePolicy,
-      getSeriesProgress,
       refreshPreferences,
       updatePreferences,
       loadSeriesProgress,
@@ -561,9 +580,26 @@ export function SpoilerProvider({
     ]
   );
 
-  return <SpoilerContext.Provider value={value}>{children}</SpoilerContext.Provider>;
+  return (
+    <SpoilerActionsContext.Provider value={actionsValue}>
+      <SpoilerDataContext.Provider value={dataValue}>{children}</SpoilerDataContext.Provider>
+    </SpoilerActionsContext.Provider>
+  );
+}
+
+export function useSpoilerData(): SpoilerDataValue | null {
+  return useContext(SpoilerDataContext);
+}
+
+export function useSpoilerActions(): SpoilerActionsValue | null {
+  return useContext(SpoilerActionsContext);
 }
 
 export function useSpoilerContext(): SpoilerContextValue | null {
-  return useContext(SpoilerContext);
+  const data = useContext(SpoilerDataContext);
+  const actions = useContext(SpoilerActionsContext);
+  return useMemo(() => {
+    if (!data || !actions) return null;
+    return { ...data, ...actions };
+  }, [data, actions]);
 }

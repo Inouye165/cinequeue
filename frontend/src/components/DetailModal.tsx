@@ -161,7 +161,7 @@ export function DetailModal({
   const showTvTrailers = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_season_artwork || tvProgress?.is_series_completed);
   const showTvReviewsNews = !isTv || Boolean(!tvPolicy?.active || !tvPolicy.hide_future_summaries || tvProgress?.is_series_completed);
   const safeBackdropUrl = showTvArtwork ? toSafeHttpUrl(details.backdrop_url) : null;
-  const safePosterUrl = formatPosterUrl(details.poster_url || details.poster_path, "w500");
+  const safePosterUrl = formatPosterUrl(details.poster_url || details.poster_path, "w342");
 
   const nextEpObj = releaseInfo.next_episode as { name?: string; season?: number; season_number?: number; episode?: number; episode_number?: number; days_label?: string } | undefined;
   const nextEpSeason = nextEpObj?.season_number ?? nextEpObj?.season;
@@ -630,7 +630,7 @@ export function DetailModal({
                           const logoUrl = toSafeHttpUrl(p.logo_url);
                           return (
                             <span className="provider" key={p.name}>
-                              {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                              {logoUrl ? <img src={logoUrl} alt="" width={22} height={22} loading="lazy" decoding="async" /> : null}
                               {p.name}
                             </span>
                           );
@@ -646,7 +646,7 @@ export function DetailModal({
                           const logoUrl = toSafeHttpUrl(p.logo_url);
                           return (
                             <span className="provider" key={p.name}>
-                              {logoUrl ? <img src={logoUrl} alt="" /> : null}
+                              {logoUrl ? <img src={logoUrl} alt="" width={22} height={22} loading="lazy" decoding="async" /> : null}
                               {p.name}
                             </span>
                           );

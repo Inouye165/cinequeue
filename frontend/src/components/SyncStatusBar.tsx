@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { db } from "../db/cinequeueDb";
 import { withSyncLock } from "../services/syncLock";
 import { syncService, type SyncStatusInfo } from "../services/syncService";
@@ -8,7 +8,7 @@ interface SyncStatusBarProps {
   onDataCleared?: () => void;
 }
 
-export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
+export const SyncStatusBar = memo(function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
   const [status, setStatus] = useState<SyncStatusInfo>(syncService.getStatus());
   const [dismissed, setDismissed] = useState(false);
 
@@ -113,4 +113,4 @@ export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
       </div>
     </div>
   );
-}
+});
