@@ -335,4 +335,37 @@ describe("account-scoped sync", () => {
     expect(await db.syncQueue.count()).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(3); // pull-1, push-2, pull-2
   });
+
+  it("sends known_hash and skips applySnapshot when server reports unchanged", async () => {
+    const applySpy = vi.spyOn(movieService, "applySnapshot");
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        response({
+          records: [record({ title: "Cached Item" })],
+          full_snapshot: true,
+          next_cursor: "cursor-1",
+          snapshot_hash: "abc123",
+        })
+      )
+      .mockResolvedValueOnce(
+        response({
+          unchanged: true,
+          records: [],
+          full_snapshot: true,
+          next_cursor: "cursor-2",
+          snapshot_hash: "abc123",
+        })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    service.setAuthenticatedOwner("A");
+
+    expect(await service.triggerSync()).toBe(true);
+    expect(applySpy).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("sync_hash:A")).toBe("abc123");
+
+    expect(await service.triggerSync()).toBe(true);
+    expect(fetchMock.mock.calls[1][0]).toContain("known_hash=abc123");
+    expect(applySpy).toHaveBeenCalledTimes(1);
+    expect((await db.movies.get(["A", "movie_1"]))?.title).toBe("Cached Item");
+  });
 });

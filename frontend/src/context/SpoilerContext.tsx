@@ -87,6 +87,27 @@ function makeIdempotencyKey(): string {
   return `tv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function readInstantContinueWatching(targetOwner: string): ContinueWatchingItem[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(`cw_snapshot:${targetOwner}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ContinueWatchingItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeInstantContinueWatching(targetOwner: string, items: ContinueWatchingItem[]): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(`cw_snapshot:${targetOwner}`, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota/private-mode errors
+  }
+}
+
 export function SpoilerProvider({
   ownerId,
   isCloudActive,
@@ -99,7 +120,9 @@ export function SpoilerProvider({
   const [preferences, setPreferences] = useState<SpoilerPreferences>(DEFAULT_SPOILER_PREFERENCES);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [progressByTmdbId, setProgressByTmdbId] = useState<Record<number, TvSeriesProgress>>({});
-  const [continueWatching, setContinueWatching] = useState<ContinueWatchingItem[]>([]);
+  const [continueWatching, setContinueWatching] = useState<ContinueWatchingItem[]>(() =>
+    readInstantContinueWatching(ownerId)
+  );
   const [continueWatchingLoading, setContinueWatchingLoading] = useState(false);
   const [mutatingShowIds, setMutatingShowIds] = useState<Record<number, boolean>>({});
   const [undoByTmdbId, setUndoByTmdbId] = useState<Record<number, UndoEntry>>({});
@@ -144,6 +167,22 @@ export function SpoilerProvider({
     []
   );
 
+  const persistLocalContinueWatching = useCallback(
+    async (targetOwner: string, items: ContinueWatchingItem[]) => {
+      writeInstantContinueWatching(targetOwner, items);
+      try {
+        await db.localMetadata.put({
+          key: `continue_watching:${targetOwner}`,
+          value: items,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Ignore IndexedDB quota/test mock errors
+      }
+    },
+    []
+  );
+
   const commitProgressUpdate = useCallback(
     (gen: number, targetOwner: string, nextProgress: TvSeriesProgress, forceOverwrite = false) => {
       if (generationRef.current !== gen) return;
@@ -173,6 +212,7 @@ export function SpoilerProvider({
       if (generationRef.current !== gen || continueWatchingSeqRef.current !== seq) return;
       const items = Array.isArray(res.items) ? res.items : [];
       setContinueWatching(items);
+      void persistLocalContinueWatching(ownerId, items);
       setProgressByTmdbId((prev) => {
         const next = { ...prev };
         for (const item of items) {
@@ -193,7 +233,7 @@ export function SpoilerProvider({
         setContinueWatchingLoading(false);
       }
     }
-  }, [isCloudActive, ownerId, persistLocalProgress]);
+  }, [isCloudActive, ownerId, persistLocalContinueWatching, persistLocalProgress]);
 
   const refreshPreferences = useCallback(async () => {
     const gen = generationRef.current;
@@ -232,7 +272,7 @@ export function SpoilerProvider({
       setPreferences(DEFAULT_SPOILER_PREFERENCES);
       setPreferencesLoaded(false);
       setProgressByTmdbId({});
-      setContinueWatching([]);
+      setContinueWatching(readInstantContinueWatching(ownerId));
       setMutatingShowIds({});
       setUndoByTmdbId({});
     }
@@ -242,9 +282,10 @@ export function SpoilerProvider({
     async function hydrate() {
       if (localHydratedOwnerRef.current !== ownerId) {
         try {
-          const [localPrefsRow, localProgRow] = await Promise.all([
+          const [localPrefsRow, localProgRow, localCwRow] = await Promise.all([
             db.localMetadata.get(`spoiler_prefs:${ownerId}`).catch(() => undefined),
             db.localMetadata.get(`tv_progress:${ownerId}`).catch(() => undefined),
+            db.localMetadata.get(`continue_watching:${ownerId}`).catch(() => undefined),
           ]);
           if (cancelled || generationRef.current !== gen) return;
           if (localPrefsRow?.value && typeof localPrefsRow.value === "object") {
@@ -255,6 +296,9 @@ export function SpoilerProvider({
           }
           if (localProgRow?.value && typeof localProgRow.value === "object") {
             setProgressByTmdbId(localProgRow.value as Record<number, TvSeriesProgress>);
+          }
+          if (localCwRow?.value && Array.isArray(localCwRow.value)) {
+            setContinueWatching(localCwRow.value as ContinueWatchingItem[]);
           }
           localHydratedOwnerRef.current = ownerId;
         } catch {

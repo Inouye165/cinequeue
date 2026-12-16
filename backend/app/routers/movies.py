@@ -3,7 +3,7 @@ import copy
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Depends
+from fastapi import APIRouter, HTTPException, Query, Request, Response, Depends
 
 from app.auth import get_current_user
 from app.services import episode_progress_service, spoiler_policy
@@ -170,8 +170,9 @@ async def search(
 
 
 @router.get("/upcoming")
-async def upcoming(request: Request) -> list[dict[str, Any]]:
+async def upcoming(request: Request, response: Response) -> list[dict[str, Any]]:
     logger.info("Upcoming movies request")
+    response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
     tmdb: TmdbClient = request.app.state.tmdb
     try:
         result = await tmdb.upcoming_movies()
@@ -186,8 +187,9 @@ async def upcoming(request: Request) -> list[dict[str, Any]]:
 
 
 @router.get("/now-playing")
-async def now_playing(request: Request) -> list[dict[str, Any]]:
+async def now_playing(request: Request, response: Response) -> list[dict[str, Any]]:
     logger.info("Now playing request")
+    response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
     tmdb: TmdbClient = request.app.state.tmdb
     try:
         result = await tmdb.now_playing()

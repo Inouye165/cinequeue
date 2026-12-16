@@ -161,6 +161,9 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
   const [discoverySpoilerVersion, setDiscoverySpoilerVersion] = useState(0);
   const consumedSpoilerVersionRef = useRef(0);
   const watchlistMemoRef = useRef<Map<string, { sig: string; item: WatchlistItem }>>(new Map());
+  const autoEnrichRanOwnersRef = useRef(new Set<string>());
+  const watchlistRef = useRef(watchlist);
+  watchlistRef.current = watchlist;
   const ratedMemoRef = useRef<Map<string, { sig: string; item: RatedMovie }>>(new Map());
   const liveQueryActiveRef = useRef(false);
 
@@ -415,45 +418,71 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
     }
   }, [userUid, ownerId]);
 
+  // Auto-enrich TV series in active queue/to-watch once per session during idle time,
+  // skipping any show enriched within the last 7 days and batching IDB/snapshot writes.
+  const hasWatchlistItems = watchlist.length > 0;
   useEffect(() => {
-    if (!user || tab !== "rated") return;
-    if (navigator.onLine) {
-      void syncService.triggerSync(ownerId);
-    }
-  }, [tab, user, ownerId]);
+    if (!user || !navigator.onLine || !hasWatchlistItems) return;
+    if (autoEnrichRanOwnersRef.current.has(ownerId)) return;
 
-  // Auto-enrich TV series in active queue/to-watch with seasons/next_season if missing from offline storage
-  useEffect(() => {
-    if (!user || !navigator.onLine || !watchlist.length) return;
-    const tvShowsNeedingEnrichment = watchlist.filter((item) => {
-      const tmdbId = item.tmdb_id ?? item.id;
-      const isActiveStatus = !item.is_owned && (!item.status || item.status === "queue" || item.status === "to_watch" || item.status === "following");
-      return (
-        isActiveStatus &&
-        item.media_type === "tv" &&
-        !enrichedShows.current.has(`${ownerId}:${tmdbId}`) &&
-        !item.next_season &&
-        (!item.seasons || item.seasons.length === 0)
-      );
-    });
-    if (!tvShowsNeedingEnrichment.length) return;
-
+    const targetOwner = ownerId;
+    const ENRICH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
     let active = true;
-    const enrichTvShows = async () => {
+
+    const runIdleEnrichment = async () => {
+      if (!active || ownerIdRef.current !== targetOwner) return;
+      if (autoEnrichRanOwnersRef.current.has(targetOwner)) return;
+      autoEnrichRanOwnersRef.current.add(targetOwner);
+
+      const nowMs = Date.now();
+      const tvShowsNeedingEnrichment = watchlistRef.current.filter((item) => {
+        const tmdbId = item.tmdb_id ?? item.id;
+        if (!tmdbId) return false;
+        const isActiveStatus =
+          !item.is_owned &&
+          (!item.status || item.status === "queue" || item.status === "to_watch" || item.status === "following");
+        if (!isActiveStatus || item.media_type !== "tv") return false;
+        if (enrichedShows.current.has(`${targetOwner}:${tmdbId}`)) return false;
+        if (item.next_season || (item.seasons && item.seasons.length > 0)) return false;
+        try {
+          if (typeof localStorage !== "undefined") {
+            const rawTs = localStorage.getItem(`enrichedAt:${targetOwner}:${tmdbId}`);
+            if (rawTs) {
+              const ts = Number(rawTs);
+              if (Number.isFinite(ts) && nowMs - ts < ENRICH_TTL_MS) {
+                return false;
+              }
+            }
+          }
+        } catch {
+          // Ignore storage access errors
+        }
+        return true;
+      });
+      if (!tvShowsNeedingEnrichment.length) return;
+
       const queue = [...tvShowsNeedingEnrichment];
+      const fetchedDetails: MediaDetails[] = [];
       const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
         while (active && queue.length > 0) {
           const item = queue.shift();
           if (!item) break;
           const tmdbId = item.tmdb_id ?? item.id;
           if (!tmdbId) continue;
-          const enrichKey = `${ownerId}:${tmdbId}`;
+          const enrichKey = `${targetOwner}:${tmdbId}`;
           if (enrichedShows.current.has(enrichKey)) continue;
           enrichedShows.current.add(enrichKey);
           try {
             const details = await api.details("tv", tmdbId);
             if (!active) break;
-            await movieService.cacheDetails(ownerId, details);
+            fetchedDetails.push(details);
+            try {
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem(`enrichedAt:${targetOwner}:${tmdbId}`, String(Date.now()));
+              }
+            } catch {
+              // Ignore storage quota errors
+            }
           } catch (err) {
             enrichedShows.current.delete(enrichKey);
             console.warn(`Could not enrich TV show ${item.title}:`, err);
@@ -461,13 +490,33 @@ function CinequeueDashboardInner({ onSignIn }: { onSignIn?: () => void }) {
         }
       });
       await Promise.all(workers);
+      if (active && ownerIdRef.current === targetOwner && fetchedDetails.length > 0) {
+        await movieService.cacheDetailsBatch(targetOwner, fetchedDetails);
+      }
     };
 
-    void enrichTvShows();
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+    if (typeof win.requestIdleCallback === "function") {
+      idleId = win.requestIdleCallback(() => void runIdleEnrichment(), { timeout: 3000 });
+    } else {
+      timerId = window.setTimeout(() => void runIdleEnrichment(), 1500);
+    }
+
     return () => {
       active = false;
+      if (idleId !== undefined && typeof win.cancelIdleCallback === "function") {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
     };
-  }, [user, watchlist, ownerId]);
+  }, [user, hasWatchlistItems, ownerId]);
 
 
   const queryRef = useRef(query);

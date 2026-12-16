@@ -142,7 +142,6 @@ describe("AuthContext and AuthProvider", () => {
     expect(latestState?.user).toBeNull();
     expect(latestState?.localOwnerId).toBe("stale-user");
     expect(latestState?.error).toContain("session expired");
-    expect(api.csrf).not.toHaveBeenCalled();
     expect(api.createSession).not.toHaveBeenCalled();
   });
 

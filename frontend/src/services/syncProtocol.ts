@@ -25,14 +25,24 @@ export function isSyncRecord(value: unknown): value is SyncRecord {
     (value.releaseDate === null || typeof value.releaseDate === "string");
 }
 
-export function parseSnapshot(value: unknown): { records: SyncRecord[]; next_cursor: string } {
+export function parseSnapshot(value: unknown): {
+  records: SyncRecord[];
+  next_cursor: string;
+  unchanged?: boolean;
+  snapshot_hash?: string;
+} {
   if (!isObject(value) || value.full_snapshot !== true ||
     typeof value.next_cursor !== "string" || !Array.isArray(value.records) ||
     !value.records.every(isSyncRecord) ||
     new Set(value.records.map((record) => record.id)).size !== value.records.length) {
     throw new Error("Invalid sync snapshot; device data was not changed.");
   }
-  return { records: value.records, next_cursor: value.next_cursor };
+  const unchanged = value.unchanged === true;
+  if (unchanged && value.records.length > 0) {
+    throw new Error("Invalid sync snapshot; unchanged response must have no records.");
+  }
+  const snapshot_hash = typeof value.snapshot_hash === "string" ? value.snapshot_hash : undefined;
+  return { records: value.records, next_cursor: value.next_cursor, unchanged, snapshot_hash };
 }
 
 interface PushResult {

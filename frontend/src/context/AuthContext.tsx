@@ -318,8 +318,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     } catch (err) {
                       authLog.debug("Session restoration hint unavailable", { error: (err as Error).message });
                     }
+                    let prefetchedCsrf: { csrf_token: string } | null = null;
                     if (restoringSession) {
-                      const status = await api.sessionStatus();
+                      const [status, csrfRes] = await Promise.all([
+                        api.sessionStatus(),
+                        api.csrf().catch(() => null),
+                      ]);
+                      prefetchedCsrf = csrfRes;
                       if (!isCurrent()) return;
                       if (status.authenticated && status.user?.uid === uInfo.uid) {
                         existingSession = status.user;
@@ -362,7 +367,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     if (existingSession?.uid !== uInfo.uid) {
                       authLog.info("performAuthSequence: requesting CSRF token…");
                       recordEvent("csrf_request_started", "start");
-                      const csrfData = await api.csrf();
+                      const csrfData = prefetchedCsrf ?? (await api.csrf());
                       authLog.info("performAuthSequence: CSRF token received");
                       recordEvent("csrf_request_completed", "success");
                       if (!isCurrent()) { authLog.debug("stale after CSRF"); return; }
@@ -398,46 +403,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     // Start admin role check (uses Bearer token, not session cookie — fast)
                     authLog.info("performAuthSequence: starting adminMe role check");
                     const rolePromise = fetchAdminMe(token)
-                      .then((res) => {
-                        if (res && (res.is_admin === false || !res.username)) {
-                          authLog.info("adminMe resolved: standard user (isAdmin=false)");
-                          recordEvent("admin_me_request_completed", "success", { isAdmin: false });
-                          if (!isCurrent()) return { isAdmin: false, role: "user", error: null };
-                          setIsAdmin(false);
-                          setRole("user");
+                        .then((res) => {
+                          if (res && (res.is_admin === false || !res.username)) {
+                            authLog.info("adminMe resolved: standard user (isAdmin=false)");
+                            recordEvent("admin_me_request_completed", "success", { isAdmin: false });
+                            if (!isCurrent()) return { isAdmin: false, role: "user", error: null };
+                            setIsAdmin(false);
+                            setRole("user");
+                            setRoleLoading(false);
+                            return { isAdmin: false, role: "user", error: null };
+                          }
+                          authLog.info("adminMe resolved: isAdmin=true");
+                          recordEvent("admin_me_request_completed", "success");
+                          if (!isCurrent()) return { isAdmin: true, role: "admin", error: null };
+                          setIsAdmin(true);
+                          setRole("admin");
                           setRoleLoading(false);
-                          return { isAdmin: false, role: "user", error: null };
-                        }
-                        authLog.info("adminMe resolved: isAdmin=true");
-                        recordEvent("admin_me_request_completed", "success");
-                        if (!isCurrent()) return { isAdmin: true, role: "admin", error: null };
-                        setIsAdmin(true);
-                        setRole("admin");
-                        setRoleLoading(false);
-                        return { isAdmin: true, role: "admin", error: null };
-                      })
-                      .catch((err: any) => {
-                        const isForbidden =
-                          err.status === 403 ||
-                          err.message?.includes("403") ||
-                          err.message?.toLowerCase().includes("not authorized") ||
-                          err.message?.toLowerCase().includes("forbidden");
-                        if (isForbidden) {
-                          authLog.info("adminMe resolved: standard user (isAdmin=false)");
-                        } else {
-                          authLog.warn("adminMe failed", { error: err.message, status: err.status });
-                        }
-                        recordEvent("admin_me_request_failed", "failure", { error: err.message });
-                        if (!isCurrent()) return { isAdmin: false, role: null, error: err.message };
-                        setIsAdmin(false);
-                        setRole(isForbidden ? "user" : null);
-                        setRoleLoading(false);
-                        return {
-                          isAdmin: false,
-                          role: isForbidden ? "user" : null,
-                          error: isForbidden ? null : (err.message || "Failed to resolve admin verification")
-                        };
-                      });
+                          return { isAdmin: true, role: "admin", error: null };
+                        })
+                        .catch((err: any) => {
+                          const isForbidden =
+                            err.status === 403 ||
+                            err.message?.includes("403") ||
+                            err.message?.toLowerCase().includes("not authorized") ||
+                            err.message?.toLowerCase().includes("forbidden");
+                          if (isForbidden) {
+                            authLog.info("adminMe resolved: standard user (isAdmin=false)");
+                          } else {
+                            authLog.warn("adminMe failed", { error: err.message, status: err.status });
+                          }
+                          recordEvent("admin_me_request_failed", "failure", { error: err.message });
+                          if (!isCurrent()) return { isAdmin: false, role: null, error: err.message };
+                          setIsAdmin(false);
+                          setRole(isForbidden ? "user" : null);
+                          setRoleLoading(false);
+                          return {
+                            isAdmin: false,
+                            role: isForbidden ? "user" : null,
+                            error: isForbidden ? null : (err.message || "Failed to resolve admin verification")
+                          };
+                        });
 
                     authLog.info("performAuthSequence: awaiting rolePromise only (profile set from Firebase data)…");
                     const roleResult = await rolePromise;
@@ -457,8 +462,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
                     if (shouldProactivelyRenew) {
                       authLog.info("performAuthSequence: proactively renewing expiring session cookie");
-                      void api
-                        .csrf()
+                      const renewCsrfPromise = prefetchedCsrf ? Promise.resolve(prefetchedCsrf) : api.csrf();
+                      void renewCsrfPromise
                         .then((csrfData) => {
                           if (!isCurrent()) return;
                           return api.createSession(token, csrfData.csrf_token, true);

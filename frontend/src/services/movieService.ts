@@ -360,9 +360,9 @@ export const movieService = {
         const finalMovie = workingRecords.get(id)!;
         const operationType = finalOpType.get(id)!;
         const rejected = await db.syncQueue
-          .where("ownerId")
-          .equals(ownerId)
-          .filter((op) => op.entityId === id && op.status === "failed")
+          .where("[ownerId+entityId]")
+          .equals([ownerId, id])
+          .filter((op) => op.status === "failed")
           .toArray();
         for (const op of rejected) {
           await db.localMetadata.put({
@@ -517,6 +517,39 @@ export const movieService = {
     await refreshOwnerSnapshot(ownerId);
   },
 
+  async cacheDetailsBatch(ownerId: string, detailsList: MediaDetails[]): Promise<void> {
+    if (!detailsList.length) return;
+    const nowIso = new Date().toISOString();
+    await db.transaction("rw", db.movies, async () => {
+      const keys: [string, string][] = detailsList.map((d) => [ownerId, `${d.media_type}_${d.id}`]);
+      const existingRows = await db.movies.bulkGet(keys);
+      const toPut: LocalMovie[] = [];
+      for (let i = 0; i < detailsList.length; i++) {
+        const existing = existingRows[i];
+        const details = detailsList[i];
+        if (!existing) continue;
+        toPut.push({
+          ...existing,
+          details,
+          next_season: details.next_season,
+          seasons: details.seasons,
+          numberOfEpisodes: details.number_of_episodes,
+          numberOfSeasons: details.number_of_seasons,
+          nextEpisodeToAir: details.next_episode_to_air,
+          lastEpisodeToAir: details.last_episode_to_air,
+          showStatus: details.status,
+          releaseInfo: details.release_info,
+          theatricalAvailability: details.theatrical_release_date,
+          metadataUpdatedAt: nowIso,
+        });
+      }
+      if (toPut.length) {
+        await db.movies.bulkPut(toPut);
+      }
+    });
+    await refreshOwnerSnapshot(ownerId);
+  },
+
   async applySnapshot(
     records: SyncRecord[], ownerId: string, cursor: string, isCurrent: () => boolean
   ): Promise<void> {
@@ -524,12 +557,17 @@ export const movieService = {
       const now = new Date().toISOString();
       const local = await db.movies.where("ownerId").equals(ownerId).toArray();
       const remoteIds = new Set(records.map((record) => record.id));
-      for (const record of records) {
-        const existing = await db.movies.get([ownerId, record.id]);
+      const existingRows = records.length
+        ? await db.movies.bulkGet(records.map((record) => [ownerId, record.id] as [string, string]))
+        : [];
+      const toPut: LocalMovie[] = [];
+      for (let i = 0; i < records.length; i++) {
+        const record = records[i];
+        const existing = existingRows[i];
         if (existing?.syncStatus === "conflict") {
-          await db.movies.update([ownerId, record.id], { remoteConflict: record });
+          toPut.push({ ...existing, remoteConflict: record });
         } else if (!existing || existing.syncStatus === "synced") {
-          await db.movies.put({
+          toPut.push({
             ...existing, ...record, ownerId, localOnly: false,
             targetRentalPrice:
               record.targetRentalPrice !== undefined
@@ -542,15 +580,19 @@ export const movieService = {
           });
         }
       }
+      const toDelete: [string, string][] = [];
       for (const movie of local) {
         if (remoteIds.has(movie.id) || movie.localOnly) continue;
-        if (movie.syncStatus === "synced") await db.movies.delete([ownerId, movie.id]);
+        if (movie.syncStatus === "synced") toDelete.push([ownerId, movie.id]);
         else if (movie.remoteConflict) {
-          await db.movies.update([ownerId, movie.id], {
+          toPut.push({
+            ...movie,
             remoteConflict: { ...movie.remoteConflict, revision: "absent", deletedAt: now },
           });
         }
       }
+      if (toPut.length) await db.movies.bulkPut(toPut);
+      if (toDelete.length) await db.movies.bulkDelete(toDelete);
       await db.localMetadata.put({ key: `sync_cursor:${ownerId}`, value: cursor, updatedAt: now });
       if (!isCurrent()) throw new Error("Workspace changed during snapshot import");
     });
@@ -567,7 +609,7 @@ export const movieService = {
         key: `recovery:${ownerId}:${crypto.randomUUID()}`,
         value: { local, remote, choice }, updatedAt: now,
       });
-      await db.syncQueue.where("ownerId").equals(ownerId).filter((op) => op.entityId === id).delete();
+      await db.syncQueue.where("[ownerId+entityId]").equals([ownerId, id]).delete();
       if (choice === "cloud") {
         if (remote.deletedAt) await db.movies.delete([ownerId, id]);
         else await db.movies.put({
@@ -636,15 +678,26 @@ export const movieService = {
       if (typeof localStorage !== "undefined") {
         if (ownerId) {
           localStorage.removeItem(`${SNAPSHOT_PREFIX}${ownerId}`);
+          localStorage.removeItem(`sync_hash:${ownerId}`);
+          localStorage.removeItem(`cw_snapshot:${ownerId}`);
           localStorage.removeItem(`sports_prefs:${ownerId}`);
           localStorage.removeItem(`cinequeue_sports_schedule:${ownerId}`);
           localStorage.removeItem("cinequeue_sports_schedule");
+          for (let i = localStorage.length - 1; i >= 0; i--) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(`enrichedAt:${ownerId}:`)) {
+              localStorage.removeItem(k);
+            }
+          }
         } else {
           for (let i = localStorage.length - 1; i >= 0; i--) {
             const k = localStorage.key(i);
             if (
               k &&
               (k.startsWith(SNAPSHOT_PREFIX) ||
+                k.startsWith("sync_hash:") ||
+                k.startsWith("cw_snapshot:") ||
+                k.startsWith("enrichedAt:") ||
                 k.startsWith("sports_prefs:") ||
                 k.startsWith("cinequeue_sports_schedule"))
             ) {
@@ -682,6 +735,7 @@ export const movieService = {
         await db.localMetadata.delete(`sports_schedule:${ownerId}`);
         await db.localMetadata.delete(`spoiler_prefs:${ownerId}`);
         await db.localMetadata.delete(`tv_progress:${ownerId}`);
+        await db.localMetadata.delete(`continue_watching:${ownerId}`);
         await db.localMetadata.delete("sports_schedule");
         await db.localMetadata
           .filter(

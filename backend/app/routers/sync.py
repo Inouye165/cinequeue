@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -209,6 +211,7 @@ def pull_movie_sync(
     request: Request,
     since_cursor: Optional[str] = Query(None),
     protocolVersion: int = Query(1, ge=1, le=2),
+    known_hash: Optional[str] = Query(None, max_length=128),
     current_user: Any = Depends(get_current_user),
 ):
   repo: WatchlistRepository = request.app.state.watchlist_repo
@@ -219,10 +222,23 @@ def pull_movie_sync(
   now_iso = datetime.now(timezone.utc).isoformat()
 
   if protocolVersion == 2:
+    records = repo.sync_snapshot(user_id)
+    snapshot_hash = hashlib.sha256(
+        json.dumps(records, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    if known_hash and known_hash == snapshot_hash:
+      return {
+          "unchanged": True,
+          "full_snapshot": True,
+          "records": [],
+          "next_cursor": now_iso,
+          "snapshot_hash": snapshot_hash,
+      }
     return {
-        "records": repo.sync_snapshot(user_id),
+        "records": records,
         "full_snapshot": True,
         "next_cursor": now_iso,
+        "snapshot_hash": snapshot_hash,
     }
 
   watchlist_items = repo.list_items(user_id)
