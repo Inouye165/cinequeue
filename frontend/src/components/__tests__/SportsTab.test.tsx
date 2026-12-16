@@ -157,39 +157,49 @@ describe("SportsTab Component", () => {
   });
 
   it("pins tracked teams in YOUR TEAMS TONIGHT section and shows loading skeleton when empty and loading", () => {
-    const prefs: SportsPreferences = {
-      streaming_services: ["peacock"],
-      tracked_teams: ["nba_lal"],
-      show_in_queue: true,
-      setup_completed: true,
-    };
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-10-25T12:00:00"));
+      const sameDayGames: SportsGame[] = [
+        { ...MOCK_GAMES[0], start_time: "2026-10-25T15:00:00" },
+        { ...MOCK_GAMES[1], start_time: "2026-10-25T19:00:00" },
+      ];
+      const prefs: SportsPreferences = {
+        streaming_services: ["peacock"],
+        tracked_teams: ["nba_lal"],
+        show_in_queue: true,
+        setup_completed: true,
+      };
 
-    const { rerender } = render(
-      <SportsTab
-        catalog={DEFAULT_CATALOG}
-        games={[]}
-        preferences={prefs}
-        loading={true}
-        onSavePreferences={vi.fn()}
-        onRefreshSchedule={vi.fn()}
-      />
-    );
+      const { rerender } = render(
+        <SportsTab
+          catalog={DEFAULT_CATALOG}
+          games={[]}
+          preferences={prefs}
+          loading={true}
+          onSavePreferences={vi.fn()}
+          onRefreshSchedule={vi.fn()}
+        />
+      );
 
-    expect(screen.getByRole("status", { name: /Loading tonight's games/i })).toBeInTheDocument();
+      expect(screen.getByRole("status", { name: /Loading tonight's games/i })).toBeInTheDocument();
 
-    rerender(
-      <SportsTab
-        catalog={DEFAULT_CATALOG}
-        games={MOCK_GAMES}
-        preferences={prefs}
-        loading={false}
-        onSavePreferences={vi.fn()}
-        onRefreshSchedule={vi.fn()}
-      />
-    );
+      rerender(
+        <SportsTab
+          catalog={DEFAULT_CATALOG}
+          games={sameDayGames}
+          preferences={prefs}
+          loading={false}
+          onSavePreferences={vi.fn()}
+          onRefreshSchedule={vi.fn()}
+        />
+      );
 
-    expect(screen.getByRole("region", { name: /YOUR TEAMS TONIGHT/i })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: /TONIGHT'S SLATE/i })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: /YOUR TEAMS TONIGHT/i })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: /TONIGHT'S SLATE/i })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("allows adding and deleting streaming services via manager drawer and filtering by My Services vs All Services and My Teams vs All Teams", () => {
