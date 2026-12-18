@@ -116,6 +116,12 @@ export class CineQueueDatabase extends Dexie {
       });
     });
     this.version(3).stores({ movies: null });
+    this.version(4).stores({
+      ownerMovies: "[ownerId+id], ownerId, tmdbId, syncStatus, deletedAt",
+      syncQueue:
+        "operationId, ownerId, entityType, entityId, status, createdAt, attemptCount, [ownerId+entityId], [ownerId+status]",
+      localMetadata: "key",
+    });
     this.movies = this.table("ownerMovies");
   }
 }

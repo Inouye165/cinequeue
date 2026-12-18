@@ -28,6 +28,8 @@ interface Props {
   onDragEndItem?: () => void;
   userServices?: Set<string>;
   eager?: boolean;
+  showArtwork?: boolean;
+  showOverview?: boolean;
 }
 
 function formatFormat(format?: string | null) {
@@ -48,7 +50,7 @@ function getStateIcon(state: string): string {
   }
 }
 
-export const MediaCard = memo(function MediaCard({
+export const MediaCardBase = memo(function MediaCardBase({
   item,
   onOpen,
   onAdd,
@@ -67,6 +69,8 @@ export const MediaCard = memo(function MediaCard({
   onDragEndItem,
   userServices,
   eager = false,
+  showArtwork: showArtworkProp,
+  showOverview: showOverviewProp,
 }: Props) {
   const [imageError, setImageError] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -74,17 +78,16 @@ export const MediaCard = memo(function MediaCard({
   const menuRef = useRef<HTMLDivElement>(null);
 
   const watchItem = item as WatchlistItem;
-  const spoiler = useSpoilerContext();
   const isTv = item.media_type === "tv";
-  const tmdbId = watchItem.tmdb_id ?? item.id;
-  const tvProgress = isTv ? spoiler?.getSeriesProgress(tmdbId) : undefined;
-  const tvPolicy = isTv
-    ? spoiler
-      ? spoiler.getEffectivePolicy(tmdbId)
-      : resolveEffectivePolicy(null, "default", item.spoiler_protection)
-    : null;
-  const showArtwork = !isTv || (tvPolicy ? canShowTvArtwork(tvPolicy, tvProgress, item.artwork_protected) : false);
-  const showOverview = !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, item.overview_protected) : false);
+  const fallbackPolicy = isTv ? resolveEffectivePolicy(null, "default", item.spoiler_protection) : null;
+  const showArtwork =
+    showArtworkProp !== undefined
+      ? showArtworkProp
+      : !isTv || (fallbackPolicy ? canShowTvArtwork(fallbackPolicy, undefined, item.artwork_protected) : false);
+  const showOverview =
+    showOverviewProp !== undefined
+      ? showOverviewProp
+      : !isTv || (fallbackPolicy ? canShowTvOverview(fallbackPolicy, undefined, item.overview_protected) : false);
 
   const rawPoster = item.poster_url || watchItem.poster_path;
   const posterUrl = formatPosterUrl(rawPoster);
@@ -391,4 +394,27 @@ export const MediaCard = memo(function MediaCard({
       </div>
     </article>
   );
+});
+
+export const MediaCard = memo(function MediaCard(props: Props) {
+  const spoiler = useSpoilerContext();
+  const watchItem = props.item as WatchlistItem;
+  const isTv = props.item.media_type === "tv";
+  const tmdbId = watchItem.tmdb_id ?? props.item.id;
+  const tvProgress = isTv ? spoiler?.getSeriesProgress(tmdbId) : undefined;
+  const tvPolicy = isTv
+    ? spoiler
+      ? spoiler.getEffectivePolicy(tmdbId)
+      : resolveEffectivePolicy(null, "default", props.item.spoiler_protection)
+    : null;
+  const showArtwork =
+    props.showArtwork !== undefined
+      ? props.showArtwork
+      : !isTv || (tvPolicy ? canShowTvArtwork(tvPolicy, tvProgress, props.item.artwork_protected) : false);
+  const showOverview =
+    props.showOverview !== undefined
+      ? props.showOverview
+      : !isTv || (tvPolicy ? canShowTvOverview(tvPolicy, tvProgress, props.item.overview_protected) : false);
+
+  return <MediaCardBase {...props} showArtwork={showArtwork} showOverview={showOverview} />;
 });

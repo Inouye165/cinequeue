@@ -718,7 +718,7 @@ def test_index_html_has_no_inline_event_handlers_for_csp():
     html = index_path.read_text(encoding="utf-8")
     assert not re.search(r"\bon[a-z]+\s*=", html, re.IGNORECASE)
     assert 'media="print"' not in html
-    assert "fonts.googleapis.com" in html
+    assert "fonts.googleapis.com" not in html
 
 
 def test_spa_and_asset_cache_headers_and_missing_asset_mime_type(client, tmp_path, monkeypatch):

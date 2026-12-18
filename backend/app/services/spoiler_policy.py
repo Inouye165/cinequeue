@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_SPOILER_USER_CACHE_TTL_SECONDS = 45.0
+_spoiler_user_cache: dict[tuple[int, str], tuple[float, dict[str, Any] | None, list[dict[str, Any]]]] = {}
+
+
+def invalidate_user_spoiler_cache(user_id: str | None = None) -> None:
+    """Invalidate cached spoiler preferences and progress snapshots for a user (or all users)."""
+    if user_id is None:
+        _spoiler_user_cache.clear()
+        return
+    for key in [k for k in _spoiler_user_cache if k[1] == user_id]:
+        _spoiler_user_cache.pop(key, None)
 
 
 @dataclass(frozen=True)
@@ -414,10 +428,27 @@ async def redact_tv_items_for_user(
             logger.warning("Failed listing TV series progress for %s; failing closed: %s", user_id, exc)
             return []
 
-    global_prefs, series_list = await asyncio.gather(
-        _safe_get_prefs(),
-        _safe_list_progress(),
-    )
+    if repo and user_id:
+        cache_key = (id(repo), user_id)
+        cached = _spoiler_user_cache.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _SPOILER_USER_CACHE_TTL_SECONDS:
+            global_prefs = copy.deepcopy(cached[1]) if cached[1] is not None else None
+            series_list = copy.deepcopy(cached[2])
+        else:
+            global_prefs, series_list = await asyncio.gather(
+                _safe_get_prefs(),
+                _safe_list_progress(),
+            )
+            _spoiler_user_cache[cache_key] = (
+                time.monotonic(),
+                copy.deepcopy(global_prefs) if global_prefs is not None else None,
+                copy.deepcopy(series_list),
+            )
+    else:
+        global_prefs, series_list = await asyncio.gather(
+            _safe_get_prefs(),
+            _safe_list_progress(),
+        )
     series_by_id: dict[int, dict[str, Any]] = {}
     for s in series_list or []:
         raw_tid = s.get("tmdb_id")

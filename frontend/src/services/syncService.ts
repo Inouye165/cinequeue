@@ -23,6 +23,32 @@ class SyncRequestError extends Error {
   }
 }
 
+function syncHashKey(ownerId: string): string {
+  return `sync_hash:${ownerId}`;
+}
+
+function readStoredSyncHash(ownerId: string): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    return localStorage.getItem(syncHashKey(ownerId));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSyncHash(ownerId: string, hash: string | undefined): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (hash) {
+      localStorage.setItem(syncHashKey(ownerId), hash);
+    } else {
+      localStorage.removeItem(syncHashKey(ownerId));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export class SyncService {
   private ownerId: string | null = null;
   private workspaceId: string | null = null;
@@ -40,7 +66,7 @@ export class SyncService {
       window.addEventListener("online", () => { void this.triggerSync(); });
       window.addEventListener("focus", () => {
         const now = Date.now();
-        if (now - this.lastFocusSyncAt < 45_000) return;
+        if (now - this.lastFocusSyncAt < 120_000) return;
         this.lastFocusSyncAt = now;
         void this.triggerSync();
       });
@@ -56,7 +82,21 @@ export class SyncService {
         this.controller?.abort();
         this.updateStatus({ state: "offline" });
       });
-      liveQuery(() => db.syncQueue.toArray()).subscribe({
+      liveQuery(() => {
+        const activeOwner = this.workspaceId;
+        if (activeOwner) {
+          return db.syncQueue
+            .where("[ownerId+status]")
+            .anyOf([
+              [activeOwner, "pending"],
+              [activeOwner, "syncing"],
+              [activeOwner, "failed"],
+              [activeOwner, "conflict"],
+            ])
+            .count();
+        }
+        return db.syncQueue.where("status").notEqual("synced").count();
+      }).subscribe({
         next: () => { void this.refreshStatus(); },
         error: (error) => this.updateStatus({ state: "sync_error", error: `Device storage unavailable: ${String(error)}` }),
       });
@@ -70,6 +110,10 @@ export class SyncService {
 
   public setAuthenticatedOwner(ownerId: string | null): void {
     if (this.ownerId === ownerId) return;
+    const prevOwner = this.ownerId;
+    if (prevOwner) {
+      writeStoredSyncHash(prevOwner, undefined);
+    }
     this.controller?.abort();
     this.controller = null;
     this.running = null;
@@ -95,23 +139,41 @@ export class SyncService {
   }
   public async getPendingCount(ownerId = this.workspaceId): Promise<number> {
     if (!ownerId) return 0;
-    return db.syncQueue.where("ownerId").equals(ownerId).filter((op) => op.status !== "synced").count();
+    return db.syncQueue
+      .where("[ownerId+status]")
+      .anyOf([
+        [ownerId, "pending"],
+        [ownerId, "syncing"],
+        [ownerId, "failed"],
+        [ownerId, "conflict"],
+      ])
+      .count();
   }
   private async refreshStatus(): Promise<void> {
     const ownerId = this.workspaceId;
     const generation = this.generation;
     if (!ownerId) return;
     try {
-      const ops = await db.syncQueue.where("ownerId").equals(ownerId).toArray();
-      const conflicts = await db.movies.where("ownerId").equals(ownerId).filter((movie) => !!movie.remoteConflict).count();
+      const [pending, failedCount, conflicts] = await Promise.all([
+        db.syncQueue
+          .where("[ownerId+status]")
+          .anyOf([
+            [ownerId, "pending"],
+            [ownerId, "syncing"],
+            [ownerId, "failed"],
+            [ownerId, "conflict"],
+          ])
+          .count(),
+        db.syncQueue.where("[ownerId+status]").equals([ownerId, "failed"]).count(),
+        db.movies.where("ownerId").equals(ownerId).filter((movie) => !!movie.remoteConflict).count(),
+      ]);
       if (generation !== this.generation || ownerId !== this.workspaceId) return;
-      const pending = ops.filter((op) => op.status !== "synced").length;
       this.updateStatus({
-        pendingCount: pending, conflictCount: conflicts, failedCount: ops.filter((op) => op.status === "failed").length,
+        pendingCount: pending, conflictCount: conflicts, failedCount,
         ...(!this.controller ? { state: conflicts ? "conflict" :
           ownerId === "guest_local" ? "available_offline" :
           !navigator.onLine ? "offline" : !this.ownerId ? "sign_in_to_sync" :
-          ops.some((op) => op.status === "failed") ? "sync_error" :
+          failedCount > 0 ? "sync_error" :
           this.statusInfo.error ? this.statusInfo.state :
           pending ? "waiting_to_sync" : this.statusInfo.state } : {}),
       });
@@ -160,8 +222,10 @@ export class SyncService {
           this.controller = null;
           await this.refreshStatus();
           try {
-            const ready = await db.syncQueue.where("ownerId").equals(ownerId)
-              .filter((op) => op.status === "pending" || op.status === "syncing").toArray();
+            const ready = await db.syncQueue
+              .where("[ownerId+status]")
+              .anyOf([[ownerId, "pending"], [ownerId, "syncing"]])
+              .toArray();
             if (this.statusInfo.state !== "sign_in_to_sync" && this.ownerId === ownerId && navigator.onLine) {
               if (!entered) this.schedule(ownerId, 1000);
               else if (ready.length) this.schedule(ownerId, Math.max(250, Math.min(...ready.map((op) =>
@@ -253,10 +317,10 @@ export class SyncService {
               if (applied) {
                 await db.syncQueue.delete(op.operationId);
                 // Only unattempted descendants may be rebased; retries keep the original request.
-                await db.syncQueue.where("ownerId").equals(ownerId)
-                  .filter((next) => next.entityId === op.entityId && next.attemptCount === 0)
+                await db.syncQueue.where("[ownerId+entityId]").equals([ownerId, op.entityId])
+                  .filter((next) => next.attemptCount === 0)
                   .modify({ baseRevision: applied.revision });
-                const remaining = await db.syncQueue.where("ownerId").equals(ownerId).filter((next) => next.entityId === op.entityId).count();
+                const remaining = await db.syncQueue.where("[ownerId+entityId]").equals([ownerId, op.entityId]).count();
                 if (movie) await db.movies.update([ownerId, op.entityId], {
                   serverRevision: applied.revision,
                   syncStatus: remaining || movie.version !== op.payload.version ? "pending_push" : "synced",
@@ -264,8 +328,8 @@ export class SyncService {
               } else if (conflict) {
                 if (conflict.entityId !== op.entityId || conflict.remote.id !== op.entityId) throw new Error("Conflict belongs to a different title.");
                 if (movie) await db.movies.update([ownerId, op.entityId], { syncStatus: "conflict", remoteConflict: conflict.remote });
-                await db.syncQueue.where("ownerId").equals(ownerId)
-                  .filter((next) => next.entityId === op.entityId).modify({ status: "conflict", lastError: "Choose the device or cloud version." });
+                await db.syncQueue.where("[ownerId+entityId]").equals([ownerId, op.entityId])
+                  .modify({ status: "conflict", lastError: "Choose the device or cloud version." });
               } else if (failure) {
                 await db.syncQueue.update(op.operationId, { status: "failed", lastError: failure.reason });
               }
@@ -274,10 +338,21 @@ export class SyncService {
           });
           batch = [];
         }
-        const snapshot = parseSnapshot(await send("/api/sync/movies/pull?protocolVersion=2"));
+        const knownHash = readStoredSyncHash(ownerId);
+        const pullUrl = knownHash
+          ? `/api/sync/movies/pull?protocolVersion=2&known_hash=${encodeURIComponent(knownHash)}`
+          : "/api/sync/movies/pull?protocolVersion=2";
+        const snapshot = parseSnapshot(await send(pullUrl));
         if (!current()) return false;
-        await movieService.applySnapshot(snapshot.records, ownerId, snapshot.next_cursor, current);
-        if (!current()) return false;
+        if (!snapshot.unchanged) {
+          await movieService.applySnapshot(snapshot.records, ownerId, snapshot.next_cursor, current);
+          if (!current()) return false;
+          if (snapshot.snapshot_hash) {
+            writeStoredSyncHash(ownerId, snapshot.snapshot_hash);
+          }
+        } else if (snapshot.snapshot_hash) {
+          writeStoredSyncHash(ownerId, snapshot.snapshot_hash);
+        }
         ops = await db.syncQueue.where("ownerId").equals(ownerId).toArray();
         if (!current()) return false;
         const hasReadyPending = ops.some(
@@ -326,9 +401,8 @@ export class SyncService {
     const generation = this.generation;
     try {
       await db.syncQueue
-        .where("ownerId")
-        .equals(ownerId)
-        .filter((op) => op.status === "failed" || op.status === "pending")
+        .where("[ownerId+status]")
+        .anyOf([[ownerId, "failed"], [ownerId, "pending"]])
         .modify({ status: "pending", nextAttemptAt: undefined });
     } catch (error) {
       console.error("Could not retry device changes:", error);
@@ -351,7 +425,7 @@ export class SyncService {
   private async retryOperations(ownerId: string, status: "failed" | "pending"): Promise<boolean> {
     const generation = this.generation;
     try {
-      await db.syncQueue.where("ownerId").equals(ownerId).filter((op) => op.status === status)
+      await db.syncQueue.where("[ownerId+status]").equals([ownerId, status])
         .modify({ status: "pending", nextAttemptAt: undefined });
     } catch (error) {
       console.error("Could not retry device changes:", error);

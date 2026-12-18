@@ -41,7 +41,7 @@ async def get_sports_schedule(
     teams: str | None = Query(default=None, max_length=2000),
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    response.headers["Cache-Control"] = "private, max-age=30"
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     tracked = [t.strip() for t in teams.split(",") if t.strip()][:100] if teams else None
     repo = getattr(request.app.state, "watchlist_repo", None)
     games = await sports_service.get_schedule(tracked_teams=tracked, force_refresh=force_refresh, repo=repo)

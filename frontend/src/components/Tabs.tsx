@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 export type TabType =
   | "watchlist" | "to-watch" | "sports"
@@ -21,7 +21,7 @@ interface TabsProps {
   badgeCounts?: Partial<Record<TabType, number>>;
 }
 
-export function Tabs({
+export const Tabs = memo(function Tabs({
   tabsList,
   activeTab,
   onChangeTab,
@@ -148,4 +148,4 @@ export function Tabs({
       </nav>
     </div>
   );
-}
+});

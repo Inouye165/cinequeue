@@ -207,3 +207,36 @@ def test_library_status_sync_roundtrip(sync_client):
     assert record["isOwned"] is True
     assert record["ownedFormat"] == "electronic"
 
+
+def test_pull_skips_payload_when_known_hash_matches(sync_client):
+    push(sync_client, operation("hash-init", rating=5))
+    first = sync_client.get("/api/sync/movies/pull?protocolVersion=2").json()
+    assert first["full_snapshot"] is True
+    assert len(first["records"]) == 1
+    snap_hash = first["snapshot_hash"]
+    assert isinstance(snap_hash, str) and len(snap_hash) == 64
+
+    unchanged = sync_client.get(
+        f"/api/sync/movies/pull?protocolVersion=2&known_hash={snap_hash}"
+    ).json()
+    assert unchanged["unchanged"] is True
+    assert unchanged["full_snapshot"] is True
+    assert unchanged["records"] == []
+    assert unchanged["snapshot_hash"] == snap_hash
+
+    stale = sync_client.get(
+        "/api/sync/movies/pull?protocolVersion=2&known_hash=stale-hash"
+    ).json()
+    assert stale.get("unchanged") is not True
+    assert len(stale["records"]) == 1
+    assert stale["snapshot_hash"] == snap_hash
+
+    base = first["records"][0]["revision"]
+    push(sync_client, operation("hash-update", base, rating=4))
+    after_write = sync_client.get(
+        f"/api/sync/movies/pull?protocolVersion=2&known_hash={snap_hash}"
+    ).json()
+    assert after_write.get("unchanged") is not True
+    assert after_write["records"][0]["rating"] == 4
+    assert after_write["snapshot_hash"] != snap_hash
+

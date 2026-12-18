@@ -1,6 +1,6 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SportsCatalog, SportsGame, SportsLeague, SportsPreferences, SportsTeam } from "../types";
-import { DEFAULT_TEAMS, toLocalDateKey } from "../services/sportsService";
+import { DEFAULT_TEAMS, smallLogo, toLocalDateKey } from "../services/sportsService";
 import { SportsGameDetailModal } from "./SportsGameDetailModal";
 import { launchStreamUrl, resolveGamePlayTarget } from "../utils/streamingLauncher";
 
@@ -232,9 +232,11 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
           <div className="sports-sb-team-left">
             {awayLogo && !awayLogoErr ? (
               <img
-                src={awayLogo}
+                src={smallLogo(awayLogo)}
                 alt={`${game.away_team.name} logo`}
                 className="sports-sb-logo"
+                width={26}
+                height={26}
                 loading="lazy"
                 decoding="async"
                 onError={() => setAwayLogoErr(true)}
@@ -269,9 +271,11 @@ export const SportsGameCard: React.FC<SportsGameCardProps> = memo(({
           <div className="sports-sb-team-left">
             {homeLogo && !homeLogoErr ? (
               <img
-                src={homeLogo}
+                src={smallLogo(homeLogo)}
                 alt={`${game.home_team.name} logo`}
                 className="sports-sb-logo"
+                width={26}
+                height={26}
                 loading="lazy"
                 decoding="async"
                 onError={() => setHomeLogoErr(true)}
@@ -548,7 +552,15 @@ export const SportsSetupModal: React.FC<SportsSetupModalProps> = ({
                   aria-pressed={isTracked}
                 >
                   {team.logo ? (
-                    <img src={team.logo} alt="" className="sports-team-setup-logo" loading="lazy" />
+                    <img
+                      src={smallLogo(team.logo)}
+                      alt=""
+                      className="sports-team-setup-logo"
+                      width={22}
+                      height={22}
+                      loading="lazy"
+                      decoding="async"
+                    />
                   ) : (
                     <span className="sports-team-logo-fallback">{team.abbr}</span>
                   )}
@@ -607,7 +619,7 @@ function readStoredSportsFilters(): {
   }
 }
 
-export const SportsTab: React.FC<SportsTabProps> = ({
+export const SportsTab: React.FC<SportsTabProps> = memo(function SportsTab({
   catalog,
   games,
   preferences,
@@ -617,7 +629,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
   isSetupModalOpen: externalSetupModalOpen,
   onSetSetupModalOpen,
   onSelectGame,
-}) => {
+}: SportsTabProps) {
   const initialFilters = useMemo(() => readStoredSportsFilters(), []);
   const [serviceFilter, setServiceFilter] = useState<"all" | "my_services">(initialFilters.serviceFilter);
   const [teamFilter, setTeamFilter] = useState<"all" | "my_teams">(initialFilters.teamFilter);
@@ -696,7 +708,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
     });
   };
 
-  const handleToggleTeam = async (teamId: string) => {
+  const handleToggleTeam = useCallback(async (teamId: string) => {
     const curr = tabPrefsRef.current;
     const next = new Set(curr.tracked_teams);
     if (next.has(teamId)) {
@@ -710,7 +722,11 @@ export const SportsTab: React.FC<SportsTabProps> = ({
       tracked_teams,
       setup_completed: true,
     });
-  };
+  }, [onSavePreferences]);
+
+  const handleToggleTeamCard = useCallback((teamId: string) => {
+    void handleToggleTeam(teamId);
+  }, [handleToggleTeam]);
 
   const handleToggleShowInQueue = async () => {
     const curr = tabPrefsRef.current;
@@ -780,7 +796,13 @@ export const SportsTab: React.FC<SportsTabProps> = ({
     [catalog.teams, trackedTeamsSet]
   );
 
-  const openGameHandler = onSelectGame ?? ((g: SportsGame) => setInternalSelectedGameId(g.id));
+  const openGameHandler = useCallback(
+    (g: SportsGame) => {
+      if (onSelectGame) onSelectGame(g);
+      else setInternalSelectedGameId(g.id);
+    },
+    [onSelectGame]
+  );
 
   const renderSection = (title: string, sectionGames: SportsGame[], badgeClass = "") => {
     if (!sectionGames.length) return null;
@@ -797,7 +819,7 @@ export const SportsTab: React.FC<SportsTabProps> = ({
               game={game}
               userServices={userServicesSet}
               trackedTeams={trackedTeamsSet}
-              onToggleTrackTeam={(teamId) => void handleToggleTeam(teamId)}
+              onToggleTrackTeam={handleToggleTeamCard}
               onSelectGame={openGameHandler}
             />
           ))}
@@ -920,7 +942,17 @@ export const SportsTab: React.FC<SportsTabProps> = ({
                 <div className="sports-tracked-team-chips">
                   {trackedTeamObjects.map((team) => (
                     <span key={team.id} className="sports-tracked-team-pill">
-                      {team.logo && <img src={team.logo} alt="" className="sports-mini-logo" />}
+                      {team.logo && (
+                        <img
+                          src={smallLogo(team.logo)}
+                          alt=""
+                          className="sports-mini-logo"
+                          width={16}
+                          height={16}
+                          loading="lazy"
+                          decoding="async"
+                        />
+                      )}
                       <span>{team.abbr}</span>
                       <button
                         type="button"
@@ -1121,4 +1153,4 @@ export const SportsTab: React.FC<SportsTabProps> = ({
       )}
     </div>
   );
-};
+});

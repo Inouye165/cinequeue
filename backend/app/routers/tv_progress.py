@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import time
 from typing import Any, Awaitable, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +16,19 @@ from app.services import episode_progress_service, spoiler_policy
 from app.services.tmdb import TmdbUpstreamError
 
 logger = logging.getLogger(__name__)
+
+_CW_CACHE_TTL_SECONDS = 60.0
+_cw_cache: dict[tuple[int, str], tuple[float, list[dict[str, Any]]]] = {}
+
+
+def invalidate_continue_watching_cache(user_id: str | None = None) -> None:
+    """Invalidate per-user Continue Watching and spoiler caches after progress/pref mutations."""
+    spoiler_policy.invalidate_user_spoiler_cache(user_id)
+    if user_id is None:
+        _cw_cache.clear()
+        return
+    for key in [k for k in _cw_cache if k[1] == user_id]:
+        _cw_cache.pop(key, None)
 
 router = APIRouter(
     prefix="/api",
@@ -135,10 +150,13 @@ async def update_spoiler_preferences(
     repo = _require_repo(request)
     user_id = _uid(current_user)
     patch = body.model_dump(exclude_none=True)
-    return await _run_tv_route(
-        "update_spoiler_preferences",
-        lambda: asyncio.to_thread(repo.save_spoiler_preferences, user_id, patch),
-    )
+
+    async def _op() -> dict[str, Any]:
+        saved = await asyncio.to_thread(repo.save_spoiler_preferences, user_id, patch)
+        invalidate_continue_watching_cache(user_id)
+        return saved
+
+    return await _run_tv_route("update_spoiler_preferences", _op)
 
 
 @router.get("/tv/continue-watching")
@@ -151,8 +169,15 @@ async def get_continue_watching(
     user_id = _uid(current_user)
 
     async def _op() -> dict[str, Any]:
-        global_prefs = await _safe_get_spoiler_prefs(repo, user_id)
-        raw_items = await episode_progress_service.get_continue_watching(repo, tmdb, user_id)
+        cache_key = (id(repo), user_id)
+        cached = _cw_cache.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _CW_CACHE_TTL_SECONDS:
+            return {"items": copy.deepcopy(cached[1])}
+
+        global_prefs, raw_items = await asyncio.gather(
+            _safe_get_spoiler_prefs(repo, user_id),
+            episode_progress_service.get_continue_watching(repo, tmdb, user_id),
+        )
         redacted_items: list[dict[str, Any]] = []
         for item in raw_items:
             progress = item.get("progress")
@@ -161,6 +186,7 @@ async def get_continue_watching(
             redacted_card = spoiler_policy.redact_tv_media_item(item, policy, progress)
             redacted_card["spoiler_protection"] = policy.to_dict()
             redacted_items.append(redacted_card)
+        _cw_cache[cache_key] = (time.monotonic(), copy.deepcopy(redacted_items))
         return {"items": redacted_items}
 
     return await _run_tv_route("get_continue_watching", _op)
@@ -179,6 +205,7 @@ async def get_tv_progress(
 
     async def _op() -> dict[str, Any]:
         progress = await episode_progress_service.get_progress(repo, tmdb, user_id, tmdb_id)
+        invalidate_continue_watching_cache(user_id)
         return await _attach_effective_policy(repo, user_id, progress)
 
     return await _run_tv_route(f"get_tv_progress({tmdb_id})", _op)
@@ -207,6 +234,7 @@ async def initialize_tv_progress(
             episode_number=body.episode_number,
             series_title=body.series_title,
         )
+        invalidate_continue_watching_cache(user_id)
         await _attach_effective_policy(repo, user_id, res["progress"])
         return res
 
@@ -237,6 +265,7 @@ async def update_episode_progress(
             series_title=body.series_title,
             idempotency_key=body.idempotency_key,
         )
+        invalidate_continue_watching_cache(user_id)
         await _attach_effective_policy(repo, user_id, res["progress"])
         return res
 
@@ -265,6 +294,7 @@ async def mark_tv_watched_through(
             episode_number=body.episode_number,
             series_title=body.series_title,
         )
+        invalidate_continue_watching_cache(user_id)
         await _attach_effective_policy(repo, user_id, res["progress"])
         return res
 
@@ -291,6 +321,7 @@ async def undo_tv_progress(
             tmdb_id,
             body.previous_state,
         )
+        invalidate_continue_watching_cache(user_id)
         await _attach_effective_policy(repo, user_id, progress)
         return {"progress": progress}
 
@@ -310,6 +341,7 @@ async def start_tv_rewatch(
 
     async def _op() -> dict[str, Any]:
         res = await episode_progress_service.start_rewatch(repo, tmdb, user_id, tmdb_id)
+        invalidate_continue_watching_cache(user_id)
         await _attach_effective_policy(repo, user_id, res["progress"])
         return res
 
@@ -338,6 +370,7 @@ async def update_tv_series_settings(
             spoiler_override=body.spoiler_override,
             series_title=body.series_title,
         )
+        invalidate_continue_watching_cache(user_id)
         return await _attach_effective_policy(repo, user_id, progress)
 
     return await _run_tv_route(f"update_tv_series_settings({tmdb_id})", _op)

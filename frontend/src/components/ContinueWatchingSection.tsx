@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { useSpoilerContext } from "../context/SpoilerContext";
 import type { ContinueWatchingItem, MediaItem } from "../types";
 import { formatPosterUrl } from "../utils/mediaUtils";
@@ -13,7 +13,7 @@ interface Props {
   onSelectShow: (item: MediaItem) => void;
 }
 
-export function ContinueWatchingSection({ onSelectShow }: Props) {
+export const ContinueWatchingSection = memo(function ContinueWatchingSection({ onSelectShow }: Props) {
   const spoiler = useSpoilerContext();
   const [actionError, setActionError] = useState<string | null>(null);
   if (!spoiler || spoiler.continueWatching.length === 0) {
@@ -153,4 +153,4 @@ export function ContinueWatchingSection({ onSelectShow }: Props) {
       </div>
     </section>
   );
-}
+});

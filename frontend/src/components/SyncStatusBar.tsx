@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { db } from "../db/cinequeueDb";
 import { withSyncLock } from "../services/syncLock";
 import { syncService, type SyncStatusInfo } from "../services/syncService";
@@ -8,7 +8,7 @@ interface SyncStatusBarProps {
   onDataCleared?: () => void;
 }
 
-export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
+export const SyncStatusBar = memo(function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
   const [status, setStatus] = useState<SyncStatusInfo>(syncService.getStatus());
   const [dismissed, setDismissed] = useState(false);
 
@@ -35,21 +35,18 @@ export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
         async () => {
           await db.transaction("rw", db.movies, db.syncQueue, async () => {
             const failedOps = await db.syncQueue
-              .where("ownerId")
-              .equals(ownerId)
-              .filter((op) => op.status === "failed")
+              .where("[ownerId+status]")
+              .equals([ownerId, "failed"])
               .toArray();
             const entityIds = Array.from(new Set(failedOps.map((op) => op.entityId)));
             await db.syncQueue
-              .where("ownerId")
-              .equals(ownerId)
-              .filter((op) => op.status === "failed")
+              .where("[ownerId+status]")
+              .equals([ownerId, "failed"])
               .delete();
             for (const entityId of entityIds) {
               const remaining = await db.syncQueue
-                .where("ownerId")
-                .equals(ownerId)
-                .filter((op) => op.entityId === entityId)
+                .where("[ownerId+entityId]")
+                .equals([ownerId, entityId])
                 .count();
               if (remaining === 0) {
                 await db.movies.update([ownerId, entityId], { syncStatus: "synced" });
@@ -113,4 +110,4 @@ export function SyncStatusBar({ ownerId }: SyncStatusBarProps) {
       </div>
     </div>
   );
-}
+});
